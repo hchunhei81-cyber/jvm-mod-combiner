@@ -1594,7 +1594,6 @@ fn build_neoforge_command(
         ));
     }
 
-
     // 2. 提取 macOS 原生库
     // ---------------------------------------------------------
 
@@ -1616,7 +1615,6 @@ fn build_neoforge_command(
             Err(e) => return Err(format!("无法执行 unzip: {e}")),
         }
     }
-
 
     let mut jvm_args: Vec<String> = Vec::new();
 

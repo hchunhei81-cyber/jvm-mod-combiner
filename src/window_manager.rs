@@ -921,10 +921,24 @@ mod tests {
     }
 
     #[test]
-    fn registration_deadline_is_checked_after_complete_frame() {
-        let deadline = Instant::now() - Duration::from_millis(1);
+    fn registration_reader_rejects_frame_sent_after_deadline() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let frame = format!("{}\\n", valid_registration());
 
-        assert!(Instant::now() >= deadline);
+        let writer = thread::spawn(move || {
+            // 确保完整注册帧在读取 deadline 之后才到达。
+            thread::sleep(Duration::from_millis(180));
+            client.write_all(frame.as_bytes()).unwrap();
+        });
+
+        let mut reader = BufReader::new(server);
+        let deadline = Instant::now() + Duration::from_millis(80);
+
+        let error = read_registration_line_until(&mut reader, deadline)
+            .expect_err("a frame sent after the deadline must not be accepted");
+
+        writer.join().expect("registration writer thread panicked");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

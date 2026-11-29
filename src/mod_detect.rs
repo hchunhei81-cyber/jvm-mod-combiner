@@ -1236,7 +1236,8 @@ fn validate_zip_structure(path: &Path, archive: &mut ZipArchive<File>) -> Result
                             && candidate_compressed == compressed_size
                             && candidate_uncompressed == uncompressed_size
                         {
-                            let descriptor_end = zip_checked_end(descriptor_start, required as u64, central_start)?;
+                            let descriptor_end =
+                                zip_checked_end(descriptor_start, required as u64, central_start)?;
                             matched = Some(descriptor_end);
                             break;
                         }
@@ -1302,13 +1303,11 @@ pub fn scan_mod_jar(path: &Path) -> Result<ModMetadata, String> {
     let file = File::open(path).map_err(|e| format!("cannot open JAR: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("invalid JAR/ZIP: {e}"))?;
 
-
     validate_zip_structure(path, &mut archive)?;
 
     archive
         .validate_header_consistency()
         .map_err(|e| format!("ZIP header consistency validation failed: {e}"))?;
-
 
     // Raw central-directory records were checked above, before ZipArchive
     // could collapse duplicate filenames into its internal name map.

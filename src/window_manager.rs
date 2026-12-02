@@ -923,7 +923,7 @@ mod tests {
     #[test]
     fn registration_reader_rejects_frame_sent_after_deadline() {
         let (server, mut client) = UnixStream::pair().unwrap();
-        let frame = format!("{}\\n", valid_registration());
+        let frame = format!("{}\n", valid_registration());
 
         let writer = thread::spawn(move || {
             // 确保完整注册帧在读取 deadline 之后才到达。

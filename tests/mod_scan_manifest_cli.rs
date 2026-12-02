@@ -83,7 +83,7 @@ fn cli_emits_pure_json_manifest_and_does_not_modify_source() {
     let json: serde_json::Value =
         serde_json::from_str(&stdout).expect("stdout must contain only valid JSON");
 
-    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["schema_version"], 2);
     assert_eq!(json["minecraft_version"], "1.21.4");
     assert_eq!(json["target_loader"], "fabric");
     assert_eq!(json["entries"][0]["mod_id"], "cli_e2e_mod");

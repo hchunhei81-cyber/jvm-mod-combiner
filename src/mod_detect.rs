@@ -1,8 +1,10 @@
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
@@ -1716,6 +1718,84 @@ pub struct PlacementEntry {
     pub loader: String,
     pub source_jar: PathBuf,
     pub destination_jar: PathBuf,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// Hash a source JAR through a no-follow file descriptor.
+///
+/// The caller supplies the metadata obtained from symlink_metadata before
+/// canonicalization. File identity and timestamps are checked both before
+/// and after hashing to detect replacement or concurrent modification.
+fn hash_placement_source(
+    path: &Path,
+    expected: &std::fs::Metadata,
+    mod_id: &str,
+) -> Result<(u64, String), String> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("cannot safely open source JAR for {mod_id}: {error}"))?;
+
+    let before = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect opened source JAR for {mod_id}: {error}"))?;
+
+    if !before.is_file() || before.dev() != expected.dev() || before.ino() != expected.ino() {
+        return Err(format!(
+            "source JAR identity changed before hashing for {mod_id}"
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| format!("cannot read source JAR for {mod_id}: {error}"))?;
+
+        if count == 0 {
+            break;
+        }
+
+        total = total
+            .checked_add(count as u64)
+            .ok_or_else(|| format!("source JAR size overflow for {mod_id}"))?;
+
+        hasher.update(&buffer[..count]);
+    }
+
+    let after = file
+        .metadata()
+        .map_err(|error| format!("cannot re-inspect source JAR for {mod_id}: {error}"))?;
+
+    let unchanged = after.is_file()
+        && before.dev() == after.dev()
+        && before.ino() == after.ino()
+        && before.len() == after.len()
+        && before.mtime() == after.mtime()
+        && before.mtime_nsec() == after.mtime_nsec()
+        && before.ctime() == after.ctime()
+        && before.ctime_nsec() == after.ctime_nsec()
+        && total == before.len();
+
+    if !unchanged {
+        return Err(format!("source JAR changed while hashing for {mod_id}"));
+    }
+
+    let digest = hasher.finalize();
+    let sha256 = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    Ok((total, sha256))
 }
 
 /// Build a fail-closed placement manifest.
@@ -1885,6 +1965,9 @@ pub fn build_placement_manifest(
             ));
         }
 
+        let (size_bytes, sha256) =
+            hash_placement_source(&canonical_source, &source_metadata, mod_id)?;
+
         let file_name = canonical_source
             .file_name()
             .ok_or_else(|| format!("source JAR for {mod_id} has no filename"))?;
@@ -1925,6 +2008,8 @@ pub fn build_placement_manifest(
             loader: target_loader.as_str().to_owned(),
             source_jar: canonical_source,
             destination_jar: destination,
+            size_bytes,
+            sha256,
         });
     }
 
@@ -1943,7 +2028,7 @@ pub fn build_placement_manifest(
     });
 
     Ok(PlacementManifest {
-        schema_version: 1,
+        schema_version: 2,
         minecraft_version: minecraft_version.to_owned(),
         target_loader: target_loader.as_str().to_owned(),
         sandbox_root: canonical_root,
@@ -2845,7 +2930,7 @@ versionRange="[1,2)"
         )
         .unwrap();
 
-        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.schema_version, 2);
         assert_eq!(manifest.minecraft_version, "1.21.4");
         assert_eq!(manifest.target_loader, "fabric");
         assert_eq!(manifest.entries.len(), 1);
@@ -2875,7 +2960,7 @@ versionRange="[1,2)"
 
         let json = placement_manifest_to_json(&manifest).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["schema_version"], 2);
         assert_eq!(parsed["minecraft_version"], "1.21.4");
         assert_eq!(parsed["target_loader"], "fabric");
         assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
@@ -2933,10 +3018,61 @@ versionRange="[1,2)"
         )
         .unwrap();
 
-        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.schema_version, 2);
         assert_eq!(manifest.entries.len(), 2);
         assert_eq!(manifest.entries[0].mod_id, "alpha");
         assert_eq!(manifest.entries[1].mod_id, "zeta");
+
+        // Known SHA-256 vector: independently verifies the manifest digest.
+        assert_eq!(manifest.entries[0].size_bytes, 5);
+        assert_eq!(
+            manifest.entries[0].sha256,
+            "0592b8c194f90d302811c079e3464bcd84c7705f73b2396159b7c74490d15e81"
+        );
+        assert_eq!(manifest.entries[1].size_bytes, 5);
+        assert_eq!(
+            manifest.entries[1].sha256,
+            "837660520854672049d068b6eccc2f99a0d5e9eb71f662ed12781c558c8a5fb7"
+        );
+        assert!(
+            manifest.entries.iter().all(|entry| {
+                entry.sha256.len() == 64
+                    && entry
+                        .sha256
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }),
+            "SHA-256 must be 64 lowercase hexadecimal characters"
+        );
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&placement_manifest_to_json(&manifest).unwrap()).unwrap();
+        assert_eq!(parsed["entries"][0]["size_bytes"], 5);
+        assert_eq!(parsed["entries"][0]["sha256"], manifest.entries[0].sha256);
+
+        // A changed source must produce a new size and digest on regeneration.
+        std::fs::write(&source_a, b"jar-a-v2").unwrap();
+        let changed_manifest = build_placement_manifest(
+            &report,
+            &assignments,
+            "1.21.4",
+            LoaderKind::NeoForge,
+            &root,
+            Path::new("forge_env/mods"),
+        )
+        .unwrap();
+
+        assert_eq!(changed_manifest.entries[0].size_bytes, 8);
+        assert_eq!(
+            changed_manifest.entries[0].sha256,
+            "dd2db463ab7e5ce8938dad11eb352ff86e0917f23807b4d8d5471e41cf34939b"
+        );
+        assert_ne!(
+            changed_manifest.entries[0].sha256,
+            manifest.entries[0].sha256
+        );
+        assert_eq!(manifest.entries[0].size_bytes, 5);
+        assert_eq!(std::fs::read(&source_a).unwrap(), b"jar-a-v2");
         assert_eq!(
             manifest.entries[0].destination_jar,
             std::fs::canonicalize(&mods_dir).unwrap().join("alpha.jar")
@@ -2946,7 +3082,7 @@ versionRange="[1,2)"
         assert!(source_b.exists());
 
         let json = placement_manifest_to_json(&manifest).unwrap();
-        assert!(json.contains("\"schema_version\": 1"));
+        assert!(json.contains("\"schema_version\": 2"));
         assert!(json.contains("\"target_loader\": \"neoforge\""));
 
         let _ = std::fs::remove_dir_all(root);

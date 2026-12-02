@@ -1456,6 +1456,7 @@ pub fn scan_mod_directories(directories: &[PathBuf]) -> ModScanReport {
 
 /// Compatibility entry point for metadata-only callers and existing tests.
 /// Production CLI evaluation uses `plan_assignments_for_minecraft`.
+#[cfg(test)]
 pub fn plan_assignments(report: &ModScanReport, target_loader: LoaderKind) -> Vec<ModAssignment> {
     plan_assignments_internal(report, target_loader, None, false)
 }
@@ -1752,13 +1753,16 @@ pub fn build_placement_manifest(
         ));
     }
 
+    // Inspect the supplied path before canonicalization; otherwise a root
+    // symlink would already have been resolved and become indistinguishable.
+    let supplied_root_metadata = std::fs::symlink_metadata(sandbox_root)
+        .map_err(|error| format!("cannot inspect sandbox root: {error}"))?;
+    if supplied_root_metadata.file_type().is_symlink() || !supplied_root_metadata.is_dir() {
+        return Err("sandbox root must be a real directory, not a symlink".to_owned());
+    }
+
     let canonical_root = std::fs::canonicalize(sandbox_root)
         .map_err(|error| format!("cannot canonicalize sandbox root: {error}"))?;
-    let root_metadata = std::fs::symlink_metadata(&canonical_root)
-        .map_err(|error| format!("cannot inspect sandbox root: {error}"))?;
-    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
-        return Err("sandbox root must be a real directory".to_owned());
-    }
 
     if mods_relative_dir.as_os_str().is_empty() || mods_relative_dir.is_absolute() {
         return Err("mods directory must be a non-empty relative path".to_owned());
@@ -1770,12 +1774,32 @@ pub fn build_placement_manifest(
         return Err("mods directory contains an unsafe path component".to_owned());
     }
 
-    let requested_mods_dir = canonical_root.join(mods_relative_dir);
-    let mods_metadata = std::fs::symlink_metadata(&requested_mods_dir)
-        .map_err(|error| format!("cannot inspect target mods directory: {error}"))?;
-    if mods_metadata.file_type().is_symlink() || !mods_metadata.is_dir() {
-        return Err("target mods directory must be a real directory, not a symlink".to_owned());
+    // Reject symlinks at every level, not only at the final directory.
+    // This prevents an intermediate component from silently redirecting
+    // the requested destination elsewhere.
+    let components: Vec<_> = mods_relative_dir.components().collect();
+    let mut checked_path = canonical_root.clone();
+    for (index, component) in components.iter().enumerate() {
+        let Component::Normal(name) = component else {
+            return Err("mods directory contains an unsafe path component".to_owned());
+        };
+        checked_path.push(name);
+
+        let metadata = std::fs::symlink_metadata(&checked_path)
+            .map_err(|error| format!("cannot inspect target mods directory: {error}"))?;
+        if metadata.file_type().is_symlink() {
+            return Err("target mods directory path contains a symlink".to_owned());
+        }
+        if !metadata.is_dir() {
+            return Err(if index + 1 == components.len() {
+                "target mods directory must be a real directory".to_owned()
+            } else {
+                "target mods directory contains a non-directory component".to_owned()
+            });
+        }
     }
+
+    let requested_mods_dir = checked_path;
 
     let canonical_mods_dir = std::fs::canonicalize(&requested_mods_dir)
         .map_err(|error| format!("cannot canonicalize target mods directory: {error}"))?;
@@ -3019,6 +3043,49 @@ versionRange="[1,2)"
             .unwrap_err()
             .contains("unsafe path")
         );
+
+        // A supplied sandbox root must not be a symlink, even when its
+        // canonical target is otherwise a valid sandbox directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let root_link = root.with_extension("root-link");
+            symlink(&root, &root_link).unwrap();
+
+            let error = build_placement_manifest(
+                &report,
+                &assignments,
+                "1.21.4",
+                LoaderKind::NeoForge,
+                &root_link,
+                Path::new("mods"),
+            )
+            .unwrap_err();
+
+            assert!(error.contains("sandbox root must be a real directory"));
+            std::fs::remove_file(&root_link).unwrap();
+
+            // Reject a symlink in an intermediate destination component,
+            // even when it points to a directory inside the sandbox.
+            let real_target = root.join("real-target");
+            std::fs::create_dir_all(real_target.join("mods")).unwrap();
+
+            let intermediate_link = root.join("linked-target");
+            symlink(&real_target, &intermediate_link).unwrap();
+
+            let error = build_placement_manifest(
+                &report,
+                &assignments,
+                "1.21.4",
+                LoaderKind::NeoForge,
+                &root,
+                Path::new("linked-target/mods"),
+            )
+            .unwrap_err();
+
+            assert!(error.contains("target mods directory path contains a symlink"));
+        }
 
         std::fs::write(mods_dir.join("mod.jar"), b"already-there").unwrap();
         assert!(

@@ -3305,16 +3305,47 @@ fn parse_mod_scan_mods_dir(args: &[String]) -> Result<Option<std::path::PathBuf>
     Ok(result)
 }
 
+fn parse_mod_scan_destination_mods_dir(
+    args: &[String],
+) -> Result<Option<std::path::PathBuf>, String> {
+    let mut result = None;
+    for (index, arg) in args.iter().enumerate() {
+        let value = if arg == "--destination-mods-dir" {
+            Some(
+                args.get(index + 1)
+                    .ok_or("--destination-mods-dir requires a relative directory")?
+                    .as_str(),
+            )
+        } else {
+            arg.strip_prefix("--destination-mods-dir=")
+        };
+
+        if let Some(value) = value {
+            if value.is_empty() || value.starts_with("--") {
+                return Err(
+                    "--destination-mods-dir requires a non-empty relative directory".into(),
+                );
+            }
+            if result.is_some() {
+                return Err("Duplicate --destination-mods-dir argument".into());
+            }
+            result = Some(std::path::PathBuf::from(value));
+        }
+    }
+    Ok(result)
+}
+
 fn run_mod_scan_manifest(
     project_root: &Path,
     target_loader: mod_detect::LoaderKind,
     minecraft_version: &str,
-    mods_relative_dir: &Path,
+    source_relative_dir: &Path,
+    destination_relative_dir: &Path,
 ) -> Result<(), String> {
     let sandbox = project_root.join("sandbox");
-    let source_dir = sandbox.join(mods_relative_dir);
+    let source_dir = sandbox.join(source_relative_dir);
 
-    // Manifest mode deliberately scans only the explicitly selected directory.
+    // Scan only the explicitly selected source directory.
     let report = mod_detect::scan_mod_directories(&[source_dir]);
     let assignments =
         mod_detect::plan_assignments_for_minecraft(&report, target_loader, Some(minecraft_version));
@@ -3324,7 +3355,7 @@ fn run_mod_scan_manifest(
         minecraft_version,
         target_loader,
         &sandbox,
-        mods_relative_dir,
+        destination_relative_dir,
     )?;
     let json = mod_detect::placement_manifest_to_json(&manifest)?;
 
@@ -3470,7 +3501,7 @@ fn main() {
             println!("Read-only window commands:");
             println!("  --mode mod-scan --target-loader <loader> --minecraft-version <version>");
             println!(
-                "  --mode mod-scan --target-loader <loader> --minecraft-version <version> --emit-manifest --mods-dir <relative-path>"
+                "  --mode mod-scan --target-loader <loader> --minecraft-version <version> --emit-manifest --mods-dir <source-relative-path> --destination-mods-dir <target-relative-path>"
             );
             println!("  --mode window-discovery");
             println!("  --mode window-accessibility --pid <PID>");
@@ -3527,6 +3558,13 @@ fn main() {
                 std::process::exit(2);
             }
         };
+        let destination_mods_dir = match parse_mod_scan_destination_mods_dir(&args) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("[ModScan] {error}");
+                std::process::exit(2);
+            }
+        };
 
         if emit_manifest {
             let loader = match target_loader {
@@ -3550,13 +3588,28 @@ fn main() {
                     std::process::exit(2);
                 }
             };
-            if let Err(error) = run_mod_scan_manifest(&project_root, loader, version, mods_dir) {
+            let destination_mods_dir = match destination_mods_dir.as_deref() {
+                Some(path) => path,
+                None => {
+                    eprintln!("[ModScan] --emit-manifest requires --destination-mods-dir");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(error) = run_mod_scan_manifest(
+                &project_root,
+                loader,
+                version,
+                mods_dir,
+                destination_mods_dir,
+            ) {
                 eprintln!("[ModScan] Manifest rejected: {error}");
                 std::process::exit(2);
             }
         } else {
-            if mods_dir.is_some() {
-                eprintln!("[ModScan] --mods-dir requires --emit-manifest");
+            if mods_dir.is_some() || destination_mods_dir.is_some() {
+                eprintln!(
+                    "[ModScan] --mods-dir and --destination-mods-dir require --emit-manifest"
+                );
                 std::process::exit(2);
             }
             run_mod_scan(&project_root, target_loader, minecraft_version.as_deref());

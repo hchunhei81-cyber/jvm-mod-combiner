@@ -3238,7 +3238,106 @@ fn parse_mod_scan_target_loader(args: &[String]) -> Result<Option<mod_detect::Lo
     Ok(Some(loader))
 }
 
-fn run_mod_scan(project_root: &Path, target_loader: Option<mod_detect::LoaderKind>) {
+fn parse_mod_scan_minecraft_version(args: &[String]) -> Result<Option<String>, String> {
+    let mut result: Option<String> = None;
+    for (index, arg) in args.iter().enumerate() {
+        let value = if arg == "--minecraft-version" {
+            Some(
+                args.get(index + 1)
+                    .ok_or("--minecraft-version requires a version")?
+                    .as_str(),
+            )
+        } else {
+            arg.strip_prefix("--minecraft-version=")
+        };
+
+        if let Some(value) = value {
+            if value.is_empty() || value.starts_with("--") {
+                return Err("--minecraft-version requires a non-empty version".to_owned());
+            }
+            if result.is_some() {
+                return Err("Duplicate --minecraft-version argument".to_owned());
+            }
+            result = Some(value.to_owned());
+        }
+    }
+    Ok(result)
+}
+
+fn parse_mod_scan_emit_manifest(args: &[String]) -> Result<bool, String> {
+    let mut supplied = false;
+    for arg in args {
+        if arg == "--emit-manifest" {
+            if supplied {
+                return Err("Duplicate --emit-manifest argument".into());
+            }
+            supplied = true;
+        } else if arg.starts_with("--emit-manifest=") {
+            return Err("--emit-manifest does not accept a value".into());
+        }
+    }
+    Ok(supplied)
+}
+
+fn parse_mod_scan_mods_dir(args: &[String]) -> Result<Option<std::path::PathBuf>, String> {
+    let mut result = None;
+    for (index, arg) in args.iter().enumerate() {
+        let value = if arg == "--mods-dir" {
+            Some(
+                args.get(index + 1)
+                    .ok_or("--mods-dir requires a relative directory")?
+                    .as_str(),
+            )
+        } else {
+            arg.strip_prefix("--mods-dir=")
+        };
+
+        if let Some(value) = value {
+            if value.is_empty() || value.starts_with("--") {
+                return Err("--mods-dir requires a non-empty relative directory".into());
+            }
+            if result.is_some() {
+                return Err("Duplicate --mods-dir argument".into());
+            }
+            result = Some(std::path::PathBuf::from(value));
+        }
+    }
+    Ok(result)
+}
+
+fn run_mod_scan_manifest(
+    project_root: &Path,
+    target_loader: mod_detect::LoaderKind,
+    minecraft_version: &str,
+    mods_relative_dir: &Path,
+) -> Result<(), String> {
+    let sandbox = project_root.join("sandbox");
+    let source_dir = sandbox.join(mods_relative_dir);
+
+    // Manifest mode deliberately scans only the explicitly selected directory.
+    let report = mod_detect::scan_mod_directories(&[source_dir]);
+    let assignments =
+        mod_detect::plan_assignments_for_minecraft(&report, target_loader, Some(minecraft_version));
+    let manifest = mod_detect::build_placement_manifest(
+        &report,
+        &assignments,
+        minecraft_version,
+        target_loader,
+        &sandbox,
+        mods_relative_dir,
+    )?;
+    let json = mod_detect::placement_manifest_to_json(&manifest)?;
+
+    // stdout is reserved for machine-readable JSON in this mode.
+    println!("{json}");
+    Ok(())
+}
+
+fn run_mod_scan(
+    project_root: &Path,
+    target_loader: Option<mod_detect::LoaderKind>,
+    minecraft_version: Option<&str>,
+) {
     let sandbox = project_root.join("sandbox");
     let directories = [sandbox.join("mods"), sandbox.join("forge_env").join("mods")];
 
@@ -3301,8 +3400,13 @@ fn run_mod_scan(project_root: &Path, target_loader: Option<mod_detect::LoaderKin
     match target_loader {
         Some(loader) => {
             println!("=== Loader Candidate Evaluation: {} ===", loader.as_str());
+            println!(
+                "[TARGET] Minecraft version: {}",
+                minecraft_version.unwrap_or("UNSPECIFIED")
+            );
 
-            let plan = mod_detect::plan_assignments(&report, loader);
+            let plan =
+                mod_detect::plan_assignments_for_minecraft(&report, loader, minecraft_version);
             let assigned = plan
                 .iter()
                 .filter(|item| matches!(item.status, mod_detect::AssignmentStatus::Assigned(_)))
@@ -3332,6 +3436,7 @@ fn run_mod_scan(project_root: &Path, target_loader: Option<mod_detect::LoaderKin
             println!("=== Loader Candidate Evaluation ===");
             println!("[SKIP] No target Loader specified.");
             println!("[INFO] Use --target-loader fabric|forge|neoforge to evaluate.");
+            println!("[INFO] Supply --minecraft-version <version> for strict eligibility.");
         }
     }
 
@@ -3347,7 +3452,7 @@ fn run_mod_scan(project_root: &Path, target_loader: Option<mod_detect::LoaderKin
     println!();
     println!("[NOTICE] Read-only scan. No files were moved or modified.");
     println!(
-        "[NOTICE] Loader eligibility does not yet validate Minecraft or dependency version ranges."
+        "[NOTICE] Strict evaluation requires --minecraft-version; no files were moved or modified."
     );
 }
 
@@ -3363,7 +3468,10 @@ fn main() {
             println!("  jvm-mod-combiner --mode <MODE>");
             println!();
             println!("Read-only window commands:");
-            println!("  --mode mod-scan  (read-only Mod metadata scan)");
+            println!("  --mode mod-scan --target-loader <loader> --minecraft-version <version>");
+            println!(
+                "  --mode mod-scan --target-loader <loader> --minecraft-version <version> --emit-manifest --mods-dir <relative-path>"
+            );
             println!("  --mode window-discovery");
             println!("  --mode window-accessibility --pid <PID>");
             println!("  --mode window-verify --window-id <ID>");
@@ -3398,7 +3506,61 @@ fn main() {
                 std::process::exit(2);
             }
         };
-        run_mod_scan(&project_root, target_loader);
+        let minecraft_version = match parse_mod_scan_minecraft_version(&args) {
+            Ok(version) => version,
+            Err(error) => {
+                eprintln!("[ModScan] {error}");
+                std::process::exit(2);
+            }
+        };
+        let emit_manifest = match parse_mod_scan_emit_manifest(&args) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("[ModScan] {error}");
+                std::process::exit(2);
+            }
+        };
+        let mods_dir = match parse_mod_scan_mods_dir(&args) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("[ModScan] {error}");
+                std::process::exit(2);
+            }
+        };
+
+        if emit_manifest {
+            let loader = match target_loader {
+                Some(loader) => loader,
+                None => {
+                    eprintln!("[ModScan] --emit-manifest requires --target-loader");
+                    std::process::exit(2);
+                }
+            };
+            let version = match minecraft_version.as_deref() {
+                Some(version) => version,
+                None => {
+                    eprintln!("[ModScan] --emit-manifest requires --minecraft-version");
+                    std::process::exit(2);
+                }
+            };
+            let mods_dir = match mods_dir.as_deref() {
+                Some(path) => path,
+                None => {
+                    eprintln!("[ModScan] --emit-manifest requires --mods-dir");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(error) = run_mod_scan_manifest(&project_root, loader, version, mods_dir) {
+                eprintln!("[ModScan] Manifest rejected: {error}");
+                std::process::exit(2);
+            }
+        } else {
+            if mods_dir.is_some() {
+                eprintln!("[ModScan] --mods-dir requires --emit-manifest");
+                std::process::exit(2);
+            }
+            run_mod_scan(&project_root, target_loader, minecraft_version.as_deref());
+        }
         return;
     }
 
@@ -5622,5 +5784,106 @@ mod build_classpath_dedup_tests {
             ]
         );
         assert_eq!(seen.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod mod_scan_manifest_cli_parser_tests {
+    use super::{parse_mod_scan_emit_manifest, parse_mod_scan_mods_dir};
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_manifest_flag_and_mods_dir_forms() {
+        assert!(parse_mod_scan_emit_manifest(&args(&["--emit-manifest"])).unwrap());
+        assert_eq!(
+            parse_mod_scan_mods_dir(&args(&["--mods-dir", "forge_env/mods"]))
+                .unwrap()
+                .as_deref(),
+            Some(std::path::Path::new("forge_env/mods"))
+        );
+        assert_eq!(
+            parse_mod_scan_mods_dir(&args(&["--mods-dir=mods"]))
+                .unwrap()
+                .as_deref(),
+            Some(std::path::Path::new("mods"))
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_or_malformed_manifest_flags() {
+        assert!(
+            parse_mod_scan_emit_manifest(&args(&["--emit-manifest", "--emit-manifest"])).is_err()
+        );
+        assert!(parse_mod_scan_emit_manifest(&args(&["--emit-manifest=true"])).is_err());
+        assert!(parse_mod_scan_mods_dir(&args(&["--mods-dir"])).is_err());
+        assert!(parse_mod_scan_mods_dir(&args(&["--mods-dir="])).is_err());
+        assert!(parse_mod_scan_mods_dir(&args(&["--mods-dir", "--emit-manifest"])).is_err());
+        assert!(
+            parse_mod_scan_mods_dir(&args(&["--mods-dir", "mods", "--mods-dir=other"])).is_err()
+        );
+    }
+
+    #[test]
+    fn returns_absent_when_manifest_flags_are_not_supplied() {
+        assert!(!parse_mod_scan_emit_manifest(&args(&["--mode", "mod-scan"])).unwrap());
+        assert!(
+            parse_mod_scan_mods_dir(&args(&["--mode", "mod-scan"]))
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod mod_scan_minecraft_version_parser_tests {
+    use super::parse_mod_scan_minecraft_version;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn accepts_separate_and_equals_minecraft_version_forms() {
+        assert_eq!(
+            parse_mod_scan_minecraft_version(&args(&["--minecraft-version", "1.21.4"]))
+                .unwrap()
+                .as_deref(),
+            Some("1.21.4")
+        );
+        assert_eq!(
+            parse_mod_scan_minecraft_version(&args(&["--minecraft-version=1.21.4"]))
+                .unwrap()
+                .as_deref(),
+            Some("1.21.4")
+        );
+    }
+
+    #[test]
+    fn rejects_missing_empty_flag_like_and_duplicate_minecraft_versions() {
+        assert!(parse_mod_scan_minecraft_version(&args(&["--minecraft-version"])).is_err());
+        assert!(parse_mod_scan_minecraft_version(&args(&["--minecraft-version="])).is_err());
+        assert!(
+            parse_mod_scan_minecraft_version(&args(&["--minecraft-version", "--target-loader"]))
+                .is_err()
+        );
+        assert!(
+            parse_mod_scan_minecraft_version(&args(&[
+                "--minecraft-version",
+                "1.21.4",
+                "--minecraft-version=1.20.1"
+            ]))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn returns_none_when_minecraft_version_is_not_supplied() {
+        assert_eq!(
+            parse_mod_scan_minecraft_version(&args(&["--mode", "mod-scan"])).unwrap(),
+            None
+        );
     }
 }

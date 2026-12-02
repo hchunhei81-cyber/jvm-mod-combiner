@@ -1,8 +1,9 @@
+use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,6 +117,8 @@ pub struct ModAssignment {
 }
 
 const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_JAR_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SCANNED_JARS: usize = 4096;
 
 fn read_metadata<R: Read>(reader: &mut R) -> Result<String, String> {
     let mut bytes = Vec::new();
@@ -1300,6 +1303,15 @@ fn validate_zip_structure(path: &Path, archive: &mut ZipArchive<File>) -> Result
 }
 
 pub fn scan_mod_jar(path: &Path) -> Result<ModMetadata, String> {
+    let file_size = fs::metadata(path)
+        .map_err(|e| format!("cannot inspect JAR size: {e}"))?
+        .len();
+    if file_size > MAX_JAR_BYTES {
+        return Err(format!(
+            "JAR exceeds size limit: {} bytes (limit {})",
+            file_size, MAX_JAR_BYTES
+        ));
+    }
     let file = File::open(path).map_err(|e| format!("cannot open JAR: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("invalid JAR/ZIP: {e}"))?;
 
@@ -1360,7 +1372,8 @@ pub fn scan_mod_directories(directories: &[PathBuf]) -> ModScanReport {
         issues: Vec::new(),
     };
 
-    for directory in directories {
+    let mut scanned_jars = 0usize;
+    'directories: for directory in directories {
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1373,18 +1386,21 @@ pub fn scan_mod_directories(directories: &[PathBuf]) -> ModScanReport {
             }
         };
 
+        // read_dir() has no ordering guarantee. Sort successful entries before
+        // applying the global JAR limit so the selected scan set is reproducible.
+        let mut directory_entries = Vec::new();
         for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    report.issues.push(ScanIssue {
-                        jar_path: directory.clone(),
-                        reason: format!("directory entry error: {error}"),
-                    });
-                    continue;
-                }
-            };
+            match entry {
+                Ok(entry) => directory_entries.push(entry),
+                Err(error) => report.issues.push(ScanIssue {
+                    jar_path: directory.clone(),
+                    reason: format!("directory entry error: {error}"),
+                }),
+            }
+        }
+        directory_entries.sort_by_key(|entry| entry.path());
 
+        for entry in directory_entries {
             let path = entry.path();
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
@@ -1406,6 +1422,15 @@ pub fn scan_mod_directories(directories: &[PathBuf]) -> ModScanReport {
                 continue;
             }
 
+            if scanned_jars >= MAX_SCANNED_JARS {
+                report.issues.push(ScanIssue {
+                    jar_path: path,
+                    reason: format!("scan stopped: JAR count limit reached ({MAX_SCANNED_JARS})"),
+                });
+                break 'directories;
+            }
+            scanned_jars += 1;
+
             match scan_mod_jar(&path) {
                 Ok(metadata) => report.mods.push(metadata),
                 Err(reason) => report.issues.push(ScanIssue {
@@ -1416,102 +1441,252 @@ pub fn scan_mod_directories(directories: &[PathBuf]) -> ModScanReport {
         }
     }
 
-    report.mods.sort_by(|a, b| a.id.cmp(&b.id));
+    // Keep report ordering stable, including duplicate IDs and multiple issues
+    // associated with the same directory entry.
+    report
+        .mods
+        .sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.jar_path.cmp(&b.jar_path)));
+    report.issues.sort_by(|a, b| {
+        a.jar_path
+            .cmp(&b.jar_path)
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
     report
 }
 
+/// Compatibility entry point for metadata-only callers and existing tests.
+/// Production CLI evaluation uses `plan_assignments_for_minecraft`.
 pub fn plan_assignments(report: &ModScanReport, target_loader: LoaderKind) -> Vec<ModAssignment> {
+    plan_assignments_internal(report, target_loader, None, false)
+}
+
+/// Strict assignment planner. A missing or invalid Minecraft version fails closed.
+pub fn plan_assignments_for_minecraft(
+    report: &ModScanReport,
+    target_loader: LoaderKind,
+    minecraft_version: Option<&str>,
+) -> Vec<ModAssignment> {
+    plan_assignments_internal(report, target_loader, minecraft_version, true)
+}
+
+fn plan_assignments_internal(
+    report: &ModScanReport,
+    target_loader: LoaderKind,
+    minecraft_version: Option<&str>,
+    strict_minecraft: bool,
+) -> Vec<ModAssignment> {
     let mut counts = BTreeMap::<String, usize>::new();
     for metadata in &report.mods {
         *counts.entry(metadata.id.clone()).or_default() += 1;
     }
 
-    // Only unique Mods explicitly supporting the requested Loader can satisfy dependencies.
-    let compatible: BTreeMap<&str, &ModMetadata> = report
+    let mut rejected: Vec<Option<String>> = vec![None; report.mods.len()];
+
+    // Establish the initial candidate set. Duplicate IDs and unsupported loaders
+    // are never eligible to satisfy another Mod's dependencies.
+    for (index, metadata) in report.mods.iter().enumerate() {
+        if counts.get(&metadata.id).copied() != Some(1) {
+            rejected[index] = Some("duplicate Mod ID".to_owned());
+            continue;
+        }
+        if target_loader == LoaderKind::Unknown {
+            rejected[index] = Some("unknown target Loader".to_owned());
+            continue;
+        }
+        if !metadata.loaders.contains(&target_loader) {
+            rejected[index] = Some(format!(
+                "Mod does not declare support for target Loader {}",
+                target_loader.as_str()
+            ));
+            continue;
+        }
+        if strict_minecraft {
+            let Some(actual) = minecraft_version else {
+                rejected[index] =
+                    Some("active Minecraft version not supplied; assignment denied".to_owned());
+                continue;
+            };
+            if let Some(requirement) = metadata.minecraft_requirement.as_deref() {
+                match dependency_version_matches(target_loader, actual, requirement) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        rejected[index] = Some(format!(
+                            "Minecraft version {actual} does not satisfy {requirement}"
+                        ));
+                        continue;
+                    }
+                    Err(error) => {
+                        rejected[index] = Some(format!(
+                            "cannot safely validate Minecraft requirement: {error}"
+                        ));
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+
+    // A required dependency on Minecraft is checked against the explicit game
+    // version, not against the installed Mod set.
+    if strict_minecraft {
+        for (index, metadata) in report.mods.iter().enumerate() {
+            if rejected[index].is_some() {
+                continue;
+            }
+            for dependency in metadata.dependencies.iter().filter(|dep| {
+                dep.kind == DependencyKind::Required && dep.mandatory && dep.mod_id == "minecraft"
+            }) {
+                let Some(actual) = minecraft_version else {
+                    rejected[index] =
+                        Some("active Minecraft version not supplied; assignment denied".to_owned());
+                    break;
+                };
+                if let Some(requirement) = dependency.version_requirement.as_deref() {
+                    match dependency_version_matches(target_loader, actual, requirement) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            rejected[index] = Some(format!(
+                                "Minecraft version {actual} does not satisfy dependency requirement {requirement}"
+                            ));
+                            break;
+                        }
+                        Err(error) => {
+                            rejected[index] = Some(format!(
+                                "cannot safely validate Minecraft dependency: {error}"
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Build a unique-ID index for candidate lookup.
+    let by_id: BTreeMap<&str, usize> = report
         .mods
         .iter()
-        .filter(|metadata| {
-            counts.get(&metadata.id).copied() == Some(1)
-                && metadata.loaders.contains(&target_loader)
-        })
-        .map(|metadata| (metadata.id.as_str(), metadata))
+        .enumerate()
+        .filter(|(index, _)| rejected[*index].is_none())
+        .map(|(index, metadata)| (metadata.id.as_str(), index))
         .collect();
+
+    // Conflicts are symmetric: either Mod declaring the other as incompatible
+    // rejects both candidates. Do not depend on declaration order.
+    let mut conflict_pairs = Vec::<(usize, usize, String, String)>::new();
+    for (index, metadata) in report.mods.iter().enumerate() {
+        if rejected[index].is_some() {
+            continue;
+        }
+        for other_id in &metadata.conflicts {
+            if let Some(&other_index) = by_id.get(other_id.as_str()) {
+                if other_index != index {
+                    conflict_pairs.push((
+                        index,
+                        other_index,
+                        metadata.id.clone(),
+                        other_id.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    for (left, right, left_id, right_id) in conflict_pairs {
+        if rejected[left].is_none() {
+            rejected[left] = Some(format!("declared conflict with installed Mod: {right_id}"));
+        }
+        if rejected[right].is_none() {
+            rejected[right] = Some(format!("declared conflict with installed Mod: {left_id}"));
+        }
+    }
+
+    // Fixed-point propagation: a Mod cannot remain eligible if any mandatory
+    // dependency is absent, incompatible, rejected, or has an invalid version.
+    loop {
+        let mut changes = Vec::<(usize, String)>::new();
+
+        for (index, metadata) in report.mods.iter().enumerate() {
+            if rejected[index].is_some() {
+                continue;
+            }
+
+            for dependency in metadata.dependencies.iter().filter(|dep| {
+                dep.kind == DependencyKind::Required && dep.mandatory && dep.mod_id != "minecraft"
+            }) {
+                let Some(&installed_index) = by_id.get(dependency.mod_id.as_str()) else {
+                    changes.push((
+                        index,
+                        format!(
+                            "missing required dependency compatible with target Loader: {}",
+                            dependency.mod_id
+                        ),
+                    ));
+                    break;
+                };
+
+                if rejected[installed_index].is_some() {
+                    changes.push((
+                        index,
+                        format!("required dependency {} is rejected", dependency.mod_id),
+                    ));
+                    break;
+                }
+
+                let installed = &report.mods[installed_index];
+                if let Some(requirement) = dependency.version_requirement.as_deref() {
+                    match dependency_version_matches(target_loader, &installed.version, requirement)
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            changes.push((
+                                index,
+                                format!(
+                                    "dependency {} version {} does not satisfy {}",
+                                    dependency.mod_id, installed.version, requirement
+                                ),
+                            ));
+                            break;
+                        }
+                        Err(error) => {
+                            changes.push((
+                                index,
+                                format!(
+                                    "cannot safely validate dependency {}: {}",
+                                    dependency.mod_id, error
+                                ),
+                            ));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if changes.is_empty() {
+            break;
+        }
+
+        let mut changed = false;
+        for (index, reason) in changes {
+            if rejected[index].is_none() {
+                rejected[index] = Some(reason);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 
     report
         .mods
         .iter()
-        .map(|metadata| {
-            let status = if counts.get(&metadata.id).copied().unwrap_or(0) != 1 {
-                AssignmentStatus::Rejected("duplicate Mod ID".to_owned())
-            } else if !metadata.loaders.contains(&target_loader) {
-                AssignmentStatus::Rejected(format!(
-                    "Mod does not declare support for target Loader {}",
-                    target_loader.as_str()
-                ))
-            } else {
-                let mut rejection: Option<String> = None;
-
-                for dependency in metadata
-                    .dependencies
-                    .iter()
-                    .filter(|dep| dep.kind == DependencyKind::Required && dep.mandatory)
-                {
-                    // Minecraft's version is retained in metadata, but the active game version
-                    // is not yet supplied to this planner.
-                    if dependency.mod_id == "minecraft" {
-                        continue;
-                    }
-
-                    let Some(installed) = compatible.get(dependency.mod_id.as_str()) else {
-                        rejection = Some(format!(
-                            "missing required dependency compatible with target Loader: {}",
-                            dependency.mod_id
-                        ));
-                        break;
-                    };
-
-                    if let Some(requirement) = dependency.version_requirement.as_deref() {
-                        match dependency_version_matches(
-                            target_loader,
-                            &installed.version,
-                            requirement,
-                        ) {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                rejection = Some(format!(
-                                    "dependency {} version {} does not satisfy {}",
-                                    dependency.mod_id, installed.version, requirement
-                                ));
-                                break;
-                            }
-                            Err(error) => {
-                                rejection = Some(format!(
-                                    "cannot safely validate dependency {}: {}",
-                                    dependency.mod_id, error
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if rejection.is_none() {
-                    if let Some(conflict) = metadata
-                        .conflicts
-                        .iter()
-                        .find(|id| compatible.contains_key(id.as_str()))
-                    {
-                        rejection =
-                            Some(format!("declared conflict with installed Mod: {conflict}"));
-                    }
-                }
-
-                match rejection {
-                    Some(reason) => AssignmentStatus::Rejected(reason),
-                    None => AssignmentStatus::Assigned(target_loader),
-                }
+        .enumerate()
+        .map(|(index, metadata)| {
+            let status = match &rejected[index] {
+                Some(reason) => AssignmentStatus::Rejected(reason.clone()),
+                None => AssignmentStatus::Assigned(target_loader),
             };
-
             ModAssignment {
                 mod_id: metadata.id.clone(),
                 jar_path: metadata.jar_path.clone(),
@@ -1519,6 +1694,244 @@ pub fn plan_assignments(report: &ModScanReport, target_loader: LoaderKind) -> Ve
             }
         })
         .collect()
+}
+
+/// A read-only, deterministic plan for placing scanned JARs into one Loader sandbox.
+/// Building this structure never creates, moves, copies, or modifies files.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlacementManifest {
+    pub schema_version: u32,
+    pub minecraft_version: String,
+    pub target_loader: String,
+    pub sandbox_root: PathBuf,
+    pub mods_directory: PathBuf,
+    pub entries: Vec<PlacementEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlacementEntry {
+    pub mod_id: String,
+    pub version: String,
+    pub loader: String,
+    pub source_jar: PathBuf,
+    pub destination_jar: PathBuf,
+}
+
+/// Build a fail-closed placement manifest.
+///
+/// `mods_relative_dir` must be an explicit, existing directory beneath `sandbox_root`.
+/// No Loader-specific directory convention is inferred by this function.
+pub fn build_placement_manifest(
+    report: &ModScanReport,
+    assignments: &[ModAssignment],
+    minecraft_version: &str,
+    target_loader: LoaderKind,
+    sandbox_root: &Path,
+    mods_relative_dir: &Path,
+) -> Result<PlacementManifest, String> {
+    if minecraft_version.trim().is_empty() {
+        return Err("Minecraft version must not be empty".to_owned());
+    }
+    if target_loader == LoaderKind::Unknown {
+        return Err("Unknown target Loader is not eligible for placement".to_owned());
+    }
+    if !report.issues.is_empty() {
+        return Err(format!(
+            "scan report contains {} issue(s); refusing to build an incomplete manifest",
+            report.issues.len()
+        ));
+    }
+    if report.mods.is_empty() {
+        return Err("scan report contains no mods".to_owned());
+    }
+    if assignments.len() != report.mods.len() {
+        return Err(format!(
+            "assignment count mismatch: {} assignments for {} scanned mods",
+            assignments.len(),
+            report.mods.len()
+        ));
+    }
+
+    let canonical_root = std::fs::canonicalize(sandbox_root)
+        .map_err(|error| format!("cannot canonicalize sandbox root: {error}"))?;
+    let root_metadata = std::fs::symlink_metadata(&canonical_root)
+        .map_err(|error| format!("cannot inspect sandbox root: {error}"))?;
+    if !root_metadata.is_dir() || root_metadata.file_type().is_symlink() {
+        return Err("sandbox root must be a real directory".to_owned());
+    }
+
+    if mods_relative_dir.as_os_str().is_empty() || mods_relative_dir.is_absolute() {
+        return Err("mods directory must be a non-empty relative path".to_owned());
+    }
+    if mods_relative_dir
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err("mods directory contains an unsafe path component".to_owned());
+    }
+
+    let requested_mods_dir = canonical_root.join(mods_relative_dir);
+    let mods_metadata = std::fs::symlink_metadata(&requested_mods_dir)
+        .map_err(|error| format!("cannot inspect target mods directory: {error}"))?;
+    if mods_metadata.file_type().is_symlink() || !mods_metadata.is_dir() {
+        return Err("target mods directory must be a real directory, not a symlink".to_owned());
+    }
+
+    let canonical_mods_dir = std::fs::canonicalize(&requested_mods_dir)
+        .map_err(|error| format!("cannot canonicalize target mods directory: {error}"))?;
+    if !canonical_mods_dir.starts_with(&canonical_root) {
+        return Err("target mods directory escapes the sandbox root".to_owned());
+    }
+
+    let mut metadata_by_id = BTreeMap::new();
+    for metadata in &report.mods {
+        if metadata.id.trim().is_empty() {
+            return Err("scan report contains an empty mod ID".to_owned());
+        }
+        if metadata_by_id
+            .insert(metadata.id.as_str(), metadata)
+            .is_some()
+        {
+            return Err(format!("duplicate mod ID in scan report: {}", metadata.id));
+        }
+    }
+
+    let mut assignment_by_id = BTreeMap::new();
+    for assignment in assignments {
+        if assignment_by_id
+            .insert(assignment.mod_id.as_str(), assignment)
+            .is_some()
+        {
+            return Err(format!(
+                "duplicate assignment for mod ID: {}",
+                assignment.mod_id
+            ));
+        }
+    }
+
+    let mut seen_sources = BTreeSet::new();
+    let mut seen_destinations = BTreeSet::new();
+    let mut entries = Vec::with_capacity(report.mods.len());
+
+    for (mod_id, metadata) in &metadata_by_id {
+        let assignment = assignment_by_id
+            .get(mod_id)
+            .ok_or_else(|| format!("missing assignment for mod: {mod_id}"))?;
+
+        if assignment.jar_path != metadata.jar_path {
+            return Err(format!(
+                "assignment source path does not match scanned metadata for mod: {mod_id}"
+            ));
+        }
+
+        match &assignment.status {
+            AssignmentStatus::Assigned(loader) if *loader == target_loader => {}
+            AssignmentStatus::Assigned(loader) => {
+                return Err(format!(
+                    "mod {mod_id} was assigned to {}, not target {}",
+                    loader.as_str(),
+                    target_loader.as_str()
+                ));
+            }
+            AssignmentStatus::Rejected(reason) => {
+                return Err(format!(
+                    "mod {mod_id} was rejected by the assignment planner: {reason}"
+                ));
+            }
+        }
+
+        let source_metadata = std::fs::symlink_metadata(&metadata.jar_path)
+            .map_err(|error| format!("cannot inspect source JAR for {mod_id}: {error}"))?;
+        if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
+            return Err(format!(
+                "source JAR for {mod_id} must be a regular non-symlink file"
+            ));
+        }
+
+        let canonical_source = std::fs::canonicalize(&metadata.jar_path)
+            .map_err(|error| format!("cannot canonicalize source JAR for {mod_id}: {error}"))?;
+        if !canonical_source.starts_with(&canonical_root) {
+            return Err(format!(
+                "source JAR for {mod_id} is outside the sandbox root"
+            ));
+        }
+        if !seen_sources.insert(canonical_source.clone()) {
+            return Err(format!(
+                "multiple mods refer to the same source JAR: {mod_id}"
+            ));
+        }
+
+        let file_name = canonical_source
+            .file_name()
+            .ok_or_else(|| format!("source JAR for {mod_id} has no filename"))?;
+        let file_name_text = file_name
+            .to_str()
+            .ok_or_else(|| format!("source JAR filename for {mod_id} is not valid UTF-8"))?;
+        if file_name_text.is_empty() {
+            return Err(format!("source JAR for {mod_id} has an empty filename"));
+        }
+
+        // Case-fold to detect collisions on common case-insensitive filesystems.
+        let destination_key = file_name_text.to_lowercase();
+        if !seen_destinations.insert(destination_key) {
+            return Err(format!(
+                "destination filename collision detected for mod: {mod_id}"
+            ));
+        }
+
+        let destination = canonical_mods_dir.join(file_name);
+        match std::fs::symlink_metadata(&destination) {
+            Ok(_) => {
+                return Err(format!(
+                    "destination already exists for mod {mod_id}: {}",
+                    destination.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot inspect destination for mod {mod_id}: {error}"
+                ));
+            }
+        }
+
+        entries.push(PlacementEntry {
+            mod_id: metadata.id.clone(),
+            version: metadata.version.clone(),
+            loader: target_loader.as_str().to_owned(),
+            source_jar: canonical_source,
+            destination_jar: destination,
+        });
+    }
+
+    if assignment_by_id.len() != metadata_by_id.len()
+        || assignment_by_id
+            .keys()
+            .any(|id| !metadata_by_id.contains_key(id))
+    {
+        return Err("assignment set does not exactly match scanned mod set".to_owned());
+    }
+
+    entries.sort_by(|left, right| {
+        left.mod_id
+            .cmp(&right.mod_id)
+            .then_with(|| left.source_jar.cmp(&right.source_jar))
+    });
+
+    Ok(PlacementManifest {
+        schema_version: 1,
+        minecraft_version: minecraft_version.to_owned(),
+        target_loader: target_loader.as_str().to_owned(),
+        sandbox_root: canonical_root,
+        mods_directory: canonical_mods_dir,
+        entries,
+    })
+}
+
+/// Serialize a placement manifest as deterministic, pretty-printed JSON.
+pub fn placement_manifest_to_json(manifest: &PlacementManifest) -> Result<String, String> {
+    serde_json::to_string_pretty(manifest)
+        .map_err(|error| format!("failed to serialize placement manifest: {error}"))
 }
 
 #[cfg(test)]
@@ -1946,6 +2359,12 @@ versionRange="[1,2)"
             AssignmentStatus::Rejected(reason)
                 if reason.contains("declared conflict")
         ));
+        let second_result = plan.iter().find(|item| item.mod_id == "second").unwrap();
+        assert!(matches!(
+            &second_result.status,
+            AssignmentStatus::Rejected(reason)
+                if reason.contains("declared conflict")
+        ));
     }
 
     #[test]
@@ -2154,5 +2573,467 @@ versionRange="[1,2)"
         };
         let plan = plan_assignments(&report, LoaderKind::Fabric);
         assert!(matches!(plan[0].status, AssignmentStatus::Rejected(_)));
+    }
+
+    #[test]
+    fn strict_minecraft_planner_rejects_missing_game_version() {
+        let metadata = test_metadata(
+            "strict_missing_mc",
+            "1.0.0",
+            LoaderKind::Fabric,
+            vec![],
+            vec![],
+        );
+        let report = ModScanReport {
+            mods: vec![metadata],
+            issues: vec![],
+        };
+        let plan = plan_assignments_for_minecraft(&report, LoaderKind::Fabric, None);
+
+        assert!(matches!(
+            &plan[0].status,
+            AssignmentStatus::Rejected(reason)
+                if reason.contains("active Minecraft version not supplied")
+        ));
+    }
+
+    #[test]
+    fn strict_minecraft_planner_rejects_metadata_version_mismatch() {
+        let mut metadata = test_metadata(
+            "strict_mc_requirement",
+            "1.0.0",
+            LoaderKind::Fabric,
+            vec![],
+            vec![],
+        );
+        metadata.minecraft_requirement = Some("^1.20.0".to_owned());
+        let report = ModScanReport {
+            mods: vec![metadata],
+            issues: vec![],
+        };
+        let plan = plan_assignments_for_minecraft(&report, LoaderKind::Fabric, Some("1.19.4"));
+
+        assert!(matches!(
+            &plan[0].status,
+            AssignmentStatus::Rejected(reason) if reason.contains("does not satisfy")
+        ));
+    }
+
+    #[test]
+    fn strict_minecraft_planner_checks_mandatory_minecraft_dependency() {
+        let metadata = test_metadata(
+            "strict_mc_dependency",
+            "1.0.0",
+            LoaderKind::Fabric,
+            vec![ModDependency {
+                mod_id: "minecraft".to_owned(),
+                mandatory: true,
+                kind: DependencyKind::Required,
+                version_requirement: Some("^1.20.0".to_owned()),
+            }],
+            vec![],
+        );
+        let report = ModScanReport {
+            mods: vec![metadata],
+            issues: vec![],
+        };
+        let plan = plan_assignments_for_minecraft(&report, LoaderKind::Fabric, Some("1.19.4"));
+
+        assert!(matches!(
+            &plan[0].status,
+            AssignmentStatus::Rejected(reason)
+                if reason.contains("Minecraft version")
+                    && reason.contains("dependency requirement")
+        ));
+    }
+
+    #[test]
+    fn strict_minecraft_planner_rejects_unknown_target_loader() {
+        let metadata = test_metadata(
+            "strict_unknown_loader",
+            "1.0.0",
+            LoaderKind::NeoForge,
+            vec![],
+            vec![],
+        );
+        let report = ModScanReport {
+            mods: vec![metadata],
+            issues: vec![],
+        };
+        let plan = plan_assignments_for_minecraft(&report, LoaderKind::Unknown, Some("1.21.4"));
+
+        assert!(matches!(
+            &plan[0].status,
+            AssignmentStatus::Rejected(reason) if reason.contains("unknown target Loader")
+        ));
+    }
+
+    #[test]
+    fn strict_minecraft_planner_propagates_rejection_through_dependency_chain() {
+        let middle = test_metadata(
+            "strict_middle",
+            "1.0.0",
+            LoaderKind::NeoForge,
+            vec![ModDependency {
+                mod_id: "strict_missing_leaf".to_owned(),
+                mandatory: true,
+                kind: DependencyKind::Required,
+                version_requirement: None,
+            }],
+            vec![],
+        );
+        let root = test_metadata(
+            "strict_root",
+            "1.0.0",
+            LoaderKind::NeoForge,
+            vec![ModDependency {
+                mod_id: "strict_middle".to_owned(),
+                mandatory: true,
+                kind: DependencyKind::Required,
+                version_requirement: None,
+            }],
+            vec![],
+        );
+        let report = ModScanReport {
+            mods: vec![root, middle],
+            issues: vec![],
+        };
+        let plan = plan_assignments_for_minecraft(&report, LoaderKind::NeoForge, Some("1.21.4"));
+
+        for id in ["strict_root", "strict_middle"] {
+            let assignment = plan.iter().find(|item| item.mod_id == id).unwrap();
+            assert!(
+                matches!(&assignment.status, AssignmentStatus::Rejected(_)),
+                "{id} unexpectedly remained eligible: {:?}",
+                assignment.status
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_jar_before_zip_open() {
+        let path = test_path("oversized-jar-limit.jar");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_JAR_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = scan_mod_jar(&path).unwrap_err();
+        assert!(
+            error.contains("JAR exceeds size limit"),
+            "unexpected error: {error}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn directory_scan_enforces_jar_count_limit() {
+        let directory = test_path("jar-count-limit");
+        std::fs::create_dir_all(&directory).unwrap();
+
+        for index in 0..=MAX_SCANNED_JARS {
+            std::fs::write(directory.join(format!("mod-{index:04}.jar")), b"").unwrap();
+        }
+
+        let report = scan_mod_directories(std::slice::from_ref(&directory));
+        assert_eq!(report.issues.len(), MAX_SCANNED_JARS + 1);
+        let limit_issues: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|issue| issue.reason.contains("JAR count limit reached"))
+            .collect();
+        assert_eq!(limit_issues.len(), 1);
+
+        // The lexically first MAX_SCANNED_JARS entries must be scanned;
+        // the next entry must be the one rejected by the global limit.
+        for index in 0..MAX_SCANNED_JARS {
+            let expected_path = directory.join(format!("mod-{index:04}.jar"));
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.jar_path == expected_path
+                        && !issue.reason.contains("JAR count limit reached")
+                }),
+                "expected sorted entry to be scanned: {}",
+                expected_path.display()
+            );
+        }
+
+        let expected_limited_path = directory.join(format!("mod-{MAX_SCANNED_JARS:04}.jar"));
+        assert_eq!(limit_issues[0].jar_path, expected_limited_path);
+
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn placement_manifest_end_to_end_scans_real_jar_and_remains_read_only() {
+        let root = test_path("manifest-e2e");
+        let input_dir = root.join("input");
+        let mods_dir = root.join("target/mods");
+        std::fs::create_dir_all(&input_dir).unwrap();
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let source = input_dir.join("e2e-manifest-mod.jar");
+        let original_bytes = make_jar(&[(
+            "fabric.mod.json",
+            r#"{
+                "schemaVersion": 1,
+                "id": "e2e_manifest_mod",
+                "version": "1.0.0",
+                "name": "E2E Manifest Mod",
+                "depends": {
+                    "minecraft": "~1.21.4"
+                }
+            }"#,
+        )]);
+        std::fs::write(&source, &original_bytes).unwrap();
+
+        // Exercise the real JAR scanner, not a hand-built ModScanReport.
+        let report = scan_mod_directories(std::slice::from_ref(&input_dir));
+        assert_eq!(
+            report.issues.len(),
+            0,
+            "scanner reported issues: {:?}",
+            report.issues
+        );
+        assert_eq!(report.mods.len(), 1);
+        assert_eq!(report.mods[0].id, "e2e_manifest_mod");
+        assert_eq!(report.mods[0].version, "1.0.0");
+        assert!(report.mods[0].loaders.contains(&LoaderKind::Fabric));
+
+        let assignments =
+            plan_assignments_for_minecraft(&report, LoaderKind::Fabric, Some("1.21.4"));
+        assert_eq!(assignments.len(), 1);
+        assert!(
+            matches!(
+                assignments[0].status,
+                AssignmentStatus::Assigned(LoaderKind::Fabric)
+            ),
+            "unexpected assignment result: {:?}",
+            assignments[0].status
+        );
+
+        let manifest = build_placement_manifest(
+            &report,
+            &assignments,
+            "1.21.4",
+            LoaderKind::Fabric,
+            &root,
+            Path::new("target/mods"),
+        )
+        .unwrap();
+
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.minecraft_version, "1.21.4");
+        assert_eq!(manifest.target_loader, "fabric");
+        assert_eq!(manifest.entries.len(), 1);
+        assert_eq!(manifest.entries[0].mod_id, "e2e_manifest_mod");
+        assert_eq!(manifest.entries[0].version, "1.0.0");
+        assert_eq!(manifest.entries[0].loader, "fabric");
+        assert_eq!(
+            manifest.entries[0].source_jar,
+            std::fs::canonicalize(&source).unwrap()
+        );
+        assert_eq!(
+            manifest.entries[0].destination_jar,
+            std::fs::canonicalize(&mods_dir)
+                .unwrap()
+                .join("e2e-manifest-mod.jar")
+        );
+
+        // Manifest generation must not copy, move, create, or modify JARs.
+        assert_eq!(std::fs::read(&source).unwrap(), original_bytes);
+        assert!(source.is_file());
+        assert!(!manifest.entries[0].destination_jar.exists());
+        assert_eq!(
+            std::fs::read_dir(&mods_dir).unwrap().count(),
+            0,
+            "manifest generation unexpectedly wrote into the target directory"
+        );
+
+        let json = placement_manifest_to_json(&manifest).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["minecraft_version"], "1.21.4");
+        assert_eq!(parsed["target_loader"], "fabric");
+        assert_eq!(parsed["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["entries"][0]["mod_id"], "e2e_manifest_mod");
+
+        // Empty input remains fail-closed.
+        let empty_report = ModScanReport {
+            mods: Vec::new(),
+            issues: Vec::new(),
+        };
+        let empty_error = build_placement_manifest(
+            &empty_report,
+            &[],
+            "1.21.4",
+            LoaderKind::Fabric,
+            &root,
+            Path::new("target/mods"),
+        )
+        .unwrap_err();
+        assert!(empty_error.contains("no mods"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn placement_manifest_builds_sorted_read_only_plan() {
+        let root = test_path("manifest-root");
+        let mods_dir = root.join("forge_env/mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+
+        let source_b = root.join("zeta.jar");
+        let source_a = root.join("alpha.jar");
+        std::fs::write(&source_b, b"jar-b").unwrap();
+        std::fs::write(&source_a, b"jar-a").unwrap();
+
+        let mut metadata_a = test_metadata("alpha", "1.0.0", LoaderKind::NeoForge, vec![], vec![]);
+        metadata_a.jar_path = source_a.clone();
+        let mut metadata_b = test_metadata("zeta", "1.0.0", LoaderKind::NeoForge, vec![], vec![]);
+        metadata_b.jar_path = source_b.clone();
+
+        let report = ModScanReport {
+            mods: vec![metadata_b, metadata_a],
+            issues: vec![],
+        };
+        let assignments =
+            plan_assignments_for_minecraft(&report, LoaderKind::NeoForge, Some("1.21.4"));
+
+        let manifest = build_placement_manifest(
+            &report,
+            &assignments,
+            "1.21.4",
+            LoaderKind::NeoForge,
+            &root,
+            Path::new("forge_env/mods"),
+        )
+        .unwrap();
+
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.entries.len(), 2);
+        assert_eq!(manifest.entries[0].mod_id, "alpha");
+        assert_eq!(manifest.entries[1].mod_id, "zeta");
+        assert_eq!(
+            manifest.entries[0].destination_jar,
+            std::fs::canonicalize(&mods_dir).unwrap().join("alpha.jar")
+        );
+        assert!(!manifest.entries[0].destination_jar.exists());
+        assert!(source_a.exists());
+        assert!(source_b.exists());
+
+        let json = placement_manifest_to_json(&manifest).unwrap();
+        assert!(json.contains("\"schema_version\": 1"));
+        assert!(json.contains("\"target_loader\": \"neoforge\""));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn placement_manifest_rejects_scan_issues_and_rejected_assignments() {
+        let root = test_path("manifest-reject");
+        let mods_dir = root.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        let source = root.join("mod.jar");
+        std::fs::write(&source, b"jar").unwrap();
+
+        let mut metadata = test_metadata(
+            "manifest_mod",
+            "1.0.0",
+            LoaderKind::NeoForge,
+            vec![],
+            vec![],
+        );
+        metadata.jar_path = source;
+        let clean_report = ModScanReport {
+            mods: vec![metadata],
+            issues: vec![],
+        };
+        let mut rejected =
+            plan_assignments_for_minecraft(&clean_report, LoaderKind::NeoForge, Some("1.21.4"));
+        rejected[0].status = AssignmentStatus::Rejected("test rejection".to_owned());
+
+        assert!(
+            build_placement_manifest(
+                &clean_report,
+                &rejected,
+                "1.21.4",
+                LoaderKind::NeoForge,
+                &root,
+                Path::new("mods"),
+            )
+            .unwrap_err()
+            .contains("rejected")
+        );
+
+        let dirty_report = ModScanReport {
+            mods: clean_report.mods.clone(),
+            issues: vec![ScanIssue {
+                jar_path: root.join("bad.jar"),
+                reason: "test scan issue".to_owned(),
+            }],
+        };
+        let accepted =
+            plan_assignments_for_minecraft(&clean_report, LoaderKind::NeoForge, Some("1.21.4"));
+        assert!(
+            build_placement_manifest(
+                &dirty_report,
+                &accepted,
+                "1.21.4",
+                LoaderKind::NeoForge,
+                &root,
+                Path::new("mods"),
+            )
+            .unwrap_err()
+            .contains("scan report")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn placement_manifest_rejects_unsafe_paths_and_existing_destinations() {
+        let root = test_path("manifest-paths");
+        let mods_dir = root.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        let source = root.join("mod.jar");
+        std::fs::write(&source, b"jar").unwrap();
+
+        let mut metadata = test_metadata("path_mod", "1.0.0", LoaderKind::NeoForge, vec![], vec![]);
+        metadata.jar_path = source;
+        let report = ModScanReport {
+            mods: vec![metadata],
+            issues: vec![],
+        };
+        let assignments =
+            plan_assignments_for_minecraft(&report, LoaderKind::NeoForge, Some("1.21.4"));
+
+        assert!(
+            build_placement_manifest(
+                &report,
+                &assignments,
+                "1.21.4",
+                LoaderKind::NeoForge,
+                &root,
+                Path::new("../outside"),
+            )
+            .unwrap_err()
+            .contains("unsafe path")
+        );
+
+        std::fs::write(mods_dir.join("mod.jar"), b"already-there").unwrap();
+        assert!(
+            build_placement_manifest(
+                &report,
+                &assignments,
+                "1.21.4",
+                LoaderKind::NeoForge,
+                &root,
+                Path::new("mods"),
+            )
+            .unwrap_err()
+            .contains("already exists")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

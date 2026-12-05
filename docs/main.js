@@ -291,7 +291,7 @@ document.addEventListener("DOMContentLoaded", () => {
     themeToggle.textContent = theme === "light" ? "DARK" : "LIGHT";
     localStorage.setItem("jvm-combiner-theme", theme);
   }
-  setTheme(localStorage.getItem("jvm-combiner-theme") || "dark");
+  setTheme(localStorage.getItem("jvm-combiner-theme") || "light");
   themeToggle.addEventListener("click", () =>
     setTheme(document.body.classList.contains("light") ? "dark" : "light"),
   );

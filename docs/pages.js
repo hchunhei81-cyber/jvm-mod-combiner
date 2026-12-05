@@ -543,7 +543,7 @@
     localStorage.setItem("jvm-combiner-theme", light ? "light" : "dark");
   }
 
-  setTheme(localStorage.getItem("jvm-combiner-theme") || "dark");
+  setTheme(localStorage.getItem("jvm-combiner-theme") || "light");
   themeToggle.addEventListener("click", () => {
     setTheme(document.body.classList.contains("light") ? "dark" : "light");
   });

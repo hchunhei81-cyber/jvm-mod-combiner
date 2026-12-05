@@ -173,3 +173,160 @@ fn cli_rejects_destination_path_traversal() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+fn create_placement_manifest(root: &Path) -> PathBuf {
+    let source = root.join("sandbox/input/cli-e2e.jar");
+    fs::write(&source, make_fabric_jar()).unwrap();
+
+    let output = run_cli(root, &base_args());
+    assert!(
+        output.status.success(),
+        "mod-scan failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let manifest = root.join("placement-manifest.json");
+    fs::write(&manifest, output.stdout).unwrap();
+    manifest
+}
+
+fn placement_verify_args(root: &Path, manifest: &Path) -> Vec<String> {
+    vec![
+        "--mode".into(),
+        "placement-verify".into(),
+        "--minecraft-version".into(),
+        "1.21.4".into(),
+        "--target-loader".into(),
+        "fabric".into(),
+        "--sandbox-root".into(),
+        fs::canonicalize(root.join("sandbox"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        "--mods-dir".into(),
+        fs::canonicalize(root.join("sandbox/output"))
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        "--manifest".into(),
+        manifest.to_string_lossy().into_owned(),
+    ]
+}
+
+fn run_verify(root: &Path, args: &[String]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_jvm-mod-combiner"))
+        .args(args)
+        .current_dir(root)
+        .output()
+        .expect("failed to launch placement-verify CLI")
+}
+
+#[test]
+fn placement_verify_cli_accepts_both_mode_forms() {
+    let root = temp_project("verify-success");
+    let manifest = create_placement_manifest(&root);
+    let args = placement_verify_args(&root, &manifest);
+
+    let output = run_verify(&root, &args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "verification failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("[PlacementVerify] VALID"));
+
+    let mut equals_args = args.clone();
+    equals_args[0] = format!("--mode={}", equals_args[1]);
+    equals_args.remove(1);
+
+    let output = run_verify(&root, &equals_args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "equals-form verification failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(root.join("sandbox/input/cli-e2e.jar").is_file());
+    assert_eq!(
+        fs::read_dir(root.join("sandbox/output")).unwrap().count(),
+        0
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn placement_verify_cli_rejects_tampered_hash() {
+    let root = temp_project("verify-tampered-hash");
+    let manifest = create_placement_manifest(&root);
+
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    json["entries"][0]["sha256"] = serde_json::Value::String("0".repeat(64));
+    fs::write(&manifest, serde_json::to_vec(&json).unwrap()).unwrap();
+
+    let args = placement_verify_args(&root, &manifest);
+    let output = run_verify(&root, &args);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("REJECTED"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn placement_verify_cli_rejects_duplicate_and_unknown_arguments() {
+    let root = temp_project("verify-bad-args");
+    let manifest = create_placement_manifest(&root);
+    let args = placement_verify_args(&root, &manifest);
+
+    let mut duplicate = args.clone();
+    duplicate.extend(["--manifest".into(), manifest.to_string_lossy().into_owned()]);
+    let output = run_verify(&root, &duplicate);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Duplicate --manifest"));
+
+    let mut unknown = args;
+    unknown.extend(["--force".into(), "yes".into()]);
+    let output = run_verify(&root, &unknown);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Unknown"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn placement_verify_cli_rejects_symlink_manifest() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_project("verify-symlink");
+    let manifest = create_placement_manifest(&root);
+    let link = root.join("manifest-link.json");
+    symlink(&manifest, &link).unwrap();
+
+    let args = placement_verify_args(&root, &link);
+    let output = run_verify(&root, &args);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot safely open manifest"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn placement_verify_cli_rejects_oversized_manifest() {
+    const LIMIT: usize = 4 * 1024 * 1024;
+
+    let root = temp_project("verify-oversized");
+    let manifest = root.join("oversized.json");
+    fs::write(&manifest, vec![b' '; LIMIT + 1]).unwrap();
+
+    let args = placement_verify_args(&root, &manifest);
+    let output = run_verify(&root, &args);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("4 MiB size limit"));
+
+    fs::remove_dir_all(root).unwrap();
+}

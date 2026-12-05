@@ -4,6 +4,9 @@ mod display_topology;
 mod log_hub;
 mod mod_detect;
 mod overlay_ipc;
+mod placement_apply;
+#[allow(dead_code)]
+mod placement_manifest;
 mod runtime_manifest;
 mod window_accessibility;
 mod window_control;
@@ -3335,6 +3338,173 @@ fn parse_mod_scan_destination_mods_dir(
     Ok(result)
 }
 
+fn is_placement_verify_invocation(args: &[String]) -> bool {
+    args.windows(2)
+        .any(|pair| pair[0] == "--mode" && pair[1].eq_ignore_ascii_case("placement-verify"))
+        || args.iter().any(|arg| {
+            arg.strip_prefix("--mode=")
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("placement-verify"))
+        })
+}
+
+fn parse_placement_verify_args(
+    args: &[String],
+) -> Result<
+    (
+        placement_manifest::PlacementManifestContext,
+        std::path::PathBuf,
+    ),
+    String,
+> {
+    use std::collections::BTreeMap;
+
+    let mut values = BTreeMap::<String, String>::new();
+    let mut index = 1;
+
+    while index < args.len() {
+        let arg = &args[index];
+
+        let (key, value, consumed) = if arg == "--mode" {
+            let value = args.get(index + 1).ok_or("--mode requires a value")?;
+            ("--mode".to_owned(), value.clone(), 2)
+        } else if let Some(value) = arg.strip_prefix("--mode=") {
+            ("--mode".to_owned(), value.to_owned(), 1)
+        } else if let Some((key, value)) = arg.split_once('=') {
+            (key.to_owned(), value.to_owned(), 1)
+        } else {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| format!("{arg} requires a value"))?;
+            (arg.clone(), value.clone(), 2)
+        };
+
+        if !matches!(
+            key.as_str(),
+            "--mode"
+                | "--minecraft-version"
+                | "--target-loader"
+                | "--sandbox-root"
+                | "--mods-dir"
+                | "--manifest"
+        ) {
+            return Err(format!("Unknown placement-verify argument: {key}"));
+        }
+
+        if value.is_empty() || (key != "--manifest" && value.starts_with("--")) {
+            return Err(format!("{key} requires a non-empty value"));
+        }
+
+        if values.insert(key.clone(), value).is_some() {
+            return Err(format!("Duplicate {key} argument"));
+        }
+
+        index += consumed;
+    }
+
+    let required = |key: &str| -> Result<String, String> {
+        values
+            .get(key)
+            .cloned()
+            .ok_or_else(|| format!("placement-verify requires {key}"))
+    };
+
+    if !required("--mode")?.eq_ignore_ascii_case("placement-verify") {
+        return Err("placement-verify requires --mode placement-verify".into());
+    }
+
+    let loader = required("--target-loader")?.to_ascii_lowercase();
+    if !matches!(loader.as_str(), "fabric" | "forge" | "neoforge") {
+        return Err(format!("Unsupported target Loader: {loader}"));
+    }
+
+    let context = placement_manifest::PlacementManifestContext {
+        minecraft_version: required("--minecraft-version")?,
+        target_loader: loader,
+        sandbox_root: std::path::PathBuf::from(required("--sandbox-root")?),
+        mods_directory: std::path::PathBuf::from(required("--mods-dir")?),
+    };
+
+    let manifest_path = std::path::PathBuf::from(required("--manifest")?);
+    if !manifest_path.is_absolute() {
+        return Err("--manifest must be an absolute path".into());
+    }
+
+    Ok((context, manifest_path))
+}
+
+fn run_placement_verify(
+    context: &placement_manifest::PlacementManifestContext,
+    manifest_path: &Path,
+) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+
+    let mut file = options
+        .open(manifest_path)
+        .map_err(|e| format!("cannot safely open manifest: {e}"))?;
+
+    let before = file
+        .metadata()
+        .map_err(|e| format!("cannot inspect manifest: {e}"))?;
+
+    if !before.is_file() {
+        return Err("manifest is not a regular file".into());
+    }
+    if before.len() > MAX_MANIFEST_BYTES {
+        return Err("manifest exceeds the 4 MiB size limit".into());
+    }
+
+    let capacity = before.len().min(MAX_MANIFEST_BYTES) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
+    let mut limited_reader = (&mut file).take(MAX_MANIFEST_BYTES + 1);
+    limited_reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read manifest: {e}"))?;
+
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("manifest exceeds the 4 MiB size limit".into());
+    }
+
+    let after = file
+        .metadata()
+        .map_err(|e| format!("cannot re-inspect manifest: {e}"))?;
+
+    if before.dev() != after.dev()
+        || before.ino() != after.ino()
+        || before.len() != after.len()
+        || before.mtime() != after.mtime()
+        || before.mtime_nsec() != after.mtime_nsec()
+        || before.ctime() != after.ctime()
+        || before.ctime_nsec() != after.ctime_nsec()
+        || bytes.len() as u64 != before.len()
+    {
+        return Err("manifest changed while being read".into());
+    }
+
+    let json = String::from_utf8(bytes).map_err(|_| "manifest is not valid UTF-8".to_owned())?;
+
+    let validated = placement_manifest::validate_manifest_json(&json, context)?;
+
+    println!("[PlacementVerify] VALID");
+    println!(
+        "[PlacementVerify] Minecraft: {}",
+        validated.minecraft_version()
+    );
+    println!("[PlacementVerify] Loader: {}", validated.target_loader());
+    println!("[PlacementVerify] Entries: {}", validated.entries().len());
+    println!("[PlacementVerify] Read-only verification; no files were modified.");
+
+    Ok(())
+}
+
 fn run_mod_scan_manifest(
     project_root: &Path,
     target_loader: mod_detect::LoaderKind,
@@ -3503,6 +3673,9 @@ fn main() {
             println!(
                 "  --mode mod-scan --target-loader <loader> --minecraft-version <version> --emit-manifest --mods-dir <source-relative-path> --destination-mods-dir <target-relative-path>"
             );
+            println!(
+                "  --mode placement-verify --minecraft-version <version> --target-loader <loader> --sandbox-root <absolute-path> --mods-dir <absolute-path> --manifest <absolute-path>"
+            );
             println!("  --mode window-discovery");
             println!("  --mode window-accessibility --pid <PID>");
             println!("  --mode window-verify --window-id <ID>");
@@ -3521,6 +3694,19 @@ fn main() {
         _ => {}
     }
     let args: Vec<String> = env::args().collect();
+
+    if is_placement_verify_invocation(&args) {
+        let result = (|| -> Result<(), String> {
+            let (context, manifest_path) = parse_placement_verify_args(&args)?;
+            run_placement_verify(&context, &manifest_path)
+        })();
+
+        if let Err(error) = result {
+            eprintln!("[PlacementVerify] REJECTED: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
 
     if is_mod_scan_invocation(&args) {
         let project_root = match env::current_dir() {

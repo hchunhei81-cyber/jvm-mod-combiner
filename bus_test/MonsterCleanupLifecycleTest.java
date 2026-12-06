@@ -92,6 +92,8 @@ public final class MonsterCleanupLifecycleTest {
                         barrier = false;
                     }
                 }
+            } catch (Throwable ignored) {
+                // Mirrors the production task: failure must not leak its lease.
             } finally {
                 coordinator.release(lease);
             }
@@ -206,6 +208,30 @@ public final class MonsterCleanupLifecycleTest {
                 "sequence state clears only after successful cleanup");
     }
 
+    private static void cleanupExceptionRetries() {
+        Lifecycle state = new Lifecycle();
+        long generation = state.connect();
+
+        state.setCleanup(() -> {
+            throw new IllegalStateException("injected cleanup failure");
+        });
+        state.schedule(generation, true);
+        state.runNext();
+
+        check(state.blocked(),
+                "cleanup exception keeps reconnect barrier closed");
+
+        state.setCleanup(() -> true);
+        state.monitor();
+
+        check(state.queuedTasks() == 1,
+                "monitor retries after cleanup exception releases lease");
+
+        state.runNext();
+        check(!state.blocked(),
+                "successful retry releases barrier after cleanup exception");
+    }
+
     private static void staleTaskCannotClearNewBarrier() {
         Lifecycle state = new Lifecycle();
 
@@ -257,7 +283,8 @@ public final class MonsterCleanupLifecycleTest {
         delayedOldGeneration();
         schedulingFailureRetries();
         cleanupFailureKeepsBarrier();
+        cleanupExceptionRetries();
         staleTaskCannotClearNewBarrier();
-        System.out.println("[PASS] MonsterCleanupLifecycleTest: 18 assertions");
+        System.out.println("[PASS] MonsterCleanupLifecycleTest: 21 assertions");
     }
 }

@@ -4,7 +4,23 @@ public final class LoaderDetector {
     private LoaderDetector() {}
 
     public static String resolve(String systemProperty, String agentArgs) {
-        if (systemProperty != null && !systemProperty.isBlank()) {
+        boolean hasProperty = systemProperty != null && !systemProperty.isBlank();
+        boolean hasAgentArgs = agentArgs != null && !agentArgs.isBlank();
+
+        if (hasProperty && hasAgentArgs) {
+            String propertyName = normalize(systemProperty);
+            String agentName = normalize(agentArgs);
+
+            if ("unknown".equals(propertyName) ||
+                    "unknown".equals(agentName) ||
+                    !propertyName.equals(agentName)) {
+                return "unknown";
+            }
+
+            return propertyName;
+        }
+
+        if (hasProperty) {
             return normalize(systemProperty);
         }
 

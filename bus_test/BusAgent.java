@@ -713,20 +713,6 @@ public class BusAgent {
             return;
         }
 
-        if (loaderProperty != null && !loaderProperty.isBlank()) {
-            String legacyName = LoaderDetector.normalize(agentArgs);
-            String propertyName = LoaderDetector.normalize(loaderProperty);
-
-            if (!legacyName.equals("unknown") &&
-                    !legacyName.equals(propertyName)) {
-                System.err.println(
-                        "[BusAgent][WARN] Loader identity mismatch: " +
-                                "property=" + propertyName +
-                                ", agentArgs=" + legacyName +
-                                ". System property takes precedence.");
-            }
-        }
-
         Thread busThread = new Thread(
                 BusAgent::runBus,
                 "BusAgent-DataBus");

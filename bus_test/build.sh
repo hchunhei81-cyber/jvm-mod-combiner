@@ -1,6 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Pin the Agent build to JDK 21. --release 21 alone does not pin
+# the compiler implementation or the JAR tool.
+if [[ -z "${JAVA_HOME:-}" ]]; then
+    echo "JAVA_HOME must point to a JDK 21 installation." >&2
+    exit 1
+fi
+
+JAVA_HOME="$(cd -- "$JAVA_HOME" && pwd -P)"
+export JAVA_HOME
+export PATH="$JAVA_HOME/bin:$PATH"
+
+for tool in java javac jar; do
+    if [[ ! -x "$JAVA_HOME/bin/$tool" ]]; then
+        echo "Missing JDK tool: $JAVA_HOME/bin/$tool" >&2
+        exit 1
+    fi
+done
+
+JAVA_VERSION="$("$JAVA_HOME/bin/java" -version 2>&1 | head -1)"
+JAVAC_VERSION="$("$JAVA_HOME/bin/javac" -version 2>&1)"
+JAR_VERSION="$("$JAVA_HOME/bin/jar" --version 2>&1)"
+
+if [[ "$JAVA_VERSION" != *'version "21.'* ||
+      "$JAVAC_VERSION" != 'javac 21.'* ||
+      "$JAR_VERSION" != 'jar 21.'* ]]; then
+    echo "Agent build requires JDK 21." >&2
+    printf 'java: %s\\njavac: %s\\njar: %s\\n' \\
+        "$JAVA_VERSION" "$JAVAC_VERSION" "$JAR_VERSION" >&2
+    exit 1
+fi
+
+
+echo "Pinned Agent toolchain: $JAVA_VERSION"
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$(mktemp -d "$SCRIPT_DIR/.agent-build.XXXXXX")"
 trap 'rm -rf "$BUILD_DIR"' EXIT

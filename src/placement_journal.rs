@@ -448,6 +448,35 @@ mod tests {
     }
 
     #[test]
+    fn journal_persist_refuses_stale_temp_without_overwriting_evidence() {
+        let (path, dir, mut journal) = fixture();
+
+        persist_at(&dir, &journal).expect("persist initial journal");
+
+        let temp_path = path.join(JOURNAL_TEMP_FILE);
+        fs::write(&temp_path, b"interrupted journal write")
+            .expect("create interrupted temporary journal");
+        fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))
+            .expect("secure temporary journal");
+
+        journal.state = JournalState::Committed;
+        let error =
+            persist_at(&dir, &journal).expect_err("stale temporary journal must block replacement");
+
+        assert!(error.contains("temporary file"), "{error}");
+        assert!(temp_path.is_file(), "temporary evidence must remain");
+
+        let disk_journal = read_at(&dir).expect("read original journal");
+        assert_eq!(disk_journal.state, JournalState::Prepared);
+        assert_eq!(
+            fs::read(&temp_path).expect("read preserved temporary evidence"),
+            b"interrupted journal write"
+        );
+
+        fs::remove_dir_all(path).expect("remove journal test fixture");
+    }
+
+    #[test]
     fn journal_persists_and_reads_from_disk() {
         let (path, dir, journal) = fixture();
 

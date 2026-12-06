@@ -92,6 +92,14 @@ Fabric is the sole authoritative player-state publisher. NeoForge operates as a 
 - [ ] Define and test window arrangement/embedding UX separately from basic movement.
 - [ ] Add Windows and Linux support.
 
+### Placement manifest and application
+
+- [x] Add placement manifest v2 with deterministic ordering and SHA-256 source metadata.
+- [x] Harden manifest paths against traversal, symlinks, duplicate entries, and source replacement.
+- [x] Implement descriptor-relative staging and publication for validated placement plans.
+- [x] Implement compensating rollback that refuses to remove a destination inode replaced after publication.
+- [ ] Connect placement apply/rollback to a complete operator workflow and independently validate live recovery.
+
 ### Read-only diagnostics and operator UI
 
 - [x] Publish process/window snapshots through a local diagnostics Unix socket.
@@ -322,6 +330,8 @@ The project will follow these principles during development:
 <badge color="success">Verified foundation</badge>
 
 Rust launcher, Fabric and NeoForge startup, Java Agent injection, TCP DataBus, and the initial Fabric-to-NeoForge player-mirroring pipeline. Rust source now rejects protected player/monster state messages from non-Fabric registered clients.
+
+Latest source work adds placement-manifest v2, SHA-256 integrity metadata, validated descriptor-relative application, and compensating inode-safe rollback. This is still source-tested work: live operator recovery and the public window mutation workflow remain unverified.
 
 <badge color="warning">Next milestone</badge>
 

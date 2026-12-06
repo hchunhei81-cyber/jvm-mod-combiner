@@ -20,7 +20,7 @@
           "name": "JVM Mod Combiner",
           "url": "https://github.com/hchunhei81-cyber/jvm-mod-combiner"
         },
-        "datePublished": "2026-11-19"
+        "datePublished": "2026-12-06"
       }
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -226,38 +226,38 @@
 
         <section class="doc-group" aria-labelledby="latest-title">
           <span class="doc-status open" data-i18n="latestStatus"
-            >LATEST UPDATE · 2026-11-19</span
+            >LATEST UPDATE · 2026-12-06</span
           >
           <h3 id="latest-title" data-i18n="latestTitle">
-            Bridge identity, read-only diagnostics, and bounded window control
+            Placement integrity, apply/rollback, and bounded window control
           </h3>
           <p data-i18n="latestText">
             Fusion directly owns the NeoForge Java child and authenticates the
-            local Window Manager bridge peer. Read-only process/window
-            diagnostics and bounded logs are available to the terminal UI.
-            Window control remains a dry-run; mutation and rollback remain
-            gated off after the unresolved partial-apply incident.
+            local Window Manager bridge peer. Placement manifest v2 now has
+            SHA-256 source metadata and a validated descriptor-relative
+            apply/rollback implementation. Window control remains read-only
+            and the public mutation gate stays closed.
           </p>
           <div class="doc-callout">
             <strong data-i18n="branchLabel">Implementation snapshot:</strong>
             <span data-i18n="branchText">
-              Source work includes kernel PID/audit-token checks for the Java
-              Bridge, live-child association, read-only display/layout
-              inspection, deadline-aware Control/AX dry-run, diagnostic
-              snapshots, and bounded logs. DataBus registration names remain
-              self-asserted. Unix socket connection establishment itself is
-              not covered by the client timeout.
+              Source work includes kernel PID/audit-token checks, live-child
+              association, read-only display/layout inspection,
+              deadline-aware Control/AX dry-run, diagnostic snapshots, and
+              bounded logs. Placement apply revalidates source identity and
+              content before publication and rolls back only exact published
+              inodes. DataBus registration names remain self-asserted.
             </span>
           </div>
           <div class="doc-callout">
             <strong data-i18n="verifyLabel">Verification status:</strong>
             <span data-i18n="verifyText">
-              All 286 Rust tests pass; the Java bridge harness covers
-              registration, reconnect, rejection, and malformed responses.
-              The terminal UI and local Swift scaffold type-check. Live Fusion
-              IPC, Minecraft window discovery, AX permission behavior, and
-              recovery remain unverified. The mutation gate remains closed;
-              no apply or restore was run.
+              361 Rust unit tests and 9 placement-manifest CLI integration
+              tests pass. Java bridge harnesses cover registration, reconnect,
+              rejection, and malformed responses. Live Fusion IPC, Minecraft
+              window discovery, AX permission behavior, placement recovery,
+              and window mutation remain unverified. The mutation gate remains
+              closed.
             </span>
           </div>
         </section>
@@ -312,6 +312,13 @@
               <span data-i18n="done6"
                 >Read-only process/window diagnostics and bounded log sockets;
                 terminal UI type-checks</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" checked disabled />
+              <span data-i18n="done7"
+                >Placement manifest v2 and descriptor-relative apply/rollback
+                source implementation with integrity and inode-safety tests</span
               >
             </li>
           </ul>
@@ -451,6 +458,6 @@
       <a href="todo.html" data-i18n="footerLink">Development TODO →</a>
     </footer>
     <script src="pages.js"></script>
-    <script src="progress.js?v=timeline-2026-11"></script>
+    <script src="progress.js?v=timeline-2026-12"></script>
   </body>
 </html>

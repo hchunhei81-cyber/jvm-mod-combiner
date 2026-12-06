@@ -48,16 +48,16 @@
         pageTitle: "Progress & latest update",
         pageIntro:
           "A source-based snapshot of verified work, current implementation, and the next validation steps.",
-        latestStatus: "LATEST UPDATE · 2026-11-19",
-        latestTitle: "Bridge identity, read-only diagnostics, and bounded window control",
+        latestStatus: "LATEST UPDATE · 2026-12-06",
+        latestTitle: "Placement integrity, apply/rollback, and bounded window control",
         latestText:
-          "Fusion directly owns the NeoForge Java child and authenticates the local Window Manager bridge peer. Read-only process/window diagnostics and bounded logs are available to the terminal UI. Window control remains a dry-run; mutation and rollback remain gated off after the unresolved partial-apply incident.",
+          "Fusion directly owns the NeoForge Java child and authenticates the local Window Manager bridge peer. Placement manifest v2 now has SHA-256 source metadata and a validated descriptor-relative apply/rollback implementation. Window control remains read-only and the public mutation gate stays closed.",
         branchLabel: "Implementation snapshot:",
         branchText:
-          "Source work includes kernel PID/audit-token checks for the Java Bridge, live-child association, read-only display/layout inspection, deadline-aware Control/AX dry-run, diagnostic snapshots, and bounded logs. DataBus registration names remain self-asserted. Unix socket connection establishment itself is not covered by the client timeout.",
+          "Source work includes kernel PID/audit-token checks, live-child association, read-only display/layout inspection, deadline-aware Control/AX dry-run, diagnostic snapshots, and bounded logs. Placement apply validates source identity/content immediately before publication and rolls back only exact published inodes. DataBus registration names remain self-asserted.",
         verifyLabel: "Verification status:",
         verifyText:
-          "All 286 Rust tests pass; the Java bridge harness covers registration, reconnect, rejection, and malformed responses. The terminal UI and local Swift scaffold type-check. Live Fusion IPC, Minecraft window discovery, AX permission behavior, and recovery remain unverified. The mutation gate remains closed; no apply or restore was run.",
+          "361 Rust unit tests and 9 placement-manifest CLI integration tests pass. Java bridge harnesses cover registration, reconnect, rejection, and malformed responses. Live Fusion IPC, Minecraft window discovery, AX permission behavior, placement recovery, and the window mutation path remain unverified. The window mutation gate remains closed.",
         doneStatus: "Verified foundation",
         doneTitle: "Capabilities already established",
         doneIntro:
@@ -70,6 +70,8 @@
           "Window Manager/Java bridge tests, kernel peer identity checks, direct NeoForge child ownership, live-child association, and read-only macOS discovery",
         done6:
           "Read-only process/window diagnostics and bounded log sockets; terminal UI type-checks",
+        done7:
+          "Placement manifest v2 and descriptor-relative apply/rollback with integrity and inode-safety tests",
         workStatus: "Committed source · live runtime test pending",
         workTitle: "Committed implementation requiring validation",
         workIntro:
@@ -109,16 +111,16 @@
         eyebrow: "项目状态",
         pageTitle: "项目进度与最新更新",
         pageIntro: "基于源码整理已验证成果、当前实现和下一步验证工作。",
-        latestStatus: "最新更新 · 2026-11-19",
-        latestTitle: "Bridge 身份验证、只读诊断与有界窗口控制",
+        latestStatus: "最新更新 · 2026-12-06",
+        latestTitle: "部署清单完整性、应用/回滚与有界窗口控制",
         latestText:
-          "Fusion 直接持有 NeoForge Java 子进程，并验证本地 Window Manager Bridge 对端。终端 UI 可读取只读进程/窗口诊断和有界日志。窗口控制仍是 dry-run；此前部分修改后回滚失败尚未解决，因此修改 Gate 继续关闭。",
+          "Fusion 直接持有 NeoForge Java 子进程，并验证本地 Window Manager Bridge 对端。Placement Manifest v2 已具备 SHA-256 来源元数据，以及经校验的基于文件描述符的应用/回滚实现。窗口控制仍严格只读，公开修改 Gate 保持关闭。",
         branchLabel: "实现状态：",
         branchText:
-          "源码现已包含 Java Bridge 的内核 PID/audit-token 校验、存活子进程关联、只读显示器/布局检查、有 deadline 的 Control/AX dry-run、诊断快照和有界日志。DataBus 注册名仍由客户端自报。Unix socket 建连本身不受客户端超时约束。",
+          "源码现已包含 Java Bridge 的内核 PID/audit-token 校验、存活子进程关联、只读显示器/布局检查、有 deadline 的 Control/AX dry-run、诊断快照和有界日志。部署应用会在发布前重新校验来源身份与内容，只回滚实际发布的精确 inode。DataBus 注册名仍由客户端自报。",
         verifyLabel: "验证状态：",
         verifyText:
-          "Rust 测试 286 项全部通过；Java Bridge 测试覆盖注册、重连、拒绝及格式错误响应。终端 UI 与本地 Swift 脚手架均通过类型检查。真实 Fusion IPC、Minecraft 窗口发现、AX 权限行为和恢复仍未验证。Mutation Gate 保持关闭；未运行 apply 或 restore。",
+          "361 项 Rust 单元测试和 9 项 Placement Manifest CLI 集成测试全部通过；Java Bridge 测试覆盖注册、重连、拒绝及格式错误响应。真实 Fusion IPC、Minecraft 窗口发现、AX 权限行为、部署恢复及窗口修改路径仍未验证。窗口 Mutation Gate 保持关闭。",
         doneStatus: "已验证基础",
         doneTitle: "已建立的能力",
         doneIntro: "区分已通过测试程序验证的里程碑与仍待真实 Minecraft 验证的功能。",
@@ -128,6 +130,7 @@
         done4: "Fabric 到 NeoForge 玩家状态与 RemotePlayer 概念验证",
         done5: "Window Manager/Java Bridge 测试、内核对端身份校验、NeoForge 子进程直接所有权、存活子进程关联及只读 macOS 窗口发现",
         done6: "只读进程/窗口诊断与有界日志 socket；终端 UI 类型检查通过",
+        done7: "Placement Manifest v2，以及带完整性和 inode 安全测试的基于文件描述符的应用/回滚实现",
         workStatus: "源码已提交 · 待真实运行时测试",
         workTitle: "已提交但仍需验证的实现",
         workIntro: "敌对生物接收端和 ACK/重试源码已进入 main，但打包 Agent 和真实 Minecraft 行为仍待验证。",

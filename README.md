@@ -6,7 +6,7 @@
 
 > Notice that this project is cooperated with ai
 
-> currently stuck on a few bugs, no updates till fixed
+> Active development: source validation and testing continue; live Minecraft verification remains outstanding
 
 [中文文档](README.zh.md) · [Progress timeline](docs/progress.html) · [Known Problems](problems.md) · [Future challenges](solve.md) · [GitHub Discussions](https://github.com/hchunhei81-cyber/jvm-mod-combiner/discussions) · [TODO](TODO.md)
 
@@ -117,7 +117,9 @@ Tested primarily on macOS with Apple Silicon and Temurin JDK 21.
 - [x] The Window Manager authenticates local bridge peers with macOS kernel-provided PID and audit-token identity; loader, role, protocol, and registered PID are validated separately from the DataBus identity.
 - [x] Read-only display discovery, display-topology analysis, layout planning, and a Control UDS dry-run are implemented. The dry-run revalidates the live-child/window association and carries bounded deadlines through window discovery and AX inspection.
 - [x] Fusion exposes read-only process/window snapshots and bounded child logs over local Unix sockets; a read-only terminal UI displays processes, windows, diagnostics, and logs.
-- [x] All 286 Rust tests pass. The Java Window Bridge harness passes registration, reconnect, rejection, and malformed-response cases for Fabric, Forge, and NeoForge.
+- [x] Placement manifest v2 defines deterministic, integrity-protected mod placement plans with strict path and source validation.
+- [x] Placement application now stages and publishes files through descriptor-relative operations, with source revalidation and compensating rollback that removes only the exact published inode.
+- [x] All 361 unit tests and 9 placement-manifest CLI integration tests pass. The Java Window Bridge harness passes registration, reconnect, rejection, and malformed-response cases for Fabric, Forge, and NeoForge.
 
 ### Currently in progress
 

@@ -5,7 +5,7 @@
 
 > 请注意此项目是和ai合作完成的
 
->目前卡在某些bug，直到修复前不会再更新
+>当前仍在积极开发；源码验证持续推进，真实 Minecraft 环境验证仍待完成
 
 [English README](README.md) · [项目进度时间线](docs/progress.html) · [技术问题清单](Problems.zh.md) · [将来的困难](solve.zh.md) · [GitHub Discussions](https://github.com/hchunhei81-cyber/jvm-mod-combiner/discussions) · [待办路线图](TODO.zh.md)
 
@@ -126,7 +126,9 @@ Rust 负责：
 - [x] Window Manager 使用 macOS 内核提供的 PID 和 audit token 验证本地 Java Bridge 对端；Loader、role、protocol 和注册 PID 也会分别校验。这与 DataBus 的客户端自报身份是不同机制。
 - [x] 已实现只读显示器发现、拓扑分析、窗口布局规划和 Control UDS dry-run；dry-run 会重新验证存活子进程/窗口关联，并将有界 deadline 贯穿窗口发现与 AX inspection。
 - [x] Fusion 通过本地 Unix socket 提供只读进程/窗口快照和有界日志；只读终端 UI 可查看进程、窗口、诊断和日志。
-- [x] Rust 测试 286 项全部通过；Java Window Bridge 测试覆盖 Fabric、Forge、NeoForge 的注册、重连、拒绝及格式错误响应。
+- [x] Placement Manifest v2 定义确定性、带完整性保护的模组部署计划，并严格校验路径和来源。
+- [x] 部署实现可暂存并发布文件，部署前后会重新校验来源；补偿式回滚只删除实际发布的同一 inode。
+- [x] Rust 361 项单元测试和 9 项部署清单 CLI 集成测试全部通过；Java Window Bridge 测试覆盖 Fabric、Forge、NeoForge 的注册、重连、拒绝及格式错误响应。
 
 ### 正在开发
 

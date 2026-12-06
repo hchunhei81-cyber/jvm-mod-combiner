@@ -5,6 +5,7 @@ mod log_hub;
 mod mod_detect;
 mod overlay_ipc;
 mod placement_apply;
+mod placement_journal;
 #[allow(dead_code)]
 mod placement_manifest;
 mod runtime_manifest;

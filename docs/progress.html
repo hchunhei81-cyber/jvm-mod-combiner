@@ -229,14 +229,15 @@
             >LATEST UPDATE · 2026-12-06</span
           >
           <h3 id="latest-title" data-i18n="latestTitle">
-            Placement integrity, apply/rollback, and bounded window control
+            Journaled placement recovery and bounded window control
           </h3>
           <p data-i18n="latestText">
             Fusion directly owns the NeoForge Java child and authenticates the
             local Window Manager bridge peer. Placement manifest v2 now has
-            SHA-256 source metadata and a validated descriptor-relative
-            apply/rollback implementation. Window control remains read-only
-            and the public mutation gate stays closed.
+            SHA-256 source metadata, descriptor-relative apply/rollback, and a
+            persistent Apply Journal with tested interrupted-apply recovery.
+            Window control remains read-only and the public mutation gate stays
+            closed.
           </p>
           <div class="doc-callout">
             <strong data-i18n="branchLabel">Implementation snapshot:</strong>
@@ -245,19 +246,23 @@
               association, read-only display/layout inspection,
               deadline-aware Control/AX dry-run, diagnostic snapshots, and
               bounded logs. Placement apply revalidates source identity and
-              content before publication and rolls back only exact published
-              inodes. DataBus registration names remain self-asserted.
+              content, persists transaction state, supports tested recovery
+              from interrupted publication, and rolls back only exact
+              published inodes. DataBus registration names remain
+              self-asserted.
             </span>
           </div>
           <div class="doc-callout">
             <strong data-i18n="verifyLabel">Verification status:</strong>
             <span data-i18n="verifyText">
-              361 Rust unit tests and 9 placement-manifest CLI integration
-              tests pass. Java bridge harnesses cover registration, reconnect,
-              rejection, and malformed responses. Live Fusion IPC, Minecraft
-              window discovery, AX permission behavior, placement recovery,
-              and window mutation remain unverified. The mutation gate remains
-              closed.
+              cargo test: 384 Rust tests passed, 2 ignored; all 9
+              placement-manifest CLI integration tests passed. Journal
+              recovery and partial-publication cases have source-level test
+              coverage. Java bridge harnesses cover registration, reconnect,
+              rejection, and malformed responses. The complete placement
+              operator workflow and real-directory recovery, live Fusion IPC,
+              Minecraft window discovery, AX permission behavior, and window
+              mutation remain unverified. The mutation gate remains closed.
             </span>
           </div>
         </section>
@@ -317,8 +322,9 @@
             <li>
               <input type="checkbox" checked disabled />
               <span data-i18n="done7"
-                >Placement manifest v2 and descriptor-relative apply/rollback
-                source implementation with integrity and inode-safety tests</span
+                >Placement manifest v2, descriptor-relative apply/rollback,
+                and journaled interrupted-apply recovery with integrity and
+                inode-safety tests</span
               >
             </li>
           </ul>
@@ -409,11 +415,19 @@
                 Accessibility, and terminal UI IPC with live Fusion/Minecraft;
                 keep mutation gated off.</span
             >
+            </li>
             <li>
               <input type="checkbox" disabled />
               <span data-i18n="next7"
                 >Resolve the partial-apply/failed-rollback incident before
                 considering any window setter.</span
+              >
+            </li>
+            <li>
+              <input type="checkbox" disabled />
+              <span data-i18n="next8"
+                >Connect placement apply/recovery to the complete operator
+                workflow and validate recovery in a real mods directory.</span
               >
             </li>
           </ul>

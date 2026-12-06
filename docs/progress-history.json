@@ -3,6 +3,24 @@
   "generatedAt": "2026-12-06",
   "commits": [
     {
+      "sha": "35e5c2c",
+      "date": "2026-12-06T21:32:15+08:00",
+      "message": "Add test to ensure journal persist rejects stale temporary files",
+      "author": "hchunhei81-cyber"
+    },
+    {
+      "sha": "5593197",
+      "date": "2026-12-06T21:26:20+08:00",
+      "message": "Implement Apply Journal for transaction management",
+      "author": "hchunhei81-cyber"
+    },
+    {
+      "sha": "9de597e",
+      "date": "2026-12-06T18:20:08+08:00",
+      "message": "Update documentation and progress indicators for placement manifest v2 implementation and integrity features",
+      "author": "hchunhei81-cyber"
+    },
+    {
       "sha": "831b430",
       "date": "2026-12-05T23:09:12+08:00",
       "message": "Update theme color in todo.html for improved visibility",

@@ -49,15 +49,15 @@
         pageIntro:
           "A source-based snapshot of verified work, current implementation, and the next validation steps.",
         latestStatus: "LATEST UPDATE · 2026-12-06",
-        latestTitle: "Placement integrity, apply/rollback, and bounded window control",
+        latestTitle: "Journaled placement recovery and bounded window control",
         latestText:
-          "Fusion directly owns the NeoForge Java child and authenticates the local Window Manager bridge peer. Placement manifest v2 now has SHA-256 source metadata and a validated descriptor-relative apply/rollback implementation. Window control remains read-only and the public mutation gate stays closed.",
+          "Fusion directly owns the NeoForge Java child and authenticates the local Window Manager bridge peer. Placement manifest v2 now has SHA-256 source metadata, descriptor-relative apply/rollback, and a persistent Apply Journal with tested interrupted-apply recovery. Window control remains read-only and the public mutation gate stays closed.",
         branchLabel: "Implementation snapshot:",
         branchText:
-          "Source work includes kernel PID/audit-token checks, live-child association, read-only display/layout inspection, deadline-aware Control/AX dry-run, diagnostic snapshots, and bounded logs. Placement apply validates source identity/content immediately before publication and rolls back only exact published inodes. DataBus registration names remain self-asserted.",
+          "Source work includes kernel PID/audit-token checks, live-child association, read-only display/layout inspection, deadline-aware Control/AX dry-run, diagnostic snapshots, and bounded logs. Placement apply validates source identity/content immediately before publication, records transaction state in a persistent journal, supports tested recovery from interrupted publication, and rolls back only exact published inodes. DataBus registration names remain self-asserted.",
         verifyLabel: "Verification status:",
         verifyText:
-          "361 Rust unit tests and 9 placement-manifest CLI integration tests pass. Java bridge harnesses cover registration, reconnect, rejection, and malformed responses. Live Fusion IPC, Minecraft window discovery, AX permission behavior, placement recovery, and the window mutation path remain unverified. The window mutation gate remains closed.",
+          "cargo test: 384 Rust tests passed, 2 ignored; all 9 placement-manifest CLI integration tests passed. Journal recovery and partial-publication cases are covered by source-level tests. Java bridge harnesses cover registration, reconnect, rejection, and malformed responses. The complete placement operator workflow and real-directory recovery, live Fusion IPC, Minecraft window discovery, AX permission behavior, and the window mutation path remain unverified. The window mutation gate remains closed.",
         doneStatus: "Verified foundation",
         doneTitle: "Capabilities already established",
         doneIntro:
@@ -71,7 +71,7 @@
         done6:
           "Read-only process/window diagnostics and bounded log sockets; terminal UI type-checks",
         done7:
-          "Placement manifest v2 and descriptor-relative apply/rollback with integrity and inode-safety tests",
+          "Placement manifest v2, descriptor-relative apply/rollback, and journaled interrupted-apply recovery with integrity and inode-safety tests",
         workStatus: "Committed source · live runtime test pending",
         workTitle: "Committed implementation requiring validation",
         workIntro:
@@ -93,6 +93,8 @@
           "Validate read-only window discovery, Control UDS, macOS Accessibility permission, and terminal UI IPC with live Fusion/Minecraft; keep mutation gated off.",
         next7:
           "Resolve the partial-apply/failed-rollback incident before considering any window setter.",
+        next8:
+          "Connect placement apply/recovery to the complete operator workflow and validate recovery in a real mods directory.",
         scopeLabel: "Scope:",
         scopeText:
           "A source implementation or successful launcher startup is not end-to-end verification or general cross-loader mod compatibility.",
@@ -112,15 +114,15 @@
         pageTitle: "项目进度与最新更新",
         pageIntro: "基于源码整理已验证成果、当前实现和下一步验证工作。",
         latestStatus: "最新更新 · 2026-12-06",
-        latestTitle: "部署清单完整性、应用/回滚与有界窗口控制",
+        latestTitle: "部署事务日志恢复与有界窗口控制",
         latestText:
-          "Fusion 直接持有 NeoForge Java 子进程，并验证本地 Window Manager Bridge 对端。Placement Manifest v2 已具备 SHA-256 来源元数据，以及经校验的基于文件描述符的应用/回滚实现。窗口控制仍严格只读，公开修改 Gate 保持关闭。",
+          "Fusion 直接持有 NeoForge Java 子进程，并验证本地 Window Manager Bridge 对端。Placement Manifest v2 现包含 SHA-256 来源元数据、基于文件描述符的应用/回滚，以及带测试覆盖的持久化 Apply Journal 中断恢复实现。窗口控制仍严格只读，公开修改 Gate 保持关闭。",
         branchLabel: "实现状态：",
         branchText:
-          "源码现已包含 Java Bridge 的内核 PID/audit-token 校验、存活子进程关联、只读显示器/布局检查、有 deadline 的 Control/AX dry-run、诊断快照和有界日志。部署应用会在发布前重新校验来源身份与内容，只回滚实际发布的精确 inode。DataBus 注册名仍由客户端自报。",
+          "源码现已包含 Java Bridge 的内核 PID/audit-token 校验、存活子进程关联、只读显示器/布局检查、有 deadline 的 Control/AX dry-run、诊断快照和有界日志。部署应用会在发布前重新校验来源身份与内容，持久记录事务状态，支持已通过测试的中断发布恢复，并且只回滚实际发布的精确 inode。DataBus 注册名仍由客户端自报。",
         verifyLabel: "验证状态：",
         verifyText:
-          "361 项 Rust 单元测试和 9 项 Placement Manifest CLI 集成测试全部通过；Java Bridge 测试覆盖注册、重连、拒绝及格式错误响应。真实 Fusion IPC、Minecraft 窗口发现、AX 权限行为、部署恢复及窗口修改路径仍未验证。窗口 Mutation Gate 保持关闭。",
+          "cargo test：384 项 Rust 测试通过、2 项忽略；9 项 Placement Manifest CLI 集成测试全部通过。日志恢复和部分发布场景已有源码级测试覆盖。Java Bridge 测试覆盖注册、重连、拒绝及格式错误响应。完整部署操作流程与真实 mods 目录恢复、真实 Fusion IPC、Minecraft 窗口发现、AX 权限行为及窗口修改路径仍未验证。窗口 Mutation Gate 保持关闭。",
         doneStatus: "已验证基础",
         doneTitle: "已建立的能力",
         doneIntro: "区分已通过测试程序验证的里程碑与仍待真实 Minecraft 验证的功能。",
@@ -130,7 +132,7 @@
         done4: "Fabric 到 NeoForge 玩家状态与 RemotePlayer 概念验证",
         done5: "Window Manager/Java Bridge 测试、内核对端身份校验、NeoForge 子进程直接所有权、存活子进程关联及只读 macOS 窗口发现",
         done6: "只读进程/窗口诊断与有界日志 socket；终端 UI 类型检查通过",
-        done7: "Placement Manifest v2，以及带完整性和 inode 安全测试的基于文件描述符的应用/回滚实现",
+        done7: "Placement Manifest v2、基于文件描述符的应用/回滚，以及带完整性和 inode 安全测试的事务日志中断恢复",
         workStatus: "源码已提交 · 待真实运行时测试",
         workTitle: "已提交但仍需验证的实现",
         workIntro: "敌对生物接收端和 ACK/重试源码已进入 main，但打包 Agent 和真实 Minecraft 行为仍待验证。",
@@ -151,6 +153,8 @@
           "使用真实 Fusion/Minecraft 验证只读窗口发现、Control UDS、macOS 辅助功能权限和终端 UI IPC；继续保持窗口修改 Gate 关闭。",
         next7:
           "在考虑任何窗口 setter 前，先解决部分修改后回滚失败事件。",
+        next8:
+          "将部署应用/恢复接入完整操作流程，并在真实 mods 目录中验证恢复。",
         scopeLabel: "范围说明：",
         scopeText:
           "源码实现或成功启动加载器不等于端到端验证，也不代表通用跨加载器模组兼容。",

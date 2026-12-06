@@ -98,6 +98,7 @@ Fabric is the sole authoritative player-state publisher. NeoForge operates as a 
 - [x] Harden manifest paths against traversal, symlinks, duplicate entries, and source replacement.
 - [x] Implement descriptor-relative staging and publication for validated placement plans.
 - [x] Implement compensating rollback that refuses to remove a destination inode replaced after publication.
+- [x] Add a persistent Apply Journal and source-tested recovery for interrupted and partially published transactions.
 - [ ] Connect placement apply/rollback to a complete operator workflow and independently validate live recovery.
 
 ### Read-only diagnostics and operator UI
@@ -331,7 +332,7 @@ The project will follow these principles during development:
 
 Rust launcher, Fabric and NeoForge startup, Java Agent injection, TCP DataBus, and the initial Fabric-to-NeoForge player-mirroring pipeline. Rust source now rejects protected player/monster state messages from non-Fabric registered clients.
 
-Latest source work adds placement-manifest v2, SHA-256 integrity metadata, validated descriptor-relative application, and compensating inode-safe rollback. This is still source-tested work: live operator recovery and the public window mutation workflow remain unverified.
+Latest source work adds placement-manifest v2, SHA-256 integrity metadata, validated descriptor-relative application, compensating inode-safe rollback, and a persistent Apply Journal with source-tested interrupted-transaction recovery. The complete operator workflow and recovery in a real mods directory remain unverified; the public window mutation workflow also remains gated off.
 
 <badge color="warning">Next milestone</badge>
 

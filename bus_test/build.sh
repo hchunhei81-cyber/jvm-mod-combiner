@@ -49,6 +49,10 @@ PRODUCTION_SOURCES=(
     "$SCRIPT_DIR/LoaderDetector.java"
     "$SCRIPT_DIR/MonsterCleanupCoordinator.java"
     "$SCRIPT_DIR/MonsterSequenceTracker.java"
+    "$SCRIPT_DIR/AttackRequestTracker.java"
+    "$SCRIPT_DIR/ServerAdapterRegistry.java"
+    "$SCRIPT_DIR/FabricServerAdapter.java"
+    "$SCRIPT_DIR/NeoForgeServerAdapter.java"
     "$SCRIPT_DIR/MonsterSync.java"
     "$SCRIPT_DIR/StrictJson.java"
 )
@@ -64,6 +68,11 @@ TEST_SOURCES=(
     "$SCRIPT_DIR/StrictJsonTest.java"
     "$SCRIPT_DIR/MonsterAckFaultInjectionTest.java"
     "$SCRIPT_DIR/MonsterCleanupLifecycleTest.java"
+    "$SCRIPT_DIR/AttackRequestTrackerTest.java"
+    "$SCRIPT_DIR/ServerAdapterRegistryTest.java"
+    "$SCRIPT_DIR/ServerAdapterIntegrationTest.java"
+    "$SCRIPT_DIR/net/fabricmc/loader/api/MappingResolver.java"
+    "$SCRIPT_DIR/net/fabricmc/loader/api/FabricLoader.java"
 )
 
 echo "Validating test source list"
@@ -84,6 +93,9 @@ java -cp "$CP" MonsterSequenceTrackerTest
 java -cp "$CP" StrictJsonTest
 java -cp "$CP" MonsterAckFaultInjectionTest
 java -cp "$CP" MonsterCleanupLifecycleTest
+java -cp "$CP" AttackRequestTrackerTest
+java -cp "$CP" ServerAdapterRegistryTest
+java -cp "$CP" ServerAdapterIntegrationTest
 
 echo
 echo "===== Package Agent JAR ====="

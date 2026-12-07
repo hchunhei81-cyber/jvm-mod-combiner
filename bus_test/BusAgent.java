@@ -287,6 +287,12 @@ public class BusAgent {
         }
     }
 
+    // IntegratedServer authority bindings. Independent of DataBus generations.
+    static final ServerAdapterRegistry serverAdapters =
+            new ServerAdapterRegistry();
+    static volatile long lastFabricServerProbeAt = 0L;
+    static volatile long lastNeoForgeServerProbeAt = 0L;
+
     static volatile PrintWriter out;
     static String myName;
     static Instrumentation inst;
@@ -937,6 +943,25 @@ public class BusAgent {
                                     fabricExecuteMethod.getDeclaringClass().getName());
                 }
 
+                // Probe IntegratedServer independently from the client executor.
+                long fabricNow = System.currentTimeMillis();
+                if (fabricNow - lastFabricServerProbeAt >= 250L) {
+                    lastFabricServerProbeAt = fabricNow;
+                    try {
+                        Object loader = fabricGetInstanceMethod.invoke(null);
+                        FabricServerAdapter.refresh(
+                                serverAdapters, loader, fabricMcInstance);
+                    } catch (Throwable serverError) {
+                        ServerAdapterRegistry.Binding current =
+                                serverAdapters.current();
+                        if (current != null) {
+                            serverAdapters.invalidate();
+                        }
+                        logDebug("[BusAgent:fabric][SERVER] binding unavailable: "
+                                + serverError);
+                    }
+                }
+
                 if (fabricSamplePending.compareAndSet(false, true)) {
                     try {
                         fabricExecuteMethod.invoke(
@@ -1190,6 +1215,23 @@ public class BusAgent {
                 checkRemoteEntityLifecycle();
 
                 Object mc = nfMcInstance;
+
+                long neoNow = System.currentTimeMillis();
+                if (neoNow - lastNeoForgeServerProbeAt >= 250L) {
+                    lastNeoForgeServerProbeAt = neoNow;
+                    try {
+                        NeoForgeServerAdapter.refresh(
+                                serverAdapters, nfMcClass, mc);
+                    } catch (Throwable serverError) {
+                        ServerAdapterRegistry.Binding current =
+                                serverAdapters.current();
+                        if (current != null) {
+                            serverAdapters.invalidate();
+                        }
+                        logDebug("[BusAgent:neoforge][SERVER] binding unavailable: "
+                                + serverError);
+                    }
+                }
 
                 if (mc != null) {
                     if (!nfMcFoundLogged) {

@@ -671,6 +671,24 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             continue;
         }
 
+        // Attack execution requires a separately authenticated server-side
+        // authority. No such endpoint is currently registered in this bus.
+        // Never confuse successful message routing with applied damage.
+        if kind == "attack_request" {
+            if role == "fabric" {
+                send_error(&tx, "attack_authority_unavailable");
+            } else {
+                send_error(&tx, "state_authority_violation");
+            }
+            continue;
+        }
+
+        // Client runtimes must never manufacture authoritative attack results.
+        if kind == "attack_result" {
+            send_error(&tx, "attack_result_authority_violation");
+            continue;
+        }
+
         if to.is_empty() && !broadcast {
             send_error(&tx, "missing_to");
             continue;
@@ -1283,6 +1301,23 @@ mod integration_tests {
         // Only Fabric may publish authoritative game-state messages.
         let error = response_json(&neoforge.send_json(r#"{"type":"player_move","to":"fabric"}"#));
         assert_eq!(error["error"], "state_authority_violation");
+
+        // Attack requests fail closed until a server-side authority exists.
+        let error =
+            response_json(&fabric.send_json(r#"{"type":"attack_request","to":"neoforge"}"#));
+        assert_eq!(error["error"], "attack_authority_unavailable");
+
+        // A non-authoritative client cannot submit attack requests.
+        let error =
+            response_json(&neoforge.send_json(r#"{"type":"attack_request","to":"fabric"}"#));
+        assert_eq!(error["error"], "state_authority_violation");
+
+        // Neither client may claim that damage was authoritatively applied.
+        let error = response_json(&neoforge.send_json(r#"{"type":"attack_result","to":"fabric"}"#));
+        assert_eq!(error["error"], "attack_result_authority_violation");
+
+        let error = response_json(&fabric.send_json(r#"{"type":"attack_result","to":"neoforge"}"#));
+        assert_eq!(error["error"], "attack_result_authority_violation");
 
         // An unauthorised process must not acquire a role by connecting.
         let mut unauthorised = ChildClient::spawn(&path, false);

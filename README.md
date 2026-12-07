@@ -8,7 +8,7 @@
 
 > Active development: source validation and testing continue; live Minecraft verification remains outstanding
 
-[中文文档](README.zh.md) · [Progress timeline](docs/progress.html) · [Known Problems](problems.md) · [Future challenges](solve.md) · [GitHub Discussions](https://github.com/hchunhei81-cyber/jvm-mod-combiner/discussions) · [TODO](TODO.md)
+[中文文档](README.zh.md) · [Contributing](CONTRIBUTING.md) · [Progress timeline](docs/progress.html) · [Known Problems](problems.md) · [Future challenges](solve.md) · [GitHub Discussions](https://github.com/hchunhei81-cyber/jvm-mod-combiner/discussions) · [TODO](TODO.md)
 
 ---
 

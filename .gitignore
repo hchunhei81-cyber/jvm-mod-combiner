@@ -36,6 +36,10 @@ logs/
 bus_test/build/
 bus_test/bus-agent.jar
 
+# --- Ai markdown and generated files ---
+# Keep AI-generated markdown and other files out of version control.
+agent.md
+
 # --- Temporary and editor-created backups ---
 # Cover common backup suffixes without excluding ordinary source files.
 *.bak.*

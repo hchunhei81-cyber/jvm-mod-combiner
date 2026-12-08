@@ -146,10 +146,43 @@ changing a window, and the legacy `window-restore` command is retired.
 
 The terminal UI in [`terminal-ui/`](terminal-ui/) reads local diagnostic and
 log snapshots. Its performance page is a placeholder until the Rust kernel and
-JVMs publish real metrics. The local Swift overlay sources are an experimental,
-unintegrated scaffold: they define a model and authenticated command protocol,
-but the current entry point creates or displays no native `NSWindow` and does
-not perform window operations.
+JVMs publish real metrics. The Swift overlay work has two separate parts: the
+local integration scaffold defines a model and authenticated command protocol,
+but its current entry point does not create or display a native `NSWindow` or
+perform window operations; a standalone AppKit prototype separately verifies
+native transparent-window behavior, but is not integrated with Fusion.
+
+### Standalone Swift Overlay Prototype (Phase 1)
+
+The macOS AppKit prototype in [`swift/Sources/Overlay/main.swift`](swift/Sources/Overlay/main.swift)
+verifies native overlay capabilities before integration with the Rust Window
+Manager and Minecraft windows:
+
+- Transparent, borderless `NSWindow` with no shadow.
+- Floating window level.
+- Mouse passthrough by default, optionally disabled with `--no-passthrough`.
+- Dynamic window positioning and sizing.
+- Clean shutdown on `SIGINT`/`SIGTERM` and optional timed shutdown.
+
+Compile it directly with `swiftc` from the repository root:
+
+```bash
+swiftc -O -framework AppKit swift/Sources/Overlay/main.swift -o /tmp/jvm-overlay-proto
+```
+
+Run the Phase 1 self-test:
+
+```bash
+/tmp/jvm-overlay-proto --self-test
+```
+
+Run an interactive overlay that closes after five seconds (or press `Ctrl+C`):
+
+```bash
+/tmp/jvm-overlay-proto --x 200 --y 200 --width 520 --height 300 --duration 5
+```
+
+See [`swift/README.md`](swift/README.md) for the standalone prototype notes.
 
 **Current authority model:** Fabric is the sole authoritative source of player
 movement state. NeoForge receives Fabric state and maintains a remote-player

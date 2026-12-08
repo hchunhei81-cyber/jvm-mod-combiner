@@ -156,8 +156,40 @@ deadline 检查可以阻止后续阶段，但无法取消已经执行中的 AX �
 
 [`terminal-ui/`](terminal-ui/) 中的终端 UI 通过本地只读接口读取诊断快照和日志。
 性能页面目前只是占位内容，因为 Rust 内核和 JVM 尚未发布真实性能指标。
-本地 Swift overlay 源码仍是未集成的实验性脚手架：它定义了窗口数据模型和
-带授权令牌的命令协议，但当前入口不会创建或显示原生 `NSWindow`，也不会执行窗口操作。
+Swift overlay 工作分为两部分：本地集成脚手架定义了窗口数据模型和带授权令牌的命令协议，
+但当前入口不会创建或显示原生 `NSWindow`，也不会执行窗口操作；另有独立的 AppKit 原型
+验证了原生透明窗口行为，但尚未集成到 Fusion。
+
+### 独立 Swift Overlay 原型（Phase 1）
+
+macOS AppKit 原型位于 [`swift/Sources/Overlay/main.swift`](swift/Sources/Overlay/main.swift)，
+用于在集成到 Rust Window Manager 和 Minecraft 窗口之前验证原生 overlay 功能：
+
+- 透明、无边框且无阴影的 `NSWindow`。
+- 浮动窗口层级。
+- 默认鼠标穿透，可通过 `--no-passthrough` 关闭。
+- 动态调整窗口位置和大小。
+- 支持在收到 `SIGINT`/`SIGTERM` 时干净退出，也可设置定时关闭。
+
+在仓库根目录使用 `swiftc` 直接编译：
+
+```bash
+swiftc -O -framework AppKit swift/Sources/Overlay/main.swift -o /tmp/jvm-overlay-proto
+```
+
+运行 Phase 1 自测：
+
+```bash
+/tmp/jvm-overlay-proto --self-test
+```
+
+运行交互式 overlay，五秒后自动关闭（也可按 `Ctrl+C`）：
+
+```bash
+/tmp/jvm-overlay-proto --x 200 --y 200 --width 520 --height 300 --duration 5
+```
+
+独立原型的说明另见 [`swift/README.md`](swift/README.md)。
 
 ### 尚未实现
 

@@ -61,6 +61,19 @@ export interface LoaderRuntimeTelemetry {
   fdDelta?: number;
   mirrorAuthMismatchCount?: number;
   worldUnloadOverlayCleared?: boolean;
+  databusThroughputOpsPerSec?: number;
+  thirtyMinSoakCompleted?: boolean;
+  twoHourSoakCompleted?: boolean;
+  eightHourSoakCompleted?: boolean;
+  clientVerified?: boolean;
+  worldVisualVerified?: boolean;
+  renderVerified?: boolean;
+  guiIntegrationVerified?: boolean;
+  visualRecoveryVerified?: boolean;
+  realGraphicalClientEvidence?: boolean;
+  activeGuiScreenId?: string;
+  renderQueueDrops?: number;
+  reconciliationCount?: number;
 }
 
 export interface OrchestratorFeedState {
@@ -454,6 +467,9 @@ export class OrchestratorEventTracker {
     worldRuntimeVerified: boolean;
     gameplayRuntimeVerified: boolean;
     soakVerified: boolean;
+    thirtyMinSoakVerified: boolean;
+    twoHourSoakVerified: boolean;
+    eightHourSoakVerified: boolean;
     runtimeVerifiedEligible: boolean;
   } {
     const t = this.loaderTelemetry;
@@ -477,9 +493,8 @@ export class OrchestratorEventTracker {
       (t.mirrorSimBlockedCount ?? 0) > 0;
     const gameplayRuntimeVerified =
       crossJvmLoopReady && t.attackConfirmedCount > 0 && t.duplicateAttacksIgnored > 0;
-    const soakVerified =
+    const soakBasePasses =
       crossJvmLoopReady &&
-      t.soakWallSecs >= 1800 &&
       (t.rssSlopeKbPerMin ?? 0) <= 1024 &&
       (t.heapGrowthKb ?? 0) <= 65536 &&
       (t.maxGcPauseMs ?? 0) <= 250 &&
@@ -488,6 +503,15 @@ export class OrchestratorEventTracker {
       (t.threadDelta ?? 0) <= 16 &&
       (t.fdDelta ?? 0) <= 32 &&
       (t.mirrorAuthMismatchCount ?? 0) === 0;
+    const thirtyMinSoakVerified =
+      soakBasePasses &&
+      t.soakWallSecs >= 1800 &&
+      (t.thirtyMinSoakCompleted ?? t.soakWallSecs >= 1800);
+    const twoHourSoakVerified =
+      soakBasePasses && t.soakWallSecs >= 7200 && Boolean(t.twoHourSoakCompleted);
+    const eightHourSoakVerified =
+      soakBasePasses && t.soakWallSecs >= 28800 && Boolean(t.eightHourSoakCompleted);
+    const soakVerified = thirtyMinSoakVerified;
     const runtimeVerifiedEligible = soakVerified;
     return {
       ...t,
@@ -496,6 +520,9 @@ export class OrchestratorEventTracker {
       worldRuntimeVerified,
       gameplayRuntimeVerified,
       soakVerified,
+      thirtyMinSoakVerified,
+      twoHourSoakVerified,
+      eightHourSoakVerified,
       runtimeVerifiedEligible,
     };
   }
@@ -521,9 +548,31 @@ export class OrchestratorEventTracker {
           ? "process_verified"
           : "protocol_verified"
         : verificationTier;
+    const visualRuntimeVerified =
+      !snap?.mutationGateEnabled &&
+      !snap?.transactionReady &&
+      !snap?.axExecutorEnabled &&
+      Boolean(monitor.clientVerified) &&
+      Boolean(monitor.worldVisualVerified) &&
+      Boolean(monitor.renderVerified) &&
+      Boolean(monitor.guiIntegrationVerified) &&
+      Boolean(monitor.visualRecoveryVerified) &&
+      Boolean(monitor.realGraphicalClientEvidence);
     return {
       verificationTier: effectiveTier,
       loaderMonitor: monitor,
+      visualRuntime: {
+        clientVerified: Boolean(monitor.clientVerified),
+        worldVisualVerified: Boolean(monitor.worldVisualVerified),
+        renderVerified: Boolean(monitor.renderVerified),
+        guiIntegrationVerified: Boolean(monitor.guiIntegrationVerified),
+        recoveryVerified: Boolean(monitor.visualRecoveryVerified),
+        realGraphicalClientEvidence: Boolean(monitor.realGraphicalClientEvidence),
+        visualRuntimeVerified,
+        activeGuiScreenId: monitor.activeGuiScreenId ?? "none",
+        renderQueueDrops: monitor.renderQueueDrops ?? 0,
+        reconciliationCount: monitor.reconciliationCount ?? 0,
+      },
       databus: {
         connection: this.state.connection,
         hasEventGap: this.state.hasEventGap,

@@ -13,3 +13,4 @@ pub mod stage_i_real_jvm;
 pub mod stage_j_runtime_loop;
 pub mod stage_k_world_runtime;
 pub mod stage_l_stability_visual;
+pub mod stage_m_certification;

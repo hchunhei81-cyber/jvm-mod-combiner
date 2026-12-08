@@ -290,4 +290,31 @@ test("L-10: enforces frozen Stage L stability thresholds before runtime_verified
   const passed = tracker.getUnifiedRuntimeDashboard("runtime_verified");
   assert.equal(passed.verificationTier, "runtime_verified");
   assert.equal(passed.loaderMonitor.soakVerified, true);
+  assert.equal(passed.loaderMonitor.thirtyMinSoakVerified, true);
+  assert.equal(passed.loaderMonitor.twoHourSoakVerified, false);
+  assert.equal(passed.loaderMonitor.eightHourSoakVerified, false);
+});
+
+test("N-18/N-20: visual runtime monitor blocks certification without real graphical client evidence", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    clientVerified: true,
+    worldVisualVerified: true,
+    renderVerified: true,
+    guiIntegrationVerified: true,
+    visualRecoveryVerified: true,
+    realGraphicalClientEvidence: false,
+    activeGuiScreenId: "create:mechanical_press",
+    renderQueueDrops: 0,
+    reconciliationCount: 2,
+  });
+
+  const mockOnly = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(mockOnly.visualRuntime.visualRuntimeVerified, false);
+  assert.equal(mockOnly.visualRuntime.activeGuiScreenId, "create:mechanical_press");
+
+  tracker.recordLoaderTelemetry({ realGraphicalClientEvidence: true });
+  const realClient = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(realClient.visualRuntime.visualRuntimeVerified, true);
 });

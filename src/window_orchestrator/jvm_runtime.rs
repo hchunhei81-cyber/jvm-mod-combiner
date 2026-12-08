@@ -448,6 +448,121 @@ impl StageLStabilityReport {
     }
 }
 
+/// M-4 / M-5: Time-series sample for OLS linear regression & segmented slope analysis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RssTimeSeriesSample {
+    pub elapsed_secs: f64,
+    pub rss_kb: u64,
+    pub heap_used_kb: u64,
+}
+
+/// M-4: Computes Ordinary Least Squares (OLS) linear regression slope in KiB/min
+/// across the full time series (never a single end-minus-start delta).
+pub fn compute_ols_rss_slope_kb_per_min(samples: &[RssTimeSeriesSample]) -> f64 {
+    if samples.len() < 2 {
+        return 0.0;
+    }
+    let n = samples.len() as f64;
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    for s in samples {
+        sum_x += s.elapsed_secs / 60.0;
+        sum_y += s.rss_kb as f64;
+    }
+    let mean_x = sum_x / n;
+    let mean_y = sum_y / n;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for s in samples {
+        let dx = (s.elapsed_secs / 60.0) - mean_x;
+        let dy = (s.rss_kb as f64) - mean_y;
+        num += dx * dy;
+        den += dx * dx;
+    }
+    if den <= f64::EPSILON {
+        0.0
+    } else {
+        num / den
+    }
+}
+
+/// M-4: Computes segmented OLS slopes (first half vs second half) to distinguish
+/// startup warmup from sustained steady-state memory growth.
+pub fn compute_segmented_rss_slopes_kb_per_min(samples: &[RssTimeSeriesSample]) -> (f64, f64) {
+    if samples.len() < 4 {
+        let full = compute_ols_rss_slope_kb_per_min(samples);
+        return (full, full);
+    }
+    let mid = samples.len() / 2;
+    (
+        compute_ols_rss_slope_kb_per_min(&samples[..mid]),
+        compute_ols_rss_slope_kb_per_min(&samples[mid..]),
+    )
+}
+
+/// M-1..M-3 / M-20: Independent soak certification tiers.
+/// 2-hour and 8-hour grades are strictly independent and never inferred from 30m.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StageMCertificationState {
+    pub smoke_verified: bool,
+    pub thirty_minutes_soak_verified: bool,
+    pub two_hours_soak_verified: bool,
+    pub eight_hours_soak_verified: bool,
+}
+
+impl StageMCertificationState {
+    pub fn record_soak_run(
+        &mut self,
+        tier: StageLSoakTier,
+        report: &StageLStabilityReport,
+        ols_rss_slope_kb_per_min: f64,
+        thresholds: &StageLFrozenThresholds,
+        mutation_gate_enabled: bool,
+        transaction_ready: bool,
+    ) -> Result<(), Vec<String>> {
+        if mutation_gate_enabled || transaction_ready {
+            return Err(vec!["mutation gates must remain disabled".to_owned()]);
+        }
+        let mut failures = match report.evaluate_against(thresholds) {
+            Ok(()) => Vec::new(),
+            Err(f) => f,
+        };
+        if report.wall_secs < tier.min_wall_secs() {
+            failures.push(format!(
+                "wall_secs {} < tier minimum {}",
+                report.wall_secs,
+                tier.min_wall_secs()
+            ));
+        }
+        if tier != StageLSoakTier::Smoke
+            && ols_rss_slope_kb_per_min > thresholds.max_rss_slope_kb_per_min
+        {
+            failures.push(format!(
+                "ols_rss_slope_kb_per_min {:.2} > {}",
+                ols_rss_slope_kb_per_min, thresholds.max_rss_slope_kb_per_min
+            ));
+        }
+        if !failures.is_empty() {
+            return Err(failures);
+        }
+        match tier {
+            StageLSoakTier::Smoke => self.smoke_verified = true,
+            StageLSoakTier::ThirtyMinutes => self.thirty_minutes_soak_verified = true,
+            StageLSoakTier::TwoHours => self.two_hours_soak_verified = true,
+            StageLSoakTier::EightHours => self.eight_hours_soak_verified = true,
+        }
+        Ok(())
+    }
+
+    pub fn runtime_verified(
+        &self,
+        mutation_gate_enabled: bool,
+        transaction_ready: bool,
+    ) -> bool {
+        !mutation_gate_enabled && !transaction_ready && self.thirty_minutes_soak_verified
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

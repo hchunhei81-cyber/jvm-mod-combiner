@@ -8,3 +8,4 @@ pub mod recovery;
 pub mod snapshot;
 pub mod topology;
 pub mod transaction;
+pub mod visual_runtime;

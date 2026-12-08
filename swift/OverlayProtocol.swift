@@ -85,3 +85,29 @@ struct OverlayIPCResponse: Codable, Sendable {
         self.windowCount = windowCount
     }
 }
+
+/// N-13 / N-14: Frozen Render & Coordinate Contract for logical <-> screen Retina mapping.
+struct VisualCoordinateContract: Codable, Equatable {
+    let displayID: UInt32
+    let scaleFactor: Double
+    let logicalX: Double
+    let logicalY: Double
+    let logicalWidth: Double
+    let logicalHeight: Double
+
+    var backingWidth: Double { logicalWidth * scaleFactor }
+    var backingHeight: Double { logicalHeight * scaleFactor }
+
+    var isValid: Bool {
+        scaleFactor > 0.0 && logicalWidth > 0.0 && logicalHeight > 0.0
+    }
+}
+
+/// N-16: NeoForge Mechanical GUI Overlay contract composited over Fabric window without AX mutation.
+struct MechanicalGuiBridgeContract: Codable, Equatable {
+    let screenID: String
+    let guiOpen: Bool
+    let targetWindowID: UInt64
+    let coordinates: VisualCoordinateContract
+    let readOnlyToFabricWorld: Bool
+}

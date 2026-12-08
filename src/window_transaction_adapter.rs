@@ -5,6 +5,7 @@
 
 use crate::window_discovery::{DiscoveredWindow, WindowBounds};
 use crate::window_dry_run::WindowDryRunReport;
+use crate::window_peer::{PeerIdentity, ProcessStartTime};
 
 const GEOMETRY_TOLERANCE: f64 = 2.0;
 
@@ -16,6 +17,8 @@ pub struct WindowSnapshot {
     pub title: String,
     pub original_bounds: WindowBounds,
     pub target_bounds: WindowBounds,
+    pub expected_identity: Option<PeerIdentity>,
+    pub expected_start_time: Option<ProcessStartTime>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +80,53 @@ impl WindowSnapshot {
             title: title.to_owned(),
             original_bounds: original.bounds.clone(),
             target_bounds,
+            expected_identity: None,
+            expected_start_time: None,
         })
+    }
+
+    pub fn with_peer_identity(mut self, identity: PeerIdentity) -> Self {
+        self.expected_identity = Some(identity);
+        self
+    }
+
+    pub fn with_start_time(mut self, start_time: ProcessStartTime) -> Self {
+        self.expected_start_time = Some(start_time);
+        self
+    }
+
+    pub fn validate_identity_with_process(
+        &self,
+        current: &DiscoveredWindow,
+        current_identity: Option<&PeerIdentity>,
+        current_start_time: Option<&ProcessStartTime>,
+    ) -> Result<(), SnapshotError> {
+        self.validate_identity(current)?;
+
+        if let Some(expected) = &self.expected_identity {
+            match current_identity {
+                Some(actual)
+                    if actual.pid == expected.pid
+                        && actual.pid_version == expected.pid_version
+                        && actual.audit_token == expected.audit_token => {}
+                _ => {
+                    return Err(SnapshotError::IdentityChanged(
+                        "peer audit_token/pid_version",
+                    ));
+                }
+            }
+        }
+
+        if let Some(expected) = &self.expected_start_time {
+            match current_start_time {
+                Some(actual) if actual == expected => {}
+                _ => {
+                    return Err(SnapshotError::IdentityChanged("process start_time"));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn validate_identity(&self, current: &DiscoveredWindow) -> Result<(), SnapshotError> {
@@ -665,6 +714,516 @@ where
     )
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedWindowStep {
+    pub window_id: u32,
+    pub pid: u32,
+    pub title: String,
+    pub from_bounds: WindowBounds,
+    pub to_bounds: WindowBounds,
+    pub has_peer_identity: bool,
+    pub has_start_time: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransactionSimulationReport {
+    pub transaction_ready: bool,
+    pub preflight_passed: bool,
+    pub apply_steps: Vec<PlannedWindowStep>,
+    pub rollback_steps: Vec<PlannedWindowStep>,
+    pub rollback_simulation_passed: bool,
+    pub notes: Vec<String>,
+}
+
+/// Builds a read-only window transaction plan, re-verifies window & process identity
+/// (PID, PID version / audit token / process start time, window ID, title, original frame),
+/// and simulates multi-window rollback in memory without mutating any OS windows.
+pub fn build_read_only_transaction_plan<D, Discover, ProcessCheck>(
+    snapshots: &[WindowSnapshot],
+    mut discover: Discover,
+    mut check_process: ProcessCheck,
+) -> Result<TransactionSimulationReport, WindowAdapterError<D, &'static str>>
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+{
+    let fresh_windows = discover().map_err(WindowAdapterError::Discovery)?;
+    let mut mirror_windows = Vec::with_capacity(snapshots.len());
+    let mut apply_steps = Vec::with_capacity(snapshots.len());
+
+    for snapshot in snapshots {
+        let fresh = find_fresh_window(&fresh_windows, snapshot.window_id)?;
+        let (actual_identity, actual_start_time) = check_process(snapshot.pid);
+        snapshot
+            .validate_identity_with_process(
+                &fresh,
+                actual_identity.as_ref(),
+                actual_start_time.as_ref(),
+            )
+            .map_err(WindowAdapterError::Snapshot)?;
+        snapshot
+            .validate_fresh(&fresh, WindowTransactionPhase::Original)
+            .map_err(WindowAdapterError::Snapshot)?;
+
+        mirror_windows.push(fresh);
+        apply_steps.push(PlannedWindowStep {
+            window_id: snapshot.window_id,
+            pid: snapshot.pid,
+            title: snapshot.title.clone(),
+            from_bounds: snapshot.original_bounds.clone(),
+            to_bounds: snapshot.target_bounds.clone(),
+            has_peer_identity: snapshot.expected_identity.is_some(),
+            has_start_time: snapshot.expected_start_time.is_some(),
+        });
+    }
+
+    let rollback_steps: Vec<PlannedWindowStep> = apply_steps
+        .iter()
+        .rev()
+        .map(|step| PlannedWindowStep {
+            window_id: step.window_id,
+            pid: step.pid,
+            title: step.title.clone(),
+            from_bounds: step.to_bounds.clone(),
+            to_bounds: step.from_bounds.clone(),
+            has_peer_identity: step.has_peer_identity,
+            has_start_time: step.has_start_time,
+        })
+        .collect();
+
+    // Simulate fault-injected rollback on the in-memory mirror when >= 2 windows exist.
+    let mut notes = vec![
+        "transaction_ready=false: read-only plan & in-memory rollback simulation only".to_owned(),
+    ];
+    let rollback_simulation_passed = if snapshots.len() >= 2 {
+        use std::cell::RefCell;
+        let sim_state = RefCell::new(mirror_windows);
+        let apply_count = RefCell::new(0usize);
+        let fail_target_id = snapshots.last().map(|s| s.window_id);
+
+        let sim_res = execute_window_snapshots::<&'static str, &'static str, _, _>(
+            snapshots,
+            || Ok(sim_state.borrow().clone()),
+            |pid, fresh, new_bounds| {
+                let mut count = apply_count.borrow_mut();
+                *count += 1;
+                // Inject a failure on the final forward apply to verify rollback of earlier windows.
+                if Some(fresh.window_id) == fail_target_id
+                    && *count <= snapshots.len()
+                    && !geometries_identical(&fresh.bounds, &snapshots.last().unwrap().original_bounds)
+                {
+                    return Err("simulated_apply_failure");
+                }
+                if Some(fresh.window_id) == fail_target_id && *count == snapshots.len() {
+                    return Err("simulated_apply_failure");
+                }
+                let mut state = sim_state.borrow_mut();
+                let target = state
+                    .iter_mut()
+                    .find(|w| w.window_id == fresh.window_id && w.pid == pid)
+                    .ok_or("missing_simulated_window")?;
+                target.bounds = new_bounds.clone();
+                Ok(())
+            },
+        );
+
+        let restored = sim_state.borrow().iter().all(|w| {
+            snapshots
+                .iter()
+                .find(|s| s.window_id == w.window_id)
+                .is_some_and(|s| geometries_identical(&w.bounds, &s.original_bounds))
+        });
+
+        match sim_res {
+            Err(crate::window_transaction::MultiWindowTransactionError::ApplyFailed {
+                rollback_failures,
+                ..
+            }) if rollback_failures.is_empty() && restored => {
+                notes.push("in-memory fault-injected rollback simulation passed".to_owned());
+                true
+            }
+            Ok(()) => {
+                notes.push("in-memory simulation completed (no-op geometry)".to_owned());
+                restored
+            }
+            _ => false,
+        }
+    } else {
+        notes.push("single/empty snapshot set: rollback simulation skipped".to_owned());
+        true
+    };
+
+    Ok(TransactionSimulationReport {
+        transaction_ready: false,
+        preflight_passed: true,
+        apply_steps,
+        rollback_steps,
+        rollback_simulation_passed,
+        notes,
+    })
+}
+
+#[derive(Debug, PartialEq)]
+pub enum SingleWindowAxError<D, S> {
+    InvalidWindowCount(usize),
+    Adapter(WindowAdapterError<D, S>),
+    RollbackFailed {
+        apply_error: WindowAdapterError<D, S>,
+        rollback_error: WindowAdapterError<D, S>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SingleWindowAxReport {
+    pub window_id: u32,
+    pub pid: u32,
+    pub transaction_ready: bool,
+    pub preflight_verified: bool,
+    pub applied: bool,
+    pub post_apply_verified: bool,
+    pub rolled_back: bool,
+    pub post_rollback_verified: bool,
+    pub final_bounds: WindowBounds,
+}
+
+/// Fail-closed single-window AX adapter:
+/// 1. Rejects anything other than exactly 1 `WindowSnapshot`.
+/// 2. Re-discovers and verifies `window_id`, `pid`, `pid_version`, `audit_token`, `start_time`,
+///    `owner_name`, `title`, and `original_bounds` before mutating.
+/// 3. Invokes `set_bounds` for that single window only.
+/// 4. Re-discovers and verifies `target_bounds` (plus identity) after mutating.
+/// 5. On post-apply failure (or if `rollback_after_verify` is true), restores `original_bounds`
+///    and re-verifies the restored geometry.
+pub fn execute_single_window_ax<D, S, Discover, ProcessCheck, SetBounds>(
+    snapshots: &[WindowSnapshot],
+    rollback_after_verify: bool,
+    mut discover: Discover,
+    mut check_process: ProcessCheck,
+    mut set_bounds: SetBounds,
+) -> Result<SingleWindowAxReport, SingleWindowAxError<D, S>>
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    SetBounds: FnMut(u32, &DiscoveredWindow, &WindowBounds) -> Result<(), S>,
+{
+    if snapshots.len() != 1 {
+        return Err(SingleWindowAxError::InvalidWindowCount(snapshots.len()));
+    }
+    let snapshot = &snapshots[0];
+
+    // 1 & 2. Preflight: re-discover + verify full process & window identity + original geometry.
+    let windows = discover()
+        .map_err(WindowAdapterError::Discovery)
+        .map_err(SingleWindowAxError::Adapter)?;
+    let fresh = find_fresh_window(&windows, snapshot.window_id).map_err(SingleWindowAxError::Adapter)?;
+    let (actual_id, actual_st) = check_process(snapshot.pid);
+    snapshot
+        .validate_identity_with_process(&fresh, actual_id.as_ref(), actual_st.as_ref())
+        .map_err(WindowAdapterError::Snapshot)
+        .map_err(SingleWindowAxError::Adapter)?;
+    snapshot
+        .validate_fresh(&fresh, WindowTransactionPhase::Original)
+        .map_err(WindowAdapterError::Snapshot)
+        .map_err(SingleWindowAxError::Adapter)?;
+
+    // 3. Single-window mutation (no-op if original == target).
+    let is_noop = geometries_identical(&snapshot.original_bounds, &snapshot.target_bounds);
+    if !is_noop {
+        if let Err(err) = set_bounds(snapshot.pid, &fresh, &snapshot.target_bounds) {
+            let apply_error = WindowAdapterError::Setter(err);
+            // Attempt fail-safe rollback in case setter partially mutated bounds before failing.
+            if let Err(rb_err) = attempt_single_rollback(
+                snapshot,
+                &mut discover,
+                &mut check_process,
+                &mut set_bounds,
+            ) {
+                return Err(SingleWindowAxError::RollbackFailed {
+                    apply_error,
+                    rollback_error: rb_err,
+                });
+            }
+            return Err(SingleWindowAxError::Adapter(apply_error));
+        }
+    }
+
+    // 4. Post-apply verification: re-discover + re-verify identity & target bounds.
+    let post_windows = match discover() {
+        Ok(w) => w,
+        Err(err) => {
+            let apply_error = WindowAdapterError::Discovery(err);
+            return Err(SingleWindowAxError::Adapter(apply_error));
+        }
+    };
+    let post_fresh = match find_fresh_window(&post_windows, snapshot.window_id) {
+        Ok(w) => w,
+        Err(err) => return Err(SingleWindowAxError::Adapter(err)),
+    };
+    let (post_id, post_st) = check_process(snapshot.pid);
+    if let Err(err) = snapshot
+        .validate_identity_with_process(&post_fresh, post_id.as_ref(), post_st.as_ref())
+        .and_then(|()| snapshot.validate_fresh(&post_fresh, WindowTransactionPhase::Target))
+    {
+        let apply_error = WindowAdapterError::Snapshot(err);
+        if let Err(rb_err) = attempt_single_rollback(
+            snapshot,
+            &mut discover,
+            &mut check_process,
+            &mut set_bounds,
+        ) {
+            return Err(SingleWindowAxError::RollbackFailed {
+                apply_error,
+                rollback_error: rb_err,
+            });
+        }
+        return Err(SingleWindowAxError::Adapter(apply_error));
+    }
+
+    // 5. Optional verified rollback (for single-window reversible smoke testing).
+    if rollback_after_verify && !is_noop {
+        attempt_single_rollback(snapshot, &mut discover, &mut check_process, &mut set_bounds)
+            .map_err(SingleWindowAxError::Adapter)?;
+        return Ok(SingleWindowAxReport {
+            window_id: snapshot.window_id,
+            pid: snapshot.pid,
+            transaction_ready: false,
+            preflight_verified: true,
+            applied: true,
+            post_apply_verified: true,
+            rolled_back: true,
+            post_rollback_verified: true,
+            final_bounds: snapshot.original_bounds.clone(),
+        });
+    }
+
+    Ok(SingleWindowAxReport {
+        window_id: snapshot.window_id,
+        pid: snapshot.pid,
+        transaction_ready: false,
+        preflight_verified: true,
+        applied: !is_noop,
+        post_apply_verified: true,
+        rolled_back: false,
+        post_rollback_verified: false,
+        final_bounds: post_fresh.bounds,
+    })
+}
+
+fn attempt_single_rollback<D, S, Discover, ProcessCheck, SetBounds>(
+    snapshot: &WindowSnapshot,
+    discover: &mut Discover,
+    check_process: &mut ProcessCheck,
+    set_bounds: &mut SetBounds,
+) -> Result<(), WindowAdapterError<D, S>>
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    SetBounds: FnMut(u32, &DiscoveredWindow, &WindowBounds) -> Result<(), S>,
+{
+    let windows = discover().map_err(WindowAdapterError::Discovery)?;
+    let fresh = find_fresh_window(&windows, snapshot.window_id)?;
+    let (actual_id, actual_st) = check_process(snapshot.pid);
+    snapshot
+        .validate_identity_with_process(&fresh, actual_id.as_ref(), actual_st.as_ref())
+        .map_err(WindowAdapterError::Snapshot)?;
+
+    match snapshot.classify_fresh(&fresh) {
+        Ok(WindowTransactionPhase::Original) => return Ok(()),
+        Ok(WindowTransactionPhase::Target)
+        | Err(SnapshotError::GeometryDoesNotMatch(_)) => {}
+        Err(err) => return Err(WindowAdapterError::Snapshot(err)),
+    }
+
+    set_bounds(snapshot.pid, &fresh, &snapshot.original_bounds)
+        .map_err(WindowAdapterError::Setter)?;
+
+    let after_windows = discover().map_err(WindowAdapterError::Discovery)?;
+    let after_fresh = find_fresh_window(&after_windows, snapshot.window_id)?;
+    let (after_id, after_st) = check_process(snapshot.pid);
+    snapshot
+        .validate_identity_with_process(&after_fresh, after_id.as_ref(), after_st.as_ref())
+        .map_err(WindowAdapterError::Snapshot)?;
+    snapshot
+        .validate_fresh(&after_fresh, WindowTransactionPhase::Original)
+        .map_err(WindowAdapterError::Snapshot)?;
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeometryStabilityConfig {
+    pub required_consecutive: usize,
+    pub sample_interval: std::time::Duration,
+    pub timeout: std::time::Duration,
+    pub tolerance: f64,
+}
+
+impl Default for GeometryStabilityConfig {
+    fn default() -> Self {
+        Self {
+            required_consecutive: 5,
+            sample_interval: std::time::Duration::from_millis(200),
+            timeout: std::time::Duration::from_secs(5),
+            tolerance: GEOMETRY_TOLERANCE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GeometryStabilityError<D> {
+    InvalidConfig,
+    Discovery(D),
+    WindowNotFound { window_id: u32 },
+    AmbiguousWindow { window_id: u32, count: usize },
+    IdentityChanged(&'static str),
+    Timeout {
+        window_id: u32,
+        samples_taken: usize,
+        max_consecutive: usize,
+        last_bounds: WindowBounds,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeometryStabilityReport {
+    pub window_id: u32,
+    pub pid: u32,
+    pub samples_taken: usize,
+    pub consecutive_stable: usize,
+    pub stable_window: DiscoveredWindow,
+}
+
+fn bounds_within_tolerance(left: &WindowBounds, right: &WindowBounds, tolerance: f64) -> bool {
+    (left.x - right.x).abs() <= tolerance
+        && (left.y - right.y).abs() <= tolerance
+        && (left.width - right.width).abs() <= tolerance
+        && (left.height - right.height).abs() <= tolerance
+}
+
+fn find_stability_window<D>(
+    windows: &[DiscoveredWindow],
+    window_id: u32,
+) -> Result<DiscoveredWindow, GeometryStabilityError<D>> {
+    let mut matches = windows.iter().filter(|w| w.window_id == window_id);
+    let Some(first) = matches.next() else {
+        return Err(GeometryStabilityError::WindowNotFound { window_id });
+    };
+    let count = 1 + matches.count();
+    if count != 1 {
+        return Err(GeometryStabilityError::AmbiguousWindow { window_id, count });
+    }
+    Ok(first.clone())
+}
+
+pub fn wait_for_stable_window_geometry<D, Discover, ProcessCheck>(
+    window_id: u32,
+    config: GeometryStabilityConfig,
+    discover: Discover,
+    check_process: ProcessCheck,
+) -> Result<GeometryStabilityReport, GeometryStabilityError<D>>
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+{
+    wait_for_stable_window_geometry_with_sleep(
+        window_id,
+        config,
+        discover,
+        check_process,
+        std::thread::sleep,
+    )
+}
+
+pub fn wait_for_stable_window_geometry_with_sleep<D, Discover, ProcessCheck, Sleep>(
+    window_id: u32,
+    config: GeometryStabilityConfig,
+    mut discover: Discover,
+    mut check_process: ProcessCheck,
+    mut sleep_fn: Sleep,
+) -> Result<GeometryStabilityReport, GeometryStabilityError<D>>
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    Sleep: FnMut(std::time::Duration),
+{
+    if config.required_consecutive == 0
+        || !config.tolerance.is_finite()
+        || config.tolerance < 0.0
+    {
+        return Err(GeometryStabilityError::InvalidConfig);
+    }
+
+    let start = std::time::Instant::now();
+    let deadline = start + config.timeout;
+
+    let initial_windows = discover().map_err(GeometryStabilityError::Discovery)?;
+    let baseline = find_stability_window(&initial_windows, window_id)?;
+    let (baseline_id, baseline_st) = check_process(baseline.pid);
+
+    let mut anchor_bounds = baseline.bounds.clone();
+    let mut latest_window = baseline.clone();
+    let mut samples_taken: usize = 1;
+    let mut consecutive_stable: usize = 1;
+    let mut max_consecutive: usize = 1;
+
+    while consecutive_stable < config.required_consecutive {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(GeometryStabilityError::Timeout {
+                window_id,
+                samples_taken,
+                max_consecutive,
+                last_bounds: latest_window.bounds,
+            });
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        sleep_fn(config.sample_interval.min(remaining));
+
+        let windows = discover().map_err(GeometryStabilityError::Discovery)?;
+        let fresh = find_stability_window(&windows, window_id)?;
+        let (fresh_id, fresh_st) = check_process(fresh.pid);
+
+        if fresh.pid != baseline.pid {
+            return Err(GeometryStabilityError::IdentityChanged("PID"));
+        }
+        if fresh.owner_name != baseline.owner_name {
+            return Err(GeometryStabilityError::IdentityChanged("owner"));
+        }
+        if fresh.title != baseline.title {
+            return Err(GeometryStabilityError::IdentityChanged("title"));
+        }
+        if baseline_id.is_some() && fresh_id != baseline_id {
+            return Err(GeometryStabilityError::IdentityChanged(
+                "peer audit_token/pid_version",
+            ));
+        }
+        if baseline_st.is_some() && fresh_st != baseline_st {
+            return Err(GeometryStabilityError::IdentityChanged(
+                "process start_time",
+            ));
+        }
+
+        samples_taken += 1;
+        if bounds_within_tolerance(&fresh.bounds, &anchor_bounds, config.tolerance) {
+            consecutive_stable += 1;
+            max_consecutive = max_consecutive.max(consecutive_stable);
+        } else {
+            consecutive_stable = 1;
+            anchor_bounds = fresh.bounds.clone();
+        }
+        latest_window = fresh;
+    }
+
+    Ok(GeometryStabilityReport {
+        window_id,
+        pid: latest_window.pid,
+        samples_taken,
+        consecutive_stable,
+        stable_window: latest_window,
+    })
+}
+
 #[cfg(test)]
 mod execution_tests {
     use super::*;
@@ -1155,5 +1714,386 @@ mod execution_tests {
         );
 
         assert_eq!(result, Ok(()));
+    }
+
+    #[test]
+    fn read_only_transaction_plan_verifies_identity_and_simulates_rollback() {
+        let id1 = PeerIdentity {
+            pid: 457,
+            pid_version: 7,
+            audit_token: [457, 7, 0, 0, 0, 0, 0, 0],
+        };
+        let id2 = PeerIdentity {
+            pid: 458,
+            pid_version: 9,
+            audit_token: [458, 9, 0, 0, 0, 0, 0, 0],
+        };
+        let st1 = ProcessStartTime {
+            seconds: 1700000001,
+            microseconds: 123,
+        };
+        let st2 = ProcessStartTime {
+            seconds: 1700000002,
+            microseconds: 456,
+        };
+
+        let s1 = snapshot(1).with_peer_identity(id1.clone()).with_start_time(st1.clone());
+        let s2 = snapshot(2).with_peer_identity(id2.clone()).with_start_time(st2.clone());
+        let w1 = DiscoveredWindow {
+            window_id: s1.window_id,
+            pid: s1.pid,
+            owner_name: s1.owner_name.clone(),
+            title: Some(s1.title.clone()),
+            bounds: s1.original_bounds.clone(),
+        };
+        let w2 = DiscoveredWindow {
+            window_id: s2.window_id,
+            pid: s2.pid,
+            owner_name: s2.owner_name.clone(),
+            title: Some(s2.title.clone()),
+            bounds: s2.original_bounds.clone(),
+        };
+
+        let report = build_read_only_transaction_plan(
+            &[s1.clone(), s2.clone()],
+            || Ok::<_, &'static str>(vec![w1.clone(), w2.clone()]),
+            |pid| match pid {
+                457 => (Some(id1.clone()), Some(st1.clone())),
+                458 => (Some(id2.clone()), Some(st2.clone())),
+                _ => (None, None),
+            },
+        )
+        .expect("read-only transaction plan must succeed");
+
+        assert!(!report.transaction_ready);
+        assert!(report.preflight_passed);
+        assert!(report.rollback_simulation_passed);
+        assert_eq!(report.apply_steps.len(), 2);
+        assert_eq!(report.rollback_steps.len(), 2);
+        assert_eq!(report.rollback_steps[0].window_id, 2);
+        assert_eq!(report.rollback_steps[1].window_id, 1);
+
+        // Audit token / pid_version mismatch must fail preflight.
+        let bad_id1 = PeerIdentity {
+            pid: 457,
+            pid_version: 8,
+            audit_token: [457, 8, 0, 0, 0, 0, 0, 0],
+        };
+        let err = build_read_only_transaction_plan(
+            &[s1.clone(), s2.clone()],
+            || Ok::<_, &'static str>(vec![w1.clone(), w2.clone()]),
+            |pid| match pid {
+                457 => (Some(bad_id1.clone()), Some(st1.clone())),
+                458 => (Some(id2.clone()), Some(st2.clone())),
+                _ => (None, None),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            WindowAdapterError::Snapshot(SnapshotError::IdentityChanged(
+                "peer audit_token/pid_version"
+            ))
+        );
+
+        // Process start_time mismatch (PID reuse) must fail preflight.
+        let reused_st1 = ProcessStartTime {
+            seconds: 1700000999,
+            microseconds: 123,
+        };
+        let err = build_read_only_transaction_plan(
+            &[s1, s2],
+            || Ok::<_, &'static str>(vec![w1.clone(), w2.clone()]),
+            |pid| match pid {
+                457 => (Some(id1.clone()), Some(reused_st1.clone())),
+                458 => (Some(id2.clone()), Some(st2.clone())),
+                _ => (None, None),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            WindowAdapterError::Snapshot(SnapshotError::IdentityChanged(
+                "process start_time"
+            ))
+        );
+    }
+
+    #[test]
+    fn single_window_ax_rejects_multi_or_empty_snapshots() {
+        let res_empty = execute_single_window_ax::<&'static str, &'static str, _, _, _>(
+            &[],
+            false,
+            || Ok(Vec::new()),
+            |_| (None, None),
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(res_empty, Err(SingleWindowAxError::InvalidWindowCount(0)));
+
+        let res_two = execute_single_window_ax::<&'static str, &'static str, _, _, _>(
+            &[snapshot(1), snapshot(2)],
+            false,
+            || Ok(Vec::new()),
+            |_| (None, None),
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(res_two, Err(SingleWindowAxError::InvalidWindowCount(2)));
+    }
+
+    #[test]
+    fn single_window_ax_applies_verifies_and_rolls_back_leaving_other_window_untouched() {
+        let s1 = snapshot(1);
+        let s2 = snapshot(2);
+        let w1 = window(1);
+        let w2 = window(2);
+        let state = RefCell::new(vec![w1.clone(), w2.clone()]);
+
+        let report = execute_single_window_ax::<&'static str, &'static str, _, _, _>(
+            &[s1.clone()],
+            true,
+            || Ok(state.borrow().clone()),
+            |_| (None, None),
+            |pid, fresh, new_bounds| {
+                let mut guard = state.borrow_mut();
+                let entry = guard
+                    .iter_mut()
+                    .find(|w| w.window_id == fresh.window_id && w.pid == pid)
+                    .ok_or("missing")?;
+                entry.bounds = new_bounds.clone();
+                Ok(())
+            },
+        )
+        .expect("single-window reversible apply must succeed");
+
+        assert!(!report.transaction_ready);
+        assert!(report.preflight_verified);
+        assert!(report.applied);
+        assert!(report.post_apply_verified);
+        assert!(report.rolled_back);
+        assert!(report.post_rollback_verified);
+        assert_eq!(report.final_bounds, s1.original_bounds);
+        // Both windows end at their original bounds; w2 was never touched.
+        assert_eq!(state.borrow()[0].bounds, s1.original_bounds);
+        assert_eq!(state.borrow()[1].bounds, s2.original_bounds);
+    }
+
+    #[test]
+    fn single_window_ax_fault_injection_covers_ax_denied_missing_pid_reuse_drift_and_rollback_fail() {
+        let st = ProcessStartTime {
+            seconds: 1700000100,
+            microseconds: 10,
+        };
+        let s1 = snapshot(1).with_start_time(st.clone());
+        let w1 = window(1);
+
+        // 1. AX denied (e.g. WindowMutationDisabled / PermissionDenied)
+        let err_ax = execute_single_window_ax(
+            &[s1.clone()],
+            false,
+            || Ok::<_, &'static str>(vec![w1.clone()]),
+            |_| (None, Some(st.clone())),
+            |_, _, _| Err(crate::window_accessibility::AccessibilityError::WindowMutationDisabled),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_ax,
+            SingleWindowAxError::Adapter(WindowAdapterError::Setter(
+                crate::window_accessibility::AccessibilityError::WindowMutationDisabled
+            ))
+        );
+
+        // 2. Window disappeared
+        let err_missing = execute_single_window_ax::<&'static str, &'static str, _, _, _>(
+            &[s1.clone()],
+            false,
+            || Ok(Vec::new()),
+            |_| (None, Some(st.clone())),
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_missing,
+            SingleWindowAxError::Adapter(WindowAdapterError::WindowNotFound { window_id: 1 })
+        );
+
+        // 3. PID reuse (start_time mismatch)
+        let err_pid_reuse = execute_single_window_ax::<&'static str, &'static str, _, _, _>(
+            &[s1.clone()],
+            false,
+            || Ok(vec![w1.clone()]),
+            |_| {
+                (
+                    None,
+                    Some(ProcessStartTime {
+                        seconds: 1700000999,
+                        microseconds: 10,
+                    }),
+                )
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_pid_reuse,
+            SingleWindowAxError::Adapter(WindowAdapterError::Snapshot(
+                SnapshotError::IdentityChanged("process start_time")
+            ))
+        );
+
+        // 4. Geometry drift before apply
+        let mut drifted = w1.clone();
+        drifted.bounds.x += 50.0;
+        let err_drift = execute_single_window_ax::<&'static str, &'static str, _, _, _>(
+            &[s1.clone()],
+            false,
+            || Ok(vec![drifted.clone()]),
+            |_| (None, Some(st.clone())),
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_drift,
+            SingleWindowAxError::Adapter(WindowAdapterError::Snapshot(
+                SnapshotError::GeometryDoesNotMatch(WindowTransactionPhase::Original)
+            ))
+        );
+
+        // 5. Post-apply verification fails (setter only moved partially) -> auto-rollback succeeds
+        let state_partial = RefCell::new(vec![w1.clone()]);
+        let err_post = execute_single_window_ax::<&'static str, &'static str, _, _, _>(
+            &[s1.clone()],
+            false,
+            || Ok(state_partial.borrow().clone()),
+            |_| (None, Some(st.clone())),
+            |_, _, new_bounds| {
+                if geometries_identical(new_bounds, &s1.target_bounds) {
+                    // Simulate partial/wrong move on forward apply
+                    state_partial.borrow_mut()[0].bounds = bounds(500.0, 500.0, 700.0, 900.0);
+                } else {
+                    state_partial.borrow_mut()[0].bounds = new_bounds.clone();
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_post,
+            SingleWindowAxError::Adapter(WindowAdapterError::Snapshot(
+                SnapshotError::GeometryDoesNotMatch(_)
+            ))
+        ));
+        assert_eq!(state_partial.borrow()[0].bounds, s1.original_bounds);
+
+        // 6. Rollback failure is surfaced explicitly when a partial mutation occurred
+        let state_rb_fail = RefCell::new(vec![w1.clone()]);
+        let err_rb_fail = execute_single_window_ax::<&'static str, &'static str, _, _, _>(
+            &[s1],
+            false,
+            || Ok(state_rb_fail.borrow().clone()),
+            |_| (None, Some(st.clone())),
+            |_, _, new_bounds| {
+                if geometries_identical(new_bounds, &snapshot(1).target_bounds) {
+                    state_rb_fail.borrow_mut()[0].bounds = bounds(500.0, 500.0, 700.0, 900.0);
+                    Err("forward_partial_fail")
+                } else {
+                    Err("rollback_failed")
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_rb_fail,
+            SingleWindowAxError::RollbackFailed {
+                apply_error: WindowAdapterError::Setter("forward_partial_fail"),
+                rollback_error: WindowAdapterError::Setter("rollback_failed"),
+            }
+        );
+    }
+
+    #[test]
+    fn stability_check_resets_on_resize_jump_and_passes_after_five_consecutive_samples() {
+        let mut w_normal = window(1);
+        w_normal.bounds = bounds(0.0, 464.0, 735.0, 432.0);
+        let mut w_small = window(1);
+        w_small.bounds = bounds(16.0, 678.0, 282.0, 166.0);
+
+        // Sequence: normal -> small (resets) -> normal (resets) -> normal x4 (5 consecutive total)
+        let seq = vec![
+            w_normal.clone(),
+            w_small,
+            w_normal.clone(),
+            w_normal.clone(),
+            w_normal.clone(),
+            w_normal.clone(),
+            w_normal.clone(),
+        ];
+        let idx = RefCell::new(0usize);
+        let cfg = GeometryStabilityConfig {
+            required_consecutive: 5,
+            sample_interval: std::time::Duration::from_millis(1),
+            timeout: std::time::Duration::from_secs(2),
+            tolerance: 2.0,
+        };
+
+        let report = wait_for_stable_window_geometry_with_sleep(
+            1,
+            cfg,
+            || {
+                let mut i = idx.borrow_mut();
+                let item = seq[*i].clone();
+                *i += 1;
+                Ok::<_, &'static str>(vec![item])
+            },
+            |_| (None, None),
+            |_| {},
+        )
+        .expect("must succeed once 5 consecutive samples stabilize");
+
+        assert_eq!(report.window_id, 1);
+        assert_eq!(report.samples_taken, 7);
+        assert_eq!(report.consecutive_stable, 5);
+        assert_eq!(report.stable_window.bounds, w_normal.bounds);
+    }
+
+    #[test]
+    fn stability_check_times_out_when_geometry_keeps_oscillating() {
+        let mut w_a = window(1);
+        w_a.bounds = bounds(0.0, 464.0, 735.0, 432.0);
+        let mut w_b = window(1);
+        w_b.bounds = bounds(16.0, 678.0, 282.0, 166.0);
+
+        let toggle = RefCell::new(0usize);
+        let cfg = GeometryStabilityConfig {
+            required_consecutive: 5,
+            sample_interval: std::time::Duration::from_millis(5),
+            timeout: std::time::Duration::from_millis(30),
+            tolerance: 2.0,
+        };
+
+        let err = wait_for_stable_window_geometry_with_sleep(
+            1,
+            cfg,
+            || {
+                let mut t = toggle.borrow_mut();
+                *t += 1;
+                Ok::<_, &'static str>(vec![if *t % 2 == 0 {
+                    w_a.clone()
+                } else {
+                    w_b.clone()
+                }])
+            },
+            |_| (None, None),
+            std::thread::sleep,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            GeometryStabilityError::Timeout {
+                window_id: 1,
+                max_consecutive: 1,
+                ..
+            }
+        ));
     }
 }

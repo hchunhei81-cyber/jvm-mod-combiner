@@ -25,6 +25,30 @@ struct ProbeResponse {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub(crate) struct OverlayWindowSnapshot {
+    pub id: String,
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub level: String,
+    pub visible: bool,
+    #[serde(rename = "ignoresMouseEvents")]
+    pub ignores_mouse_events: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommandResponse {
+    version: u32,
+    #[serde(rename = "requestID")]
+    request_id: Option<String>,
+    success: bool,
+    error: Option<String>,
+    window: Option<OverlayWindowSnapshot>,
+}
+
 #[derive(Clone, Copy)]
 struct SocketIdentity {
     device: u64,
@@ -35,6 +59,7 @@ pub(crate) struct OverlaySupervisor {
     child: Child,
     socket_path: PathBuf,
     socket_identity: Option<SocketIdentity>,
+    token: String,
 }
 
 impl OverlaySupervisor {
@@ -57,6 +82,17 @@ impl OverlaySupervisor {
     fn start_macos() -> io::Result<Self> {
         let executable = env::var_os("JVM_COMBINER_OVERLAY_BIN")
             .map(PathBuf::from)
+            .or_else(|| {
+                env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|dir| dir.join("jvm-combiner-overlay")))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                option_env!("JVM_COMBINER_OVERLAY_DEFAULT_BIN")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_file())
+            })
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
@@ -122,6 +158,7 @@ impl OverlaySupervisor {
             child,
             socket_path,
             socket_identity: None,
+            token: token.clone(),
         };
 
         if let Err(error) = supervisor.connect_and_authenticate(&token) {
@@ -268,6 +305,196 @@ impl OverlaySupervisor {
         &self.socket_path
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn send_command(
+        &mut self,
+        command: &str,
+        params: serde_json::Value,
+    ) -> io::Result<Option<OverlayWindowSnapshot>> {
+        self.check_alive()?;
+
+        let (mut stream, identity) = connect_verified(&self.socket_path)?;
+        match self.socket_identity {
+            Some(existing)
+                if existing.device == identity.device && existing.inode == identity.inode => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Overlay socket identity mismatch during command",
+                ));
+            }
+        }
+
+        let request_id = format!(
+            "cmd-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+
+        let mut request = serde_json::Map::new();
+        request.insert("version".to_owned(), serde_json::json!(1));
+        request.insert("requestID".to_owned(), serde_json::json!(request_id));
+        request.insert("token".to_owned(), serde_json::json!(self.token));
+        request.insert("command".to_owned(), serde_json::json!(command));
+
+        if let serde_json::Value::Object(extra) = params {
+            for (k, v) in extra {
+                request.insert(k, v);
+            }
+        }
+
+        let payload = serde_json::to_vec(&serde_json::Value::Object(request))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        let length = u32::try_from(payload.len()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Overlay command is too large")
+        })?;
+
+        stream.write_all(&length.to_be_bytes())?;
+        stream.write_all(&payload)?;
+
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header)?;
+
+        let response_len = u32::from_be_bytes(header) as usize;
+        if response_len == 0 || response_len > 16 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Overlay command response has an invalid length",
+            ));
+        }
+
+        let mut response_bytes = vec![0u8; response_len];
+        stream.read_exact(&mut response_bytes)?;
+
+        let response: CommandResponse = serde_json::from_slice(&response_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        if response.version != 1 || response.request_id.as_deref() != Some(request_id.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Overlay command response metadata mismatch",
+            ));
+        }
+
+        if !response.success {
+            let code = response.error.unwrap_or_else(|| "unknown_error".to_owned());
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("Overlay command `{command}` failed: {code}"),
+            ));
+        }
+
+        Ok(response.window)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn register_window(
+        &mut self,
+        id: &str,
+        kind: &str,
+        width: f64,
+        height: f64,
+    ) -> io::Result<OverlayWindowSnapshot> {
+        self.send_command(
+            "register",
+            serde_json::json!({
+                "id": id,
+                "kind": kind,
+                "width": width,
+                "height": height
+            }),
+        )?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_frame(
+        &mut self,
+        id: &str,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> io::Result<OverlayWindowSnapshot> {
+        self.send_command(
+            "set_frame",
+            serde_json::json!({
+                "id": id,
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height
+            }),
+        )?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_mouse_passthrough(
+        &mut self,
+        id: &str,
+        enabled: bool,
+    ) -> io::Result<OverlayWindowSnapshot> {
+        self.send_command(
+            "set_mouse_passthrough",
+            serde_json::json!({ "id": id, "enabled": enabled }),
+        )?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_level(&mut self, id: &str, level: &str) -> io::Result<OverlayWindowSnapshot> {
+        self.send_command(
+            "set_level",
+            serde_json::json!({ "id": id, "level": level }),
+        )?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_visible(
+        &mut self,
+        id: &str,
+        visible: bool,
+    ) -> io::Result<OverlayWindowSnapshot> {
+        self.send_command(
+            "set_visible",
+            serde_json::json!({ "id": id, "visible": visible }),
+        )?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn get_state(&mut self, id: &str) -> io::Result<OverlayWindowSnapshot> {
+        self.send_command("get_state", serde_json::json!({ "id": id }))?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn close_window(&mut self, id: &str) -> io::Result<()> {
+        let _ = self.send_command("close", serde_json::json!({ "id": id }))?;
+        Ok(())
+    }
+
+    /// Projects a Rust-computed `WindowBounds` region onto a native Swift overlay window
+    /// (floating, mouse-passthrough, visible) without mutating any other process window.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn apply_dry_run_overlay_region(
+        &mut self,
+        id: &str,
+        bounds: &crate::window_discovery::WindowBounds,
+    ) -> io::Result<OverlayWindowSnapshot> {
+        self.register_window(id, "control", bounds.width, bounds.height)?;
+        self.set_level(id, "floating")?;
+        self.set_mouse_passthrough(id, true)?;
+        self.set_frame(id, bounds.x, bounds.y, bounds.width, bounds.height)?;
+        self.set_visible(id, true)
+    }
+
     /// Returns the supervised Overlay process ID.
     ///
     /// This is primarily useful for process-level diagnostics and
@@ -320,12 +547,14 @@ fn terminate_child(child: &mut Child) {
 }
 
 fn make_socket_path(runtime_dir: &Path) -> io::Result<PathBuf> {
+    static SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SOCKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
 
-    let path = runtime_dir.join(format!("overlay-{}-{nonce}.sock", std::process::id()));
+    let path = runtime_dir.join(format!("overlay-{}-{nonce}-{seq}.sock", std::process::id()));
 
     if path.exists() {
         return Err(io::Error::new(
@@ -604,5 +833,120 @@ mod supervisor_runtime_tests {
             Ok(_) => panic!("owned Overlay socket was not removed by Drop"),
             Err(error) => panic!("could not verify Overlay socket cleanup: {error}"),
         }
+    }
+
+    #[test]
+    #[ignore = "requires JVM_COMBINER_OVERLAY_BIN pointing to the built macOS overlay"]
+    fn overlay_controls_native_window_and_verifies_geometry() {
+        let mut supervisor = OverlaySupervisor::start()
+            .expect("Overlay startup and authenticated handshake must succeed");
+
+        let bounds = crate::window_discovery::WindowBounds {
+            x: 120.0,
+            y: 140.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        let snap = supervisor
+            .apply_dry_run_overlay_region("neoforge-overlay", &bounds)
+            .expect("apply_dry_run_overlay_region must succeed");
+
+        assert_eq!(snap.id, "neoforge-overlay");
+        assert_eq!(snap.level, "floating");
+        assert!(snap.ignores_mouse_events);
+        assert!(snap.visible);
+        assert!((snap.x - 120.0).abs() < 1.0, "x={}", snap.x);
+        assert!((snap.y - 140.0).abs() < 1.0, "y={}", snap.y);
+        assert!((snap.width - 800.0).abs() < 1.0, "w={}", snap.width);
+        assert!((snap.height - 600.0).abs() < 1.0, "h={}", snap.height);
+
+        // Multi-display negative coordinates and dynamic resize.
+        let neg = supervisor
+            .set_frame("neoforge-overlay", -640.0, 100.0, 480.0, 320.0)
+            .expect("set_frame with negative coordinates must succeed");
+        assert!((neg.x - (-640.0)).abs() < 1.0, "neg x={}", neg.x);
+        assert!((neg.y - 100.0).abs() < 1.0, "neg y={}", neg.y);
+        assert!((neg.width - 480.0).abs() < 1.0, "neg w={}", neg.width);
+        assert!((neg.height - 320.0).abs() < 1.0, "neg h={}", neg.height);
+
+        let readback = supervisor
+            .get_state("neoforge-overlay")
+            .expect("get_state must return actual NSWindow geometry");
+        assert_eq!(readback, neg);
+
+        supervisor
+            .close_window("neoforge-overlay")
+            .expect("close_window must succeed");
+        assert!(
+            supervisor.get_state("neoforge-overlay").is_err(),
+            "closed window must no longer exist"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires JVM_COMBINER_OVERLAY_BIN pointing to the built macOS overlay"]
+    fn overlay_projects_real_display_overlap_dry_run_layout() {
+        let displays = crate::display_geometry::discover_displays()
+            .expect("discover_displays must succeed on macOS");
+        let main_display = displays
+            .iter()
+            .find(|d| d.is_main)
+            .unwrap_or(&displays[0]);
+
+        let plan = crate::window_layout::plan_layout(
+            main_display,
+            2,
+            crate::window_layout::LayoutDirection::Overlap,
+            crate::window_layout::LayoutConstraints::default(),
+        )
+        .expect("overlap plan_layout on main display must succeed");
+
+        let overlap_bounds = &plan.placements[1].bounds;
+        println!(
+            "[Phase3] main_display={} bounds=({:.1},{:.1},{:.1},{:.1}) scale=({:.1}x,{:.1}x) overlap_target=({:.1},{:.1},{:.1},{:.1})",
+            main_display.display_id,
+            main_display.bounds.x,
+            main_display.bounds.y,
+            main_display.bounds.width,
+            main_display.bounds.height,
+            main_display.scale_x,
+            main_display.scale_y,
+            overlap_bounds.x,
+            overlap_bounds.y,
+            overlap_bounds.width,
+            overlap_bounds.height,
+        );
+
+        let mut supervisor = OverlaySupervisor::start()
+            .expect("Overlay startup and authenticated handshake must succeed");
+
+        let snap = supervisor
+            .apply_dry_run_overlay_region("dry-run-overlap", overlap_bounds)
+            .expect("apply_dry_run_overlay_region must succeed");
+
+        assert_eq!(snap.level, "floating");
+        assert!(snap.ignores_mouse_events);
+        assert!(snap.visible);
+        assert!((snap.x - overlap_bounds.x).abs() < 1.0, "x={} vs {}", snap.x, overlap_bounds.x);
+        assert!((snap.y - overlap_bounds.y).abs() < 1.0, "y={} vs {}", snap.y, overlap_bounds.y);
+        assert!((snap.width - overlap_bounds.width).abs() < 1.0, "w={} vs {}", snap.width, overlap_bounds.width);
+        assert!((snap.height - overlap_bounds.height).abs() < 1.0, "h={} vs {}", snap.height, overlap_bounds.height);
+
+        // Simulate window move / dynamic refresh.
+        let moved = supervisor
+            .set_frame(
+                "dry-run-overlap",
+                overlap_bounds.x + 20.0,
+                overlap_bounds.y + 15.0,
+                overlap_bounds.width - 40.0,
+                overlap_bounds.height - 30.0,
+            )
+            .expect("dynamic set_frame refresh must succeed");
+        assert!((moved.x - (overlap_bounds.x + 20.0)).abs() < 1.0);
+        assert!((moved.y - (overlap_bounds.y + 15.0)).abs() < 1.0);
+
+        supervisor
+            .close_window("dry-run-overlap")
+            .expect("close_window must succeed");
     }
 }

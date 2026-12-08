@@ -6,9 +6,15 @@ enum OverlayWindowKind: String, Codable, Sendable {
     case diagnostic
 }
 
+enum OverlayWindowLevel: String, Codable, Sendable {
+    case normal
+    case floating
+}
+
 enum OverlayCommandError: Error, Equatable {
     case invalidID
     case invalidDimensions
+    case invalidCoordinates
 }
 
 enum OverlayCommand: Sendable {
@@ -20,6 +26,16 @@ enum OverlayCommand: Sendable {
     )
     case close(id: String)
     case setMousePassthrough(id: String, enabled: Bool)
+    case setFrame(
+        id: String,
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double
+    )
+    case setLevel(id: String, level: OverlayWindowLevel)
+    case setVisible(id: String, visible: Bool)
+    case getState(id: String)
 
     func validate() throws {
         func validateID(_ id: String) throws {
@@ -33,21 +49,47 @@ enum OverlayCommand: Sendable {
             }
         }
 
-        switch self {
-        case let .register(id, _, width, height):
-            try validateID(id)
-
+        func validateDimensions(_ width: Double, _ height: Double) throws {
             guard width.isFinite,
                   height.isFinite,
                   (64...4096).contains(width),
                   (64...4096).contains(height) else {
                 throw OverlayCommandError.invalidDimensions
             }
+        }
+
+        func validateCoordinates(_ x: Double, _ y: Double) throws {
+            guard x.isFinite,
+                  y.isFinite,
+                  (-16384...16384).contains(x),
+                  (-16384...16384).contains(y) else {
+                throw OverlayCommandError.invalidCoordinates
+            }
+        }
+
+        switch self {
+        case let .register(id, _, width, height):
+            try validateID(id)
+            try validateDimensions(width, height)
 
         case let .close(id):
             try validateID(id)
 
         case let .setMousePassthrough(id, _):
+            try validateID(id)
+
+        case let .setFrame(id, x, y, width, height):
+            try validateID(id)
+            try validateCoordinates(x, y)
+            try validateDimensions(width, height)
+
+        case let .setLevel(id, _):
+            try validateID(id)
+
+        case let .setVisible(id, _):
+            try validateID(id)
+
+        case let .getState(id):
             try validateID(id)
         }
     }

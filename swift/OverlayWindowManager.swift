@@ -8,6 +8,12 @@ enum OverlayManagerError: Error, Equatable {
 @MainActor
 final class OverlayWindowManager {
     private var windows: [String: OverlayWindow] = [:]
+    private var nativeHosts: [String: OverlayNativeWindowHost] = [:]
+    private let nativeWindowEnabled: Bool
+
+    init(nativeWindowEnabled: Bool = false) {
+        self.nativeWindowEnabled = nativeWindowEnabled
+    }
 
     @discardableResult
     func apply(_ command: OverlayCommand) throws -> OverlayWindowSnapshot? {
@@ -20,12 +26,18 @@ final class OverlayWindowManager {
                 throw OverlayManagerError.duplicateID
             }
 
-            let window = OverlayWindow(
+            var window = OverlayWindow(
                 id: id,
                 kind: kind,
                 width: width,
                 height: height
             )
+
+            if nativeWindowEnabled {
+                let host = OverlayNativeWindowHost(initial: window)
+                host.syncInto(&window)
+                nativeHosts[id] = host
+            }
 
             windows[id] = window
             return window.snapshot
@@ -35,6 +47,10 @@ final class OverlayWindowManager {
                 throw OverlayManagerError.windowNotFound
             }
 
+            if let host = nativeHosts.removeValue(forKey: id) {
+                host.close()
+            }
+
             return nil
 
         case let .setMousePassthrough(id, enabled):
@@ -42,8 +58,74 @@ final class OverlayWindowManager {
                 throw OverlayManagerError.windowNotFound
             }
 
-            window.ignoresMouseEvents = enabled
+            if let host = nativeHosts[id] {
+                host.setMousePassthrough(enabled)
+                host.syncInto(&window)
+            } else {
+                window.ignoresMouseEvents = enabled
+            }
+
             windows[id] = window
+            return window.snapshot
+
+        case let .setFrame(id, x, y, width, height):
+            guard var window = windows[id] else {
+                throw OverlayManagerError.windowNotFound
+            }
+
+            if let host = nativeHosts[id] {
+                host.setFrame(x: x, y: y, width: width, height: height)
+                host.syncInto(&window)
+            } else {
+                window.x = x
+                window.y = y
+                window.width = width
+                window.height = height
+            }
+
+            windows[id] = window
+            return window.snapshot
+
+        case let .setLevel(id, level):
+            guard var window = windows[id] else {
+                throw OverlayManagerError.windowNotFound
+            }
+
+            if let host = nativeHosts[id] {
+                host.setLevel(level)
+                host.syncInto(&window)
+            } else {
+                window.level = level
+            }
+
+            windows[id] = window
+            return window.snapshot
+
+        case let .setVisible(id, visible):
+            guard var window = windows[id] else {
+                throw OverlayManagerError.windowNotFound
+            }
+
+            if let host = nativeHosts[id] {
+                host.setVisible(visible)
+                host.syncInto(&window)
+            } else {
+                window.visible = visible
+            }
+
+            windows[id] = window
+            return window.snapshot
+
+        case let .getState(id):
+            guard var window = windows[id] else {
+                throw OverlayManagerError.windowNotFound
+            }
+
+            if let host = nativeHosts[id] {
+                host.syncInto(&window)
+                windows[id] = window
+            }
+
             return window.snapshot
         }
     }

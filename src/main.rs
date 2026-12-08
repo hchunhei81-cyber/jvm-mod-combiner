@@ -3848,6 +3848,9 @@ fn main() {
         let mut direction_value: Option<String> = None;
         let mut display_id: Option<u32> = None;
         let mut mode_seen = false;
+        let mut overlay_mark = false;
+        let mut overlay_duration_secs: f64 = 3.0;
+        let mut overlay_duration_seen = false;
 
         let mut arg_index = 1;
         while arg_index < args.len() {
@@ -3881,6 +3884,15 @@ fn main() {
                 }
 
                 mode_seen = true;
+                arg_index += 1;
+                continue;
+            }
+
+            if arg == "--overlay-mark" {
+                if overlay_mark {
+                    invalid_argument("Duplicate --overlay-mark option.");
+                }
+                overlay_mark = true;
                 arg_index += 1;
                 continue;
             }
@@ -3961,6 +3973,20 @@ fn main() {
                         ),
                     }
                 }
+                "--overlay-duration" => {
+                    if overlay_duration_seen {
+                        invalid_argument("Duplicate --overlay-duration option.");
+                    }
+                    match value.parse::<f64>() {
+                        Ok(secs) if secs.is_finite() && (0.0..=60.0).contains(&secs) => {
+                            overlay_duration_secs = secs;
+                            overlay_duration_seen = true;
+                        }
+                        _ => invalid_argument(
+                            "Invalid --overlay-duration. Expected seconds in [0, 60].",
+                        ),
+                    }
+                }
                 _ => {
                     invalid_argument("Unknown option.");
                 }
@@ -4031,6 +4057,53 @@ fn main() {
                 println!();
                 println!("[WindowDryRun] All selected windows passed verification.");
                 println!("[WindowDryRun] DRY RUN ONLY: no window properties were changed.");
+
+                if overlay_mark {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some(target_entry) = report.entries.last() {
+                            match overlay_ipc::OverlaySupervisor::start() {
+                                Ok(mut supervisor) => {
+                                    match supervisor.apply_dry_run_overlay_region(
+                                        "dry-run-overlap",
+                                        &target_entry.target_bounds,
+                                    ) {
+                                        Ok(snap) => {
+                                            println!(
+                                                "[OverlayMark] id={} level={} passthrough={} visible={} readback=({:.2}, {:.2}, {:.2}, {:.2})",
+                                                snap.id,
+                                                snap.level,
+                                                snap.ignores_mouse_events,
+                                                snap.visible,
+                                                snap.x,
+                                                snap.y,
+                                                snap.width,
+                                                snap.height
+                                            );
+                                            if overlay_duration_secs > 0.0 {
+                                                std::thread::sleep(
+                                                    std::time::Duration::from_secs_f64(
+                                                        overlay_duration_secs,
+                                                    ),
+                                                );
+                                            }
+                                            let _ = supervisor.close_window("dry-run-overlap");
+                                            println!("[OverlayMark] Closed cleanly.");
+                                        }
+                                        Err(error) => {
+                                            eprintln!("[OverlayMark] Failed: {error}");
+                                            std::process::exit(1);
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!("[OverlayMark] OverlaySupervisor failed: {error}");
+                                    std::process::exit(1);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Err(error) => {
                 eprintln!("[WindowDryRun] ABORTED: {error}");
@@ -4039,6 +4112,373 @@ fn main() {
             }
         }
 
+        return;
+    }
+
+    let is_window_tx_dry_run = args
+        .windows(2)
+        .any(|pair| pair[0] == "--mode" && pair[1].eq_ignore_ascii_case("window-transaction-dry-run"))
+        || args.iter().any(|arg| {
+            arg.eq_ignore_ascii_case("window-transaction-dry-run")
+                || arg.eq_ignore_ascii_case("--mode=window-transaction-dry-run")
+        });
+
+    if is_window_tx_dry_run {
+        use window_layout::{LayoutConstraints, LayoutDirection};
+
+        println!("=== Window Transaction Dry Run (read-only) ===");
+
+        let invalid_argument = |message: &str| -> ! {
+            eprintln!("[WindowTxDryRun] {message}");
+            std::process::exit(2);
+        };
+
+        let mut window_ids: Option<Vec<u32>> = None;
+        let mut direction_value: Option<String> = None;
+        let mut display_id: Option<u32> = None;
+
+        let mut arg_index = 1;
+        while arg_index < args.len() {
+            let arg = args[arg_index].as_str();
+            if arg == "--mode" {
+                arg_index += 2;
+                continue;
+            }
+            if arg.starts_with("--mode=") || arg.eq_ignore_ascii_case("window-transaction-dry-run") {
+                arg_index += 1;
+                continue;
+            }
+            let (option, value, consumed) = if let Some((k, v)) = arg.split_once('=') {
+                (k, v, 1)
+            } else {
+                let Some(v) = args.get(arg_index + 1) else {
+                    invalid_argument("Missing value after option.");
+                };
+                (arg, v.as_str(), 2)
+            };
+
+            match option {
+                "--window-ids" => {
+                    let mut parsed = Vec::new();
+                    for raw in value.split(',') {
+                        match raw.trim().parse::<u32>() {
+                            Ok(id) if id > 0 => parsed.push(id),
+                            _ => invalid_argument("Invalid --window-ids value."),
+                        }
+                    }
+                    if parsed.len() < 2 {
+                        invalid_argument("Provide at least two comma-separated window IDs.");
+                    }
+                    window_ids = Some(parsed);
+                }
+                "--direction" => {
+                    if !matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "horizontal" | "vertical" | "overlap"
+                    ) {
+                        invalid_argument("Invalid --direction. Expected horizontal, vertical, or overlap.");
+                    }
+                    direction_value = Some(value.to_owned());
+                }
+                "--display-id" => match value.parse::<u32>() {
+                    Ok(id) if id > 0 => display_id = Some(id),
+                    _ => invalid_argument("Invalid --display-id."),
+                },
+                _ => invalid_argument("Unknown option."),
+            }
+            arg_index += consumed;
+        }
+
+        let window_ids = window_ids.unwrap_or_else(|| {
+            invalid_argument("Missing --window-ids. Provide at least two comma-separated window IDs.")
+        });
+        let direction = match direction_value.as_deref().unwrap_or("overlap") {
+            v if v.eq_ignore_ascii_case("horizontal") => LayoutDirection::Horizontal,
+            v if v.eq_ignore_ascii_case("vertical") => LayoutDirection::Vertical,
+            _ => LayoutDirection::Overlap,
+        };
+
+        let report = match window_dry_run::build_window_dry_run(
+            &window_ids,
+            direction,
+            display_id,
+            LayoutConstraints::default(),
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("[WindowTxDryRun] ABORTED during dry-run: {error}");
+                std::process::exit(1);
+            }
+        };
+
+        let raw_snapshots = match window_transaction_adapter::snapshots_from_dry_run(&report) {
+            Ok(snaps) => snaps,
+            Err(error) => {
+                eprintln!("[WindowTxDryRun] ABORTED building snapshots: {error:?}");
+                std::process::exit(1);
+            }
+        };
+
+        let snapshots: Vec<window_transaction_adapter::WindowSnapshot> = raw_snapshots
+            .into_iter()
+            .map(|snap| match window_peer::process_start_time(snap.pid) {
+                Ok(st) => snap.with_start_time(st),
+                Err(_) => snap,
+            })
+            .collect();
+
+        match window_transaction_adapter::build_read_only_transaction_plan(
+            &snapshots,
+            window_discovery::discover_windows,
+            |pid| (None, window_peer::process_start_time(pid).ok()),
+        ) {
+            Ok(sim) => {
+                println!("[WindowTxDryRun] transaction_ready={}", sim.transaction_ready);
+                println!("[WindowTxDryRun] preflight_passed={}", sim.preflight_passed);
+                println!(
+                    "[WindowTxDryRun] rollback_simulation_passed={}",
+                    sim.rollback_simulation_passed
+                );
+                for (idx, step) in sim.apply_steps.iter().enumerate() {
+                    println!(
+                        "  [Apply #{}] wid={} pid={} start_time_checked={} ({:.1},{:.1},{:.1},{:.1}) -> ({:.1},{:.1},{:.1},{:.1})",
+                        idx + 1,
+                        step.window_id,
+                        step.pid,
+                        step.has_start_time,
+                        step.from_bounds.x,
+                        step.from_bounds.y,
+                        step.from_bounds.width,
+                        step.from_bounds.height,
+                        step.to_bounds.x,
+                        step.to_bounds.y,
+                        step.to_bounds.width,
+                        step.to_bounds.height,
+                    );
+                }
+                for (idx, step) in sim.rollback_steps.iter().enumerate() {
+                    println!(
+                        "  [Rollback #{}] wid={} pid={} ({:.1},{:.1},{:.1},{:.1}) -> ({:.1},{:.1},{:.1},{:.1})",
+                        idx + 1,
+                        step.window_id,
+                        step.pid,
+                        step.from_bounds.x,
+                        step.from_bounds.y,
+                        step.from_bounds.width,
+                        step.from_bounds.height,
+                        step.to_bounds.x,
+                        step.to_bounds.y,
+                        step.to_bounds.width,
+                        step.to_bounds.height,
+                    );
+                }
+                for note in &sim.notes {
+                    println!("[WindowTxDryRun] note: {note}");
+                }
+            }
+            Err(error) => {
+                eprintln!("[WindowTxDryRun] PREFLIGHT/SIMULATION FAILED: {error:?}");
+                std::process::exit(1);
+            }
+        }
+
+        return;
+    }
+
+    let is_single_window_ax = args
+        .windows(2)
+        .any(|pair| pair[0] == "--mode" && pair[1].eq_ignore_ascii_case("single-window-ax-test"))
+        || args.iter().any(|arg| {
+            arg.eq_ignore_ascii_case("single-window-ax-test")
+                || arg.eq_ignore_ascii_case("--mode=single-window-ax-test")
+        });
+
+    if is_single_window_ax {
+        println!("=== Single-Window AX Test Entry (locked / fail-closed) ===");
+
+        let (window_id, dx, dy) = match parse_single_window_ax_args(&args) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                eprintln!("[SingleWindowAX] {message}");
+                std::process::exit(2);
+            }
+        };
+
+        let stability = match window_transaction_adapter::wait_for_stable_window_geometry(
+            window_id,
+            window_transaction_adapter::GeometryStabilityConfig::default(),
+            window_discovery::discover_windows,
+            |pid| (None, window_peer::process_start_time(pid).ok()),
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("[SingleWindowAX] Geometry stability check failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+
+        let discovered = stability.stable_window;
+        println!(
+            "[SingleWindowAX] Geometry stable: samples={} consecutive={}",
+            stability.samples_taken, stability.consecutive_stable
+        );
+
+        let start_time = match window_peer::process_start_time(discovered.pid) {
+            Ok(st) => st,
+            Err(error) => {
+                eprintln!(
+                    "[SingleWindowAX] Failed to capture process start_time for PID {}: {error}",
+                    discovered.pid
+                );
+                std::process::exit(1);
+            }
+        };
+
+        let mut target_bounds = discovered.bounds.clone();
+        target_bounds.x += dx;
+        target_bounds.y += dy;
+
+        let snapshot = match window_transaction_adapter::WindowSnapshot::new(
+            &discovered,
+            target_bounds.clone(),
+        ) {
+            Ok(s) => s.with_start_time(start_time),
+            Err(error) => {
+                eprintln!("[SingleWindowAX] Snapshot validation failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+
+        println!(
+            "[SingleWindowAX] Target: wid={} pid={} owner={:?} title={:?}",
+            snapshot.window_id, snapshot.pid, snapshot.owner_name, snapshot.title
+        );
+        println!(
+            "[SingleWindowAX] Geometry: ({:.1},{:.1},{:.1},{:.1}) -> ({:.1},{:.1},{:.1},{:.1})",
+            snapshot.original_bounds.x,
+            snapshot.original_bounds.y,
+            snapshot.original_bounds.width,
+            snapshot.original_bounds.height,
+            snapshot.target_bounds.x,
+            snapshot.target_bounds.y,
+            snapshot.target_bounds.width,
+            snapshot.target_bounds.height
+        );
+        println!("[SingleWindowAX] transaction_ready=false; invoking locked AX setter...");
+
+        match window_transaction_adapter::execute_single_window_ax(
+            &[snapshot],
+            true,
+            window_discovery::discover_windows,
+            |pid| (None, window_peer::process_start_time(pid).ok()),
+            window_accessibility::set_application_window_bounds,
+        ) {
+            Ok(report) => {
+                println!(
+                    "[SingleWindowAX] PASS: wid={} applied={} post_apply={} rolled_back={} post_rollback={} final=({:.1},{:.1},{:.1},{:.1})",
+                    report.window_id,
+                    report.applied,
+                    report.post_apply_verified,
+                    report.rolled_back,
+                    report.post_rollback_verified,
+                    report.final_bounds.x,
+                    report.final_bounds.y,
+                    report.final_bounds.width,
+                    report.final_bounds.height,
+                );
+            }
+            Err(error) => {
+                eprintln!("[SingleWindowAX] BLOCKED/ABORTED (fail-closed): {error:?}");
+                std::process::exit(1);
+            }
+        }
+
+        return;
+    }
+
+    let is_stability_check = args
+        .windows(2)
+        .any(|pair| pair[0] == "--mode" && pair[1].eq_ignore_ascii_case("window-stability-check"))
+        || args.iter().any(|arg| {
+            arg.eq_ignore_ascii_case("window-stability-check")
+                || arg.eq_ignore_ascii_case("--mode=window-stability-check")
+        });
+
+    if is_stability_check {
+        println!("=== Window Geometry Stability Check (read-only) ===");
+        let mut window_ids: Vec<u32> = Vec::new();
+        let mut i = 1;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--mode" {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--mode=") || arg.eq_ignore_ascii_case("window-stability-check") {
+                i += 1;
+                continue;
+            }
+            let (opt, val, consumed) = if let Some((k, v)) = arg.split_once('=') {
+                (k, v, 1)
+            } else if let Some(v) = args.get(i + 1) {
+                (arg, v.as_str(), 2)
+            } else {
+                eprintln!("[StabilityCheck] Missing value after {arg}");
+                std::process::exit(2);
+            };
+            if opt == "--window-ids" || opt == "--window-id" {
+                for raw in val.split(',') {
+                    match raw.trim().parse::<u32>() {
+                        Ok(id) if id > 0 => window_ids.push(id),
+                        _ => {
+                            eprintln!("[StabilityCheck] Invalid window ID: {raw}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            } else {
+                eprintln!("[StabilityCheck] Unknown option: {opt}");
+                std::process::exit(2);
+            }
+            i += consumed;
+        }
+        if window_ids.is_empty() {
+            eprintln!("[StabilityCheck] Missing --window-ids <id1>[,<id2>...]");
+            std::process::exit(2);
+        }
+
+        let cfg = window_transaction_adapter::GeometryStabilityConfig::default();
+        let mut all_stable = true;
+        for wid in window_ids {
+            match window_transaction_adapter::wait_for_stable_window_geometry(
+                wid,
+                cfg,
+                window_discovery::discover_windows,
+                |pid| (None, window_peer::process_start_time(pid).ok()),
+            ) {
+                Ok(report) => {
+                    let b = &report.stable_window.bounds;
+                    println!(
+                        "[StabilityCheck] PASS wid={} pid={} samples={} consecutive={} bounds=({:.1},{:.1},{:.1},{:.1})",
+                        report.window_id,
+                        report.pid,
+                        report.samples_taken,
+                        report.consecutive_stable,
+                        b.x,
+                        b.y,
+                        b.width,
+                        b.height
+                    );
+                }
+                Err(error) => {
+                    eprintln!("[StabilityCheck] FAIL wid={wid}: {error:?}");
+                    all_stable = false;
+                }
+            }
+        }
+        if !all_stable {
+            std::process::exit(1);
+        }
         return;
     }
 
@@ -6124,6 +6564,177 @@ mod mod_scan_minecraft_version_parser_tests {
         assert_eq!(
             parse_mod_scan_minecraft_version(&args(&["--mode", "mod-scan"])).unwrap(),
             None
+        );
+    }
+}
+
+fn parse_single_window_ax_args(args: &[String]) -> Result<(u32, f64, f64), String> {
+    let mut window_id: Option<u32> = None;
+    let mut dx: f64 = 20.0;
+    let mut dy: f64 = 20.0;
+    let mut dx_seen = false;
+    let mut dy_seen = false;
+    let mut mode_seen = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--mode" {
+            if mode_seen {
+                return Err("Duplicate --mode option.".to_owned());
+            }
+            let Some(val) = args.get(i + 1) else {
+                return Err("Missing value after --mode.".to_owned());
+            };
+            if !val.eq_ignore_ascii_case("single-window-ax-test") {
+                return Err("Unexpected --mode value.".to_owned());
+            }
+            mode_seen = true;
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--mode=") || arg.eq_ignore_ascii_case("single-window-ax-test") {
+            if mode_seen {
+                return Err("Duplicate --mode option.".to_owned());
+            }
+            mode_seen = true;
+            i += 1;
+            continue;
+        }
+
+        let (option, value, consumed) = if let Some((k, v)) = arg.split_once('=') {
+            (k, v, 1)
+        } else {
+            let Some(v) = args.get(i + 1) else {
+                return Err(format!("Missing value after {arg}."));
+            };
+            (arg, v.as_str(), 2)
+        };
+
+        match option {
+            "--window-id" => {
+                if window_id.is_some() {
+                    return Err("Duplicate --window-id option.".to_owned());
+                }
+                if value.contains(',') {
+                    return Err(
+                        "Only a single --window-id is allowed; multi-window transactions remain disabled."
+                            .to_owned(),
+                    );
+                }
+                match value.trim().parse::<u32>() {
+                    Ok(id) if id > 0 => window_id = Some(id),
+                    _ => return Err("Invalid --window-id. Expected a single positive integer.".to_owned()),
+                }
+            }
+            "--dx" => {
+                if dx_seen {
+                    return Err("Duplicate --dx option.".to_owned());
+                }
+                match value.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (-400.0..=400.0).contains(&v) => {
+                        dx = v;
+                        dx_seen = true;
+                    }
+                    _ => return Err("Invalid --dx. Expected finite number in [-400, 400].".to_owned()),
+                }
+            }
+            "--dy" => {
+                if dy_seen {
+                    return Err("Duplicate --dy option.".to_owned());
+                }
+                match value.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (-400.0..=400.0).contains(&v) => {
+                        dy = v;
+                        dy_seen = true;
+                    }
+                    _ => return Err("Invalid --dy. Expected finite number in [-400, 400].".to_owned()),
+                }
+            }
+            other => return Err(format!("Unknown option: {other}")),
+        }
+
+        i += consumed;
+    }
+
+    let wid = window_id.ok_or_else(|| "Missing required --window-id <id>.".to_owned())?;
+    if dx.abs() <= 4.0 && dy.abs() <= 4.0 {
+        return Err("At least one of --dx or --dy must exceed 4 pt to avoid ambiguous geometry.".to_owned());
+    }
+    Ok((wid, dx, dy))
+}
+
+#[cfg(test)]
+mod single_window_ax_cli_tests {
+    use super::parse_single_window_ax_args;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_valid_single_window_id_and_deltas() {
+        let (wid, dx, dy) = parse_single_window_ax_args(&args(&[
+            "bin",
+            "--mode",
+            "single-window-ax-test",
+            "--window-id",
+            "25401",
+            "--dx",
+            "24",
+            "--dy",
+            "-16",
+        ]))
+        .unwrap();
+        assert_eq!(wid, 25401);
+        assert_eq!(dx, 24.0);
+        assert_eq!(dy, -16.0);
+    }
+
+    #[test]
+    fn rejects_multiple_zero_or_missing_window_ids() {
+        assert!(parse_single_window_ax_args(&args(&["bin", "--mode=single-window-ax-test"])).is_err());
+        assert!(parse_single_window_ax_args(&args(&[
+            "bin",
+            "--mode=single-window-ax-test",
+            "--window-id",
+            "0"
+        ]))
+        .is_err());
+        assert!(parse_single_window_ax_args(&args(&[
+            "bin",
+            "--mode=single-window-ax-test",
+            "--window-id",
+            "25401,25383"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn locked_ax_setter_always_fails_closed() {
+        let win = crate::window_discovery::DiscoveredWindow {
+            window_id: 25401,
+            pid: 5962,
+            owner_name: Some("java".to_owned()),
+            title: Some("Minecraft".to_owned()),
+            bounds: crate::window_discovery::WindowBounds {
+                x: 0.0,
+                y: 464.0,
+                width: 735.0,
+                height: 432.0,
+            },
+        };
+        let target = crate::window_discovery::WindowBounds {
+            x: 20.0,
+            y: 484.0,
+            width: 735.0,
+            height: 432.0,
+        };
+        let err = crate::window_accessibility::set_application_window_bounds(5962, &win, &target)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            crate::window_accessibility::AccessibilityError::WindowMutationDisabled
         );
     }
 }

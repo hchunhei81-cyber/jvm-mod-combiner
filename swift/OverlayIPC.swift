@@ -137,6 +137,53 @@ final class OverlayIPC {
                 enabled: enabled
             )
 
+        case "set_frame":
+            guard
+                let id = request.id,
+                let x = request.x,
+                let y = request.y,
+                let width = request.width,
+                let height = request.height
+            else {
+                throw OverlayIPCError.invalidArguments
+            }
+
+            return .setFrame(
+                id: id,
+                x: x,
+                y: y,
+                width: width,
+                height: height
+            )
+
+        case "set_level":
+            guard
+                let id = request.id,
+                let levelValue = request.level,
+                let level = OverlayWindowLevel(rawValue: levelValue)
+            else {
+                throw OverlayIPCError.invalidArguments
+            }
+
+            return .setLevel(id: id, level: level)
+
+        case "set_visible":
+            guard
+                let id = request.id,
+                let visible = request.visible
+            else {
+                throw OverlayIPCError.invalidArguments
+            }
+
+            return .setVisible(id: id, visible: visible)
+
+        case "get_state":
+            guard let id = request.id else {
+                throw OverlayIPCError.invalidArguments
+            }
+
+            return .getState(id: id)
+
         default:
             throw OverlayIPCError.invalidCommand
         }
@@ -176,6 +223,8 @@ final class OverlayIPC {
             return "invalid_id"
         case OverlayCommandError.invalidDimensions:
             return "invalid_dimensions"
+        case OverlayCommandError.invalidCoordinates:
+            return "invalid_coordinates"
         case OverlayManagerError.duplicateID:
             return "duplicate_id"
         case OverlayManagerError.windowNotFound:

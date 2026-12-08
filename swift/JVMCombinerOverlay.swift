@@ -30,30 +30,33 @@ struct JVMCombinerOverlay {
                 fail("Missing overlay socket path")
             }
 
-            let manager = OverlayWindowManager()
-           let ipc = OverlayIPC()
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
 
-           let requestHandler = OverlayRequestHandler(
-               ipc: ipc,
-               manager: manager,
-               token: token
-           )
+            let manager = OverlayWindowManager(nativeWindowEnabled: true)
+            let ipc = OverlayIPC()
 
-           let transportHandler =
-               OverlayRequestHandler.makeTransportHandler(requestHandler)
+            let requestHandler = OverlayRequestHandler(
+                ipc: ipc,
+                manager: manager,
+                token: token
+            )
 
-           let server = OverlayUDSServer(
-               path: socketPath,
-               handler: transportHandler
-           )
+            let transportHandler =
+                OverlayRequestHandler.makeTransportHandler(requestHandler)
 
-           try server.start()
+            let server = OverlayUDSServer(
+                path: socketPath,
+                handler: transportHandler
+            )
+
+            try server.start()
 
             print("[OK] JVM Combiner Swift backend initialized")
             print("[OK] Overlay IPC authenticated handler ready")
             print("[OK] Overlay UDS server started")
             print("[INFO] Registered windows: \(manager.windowCount)")
-            print("[SAFE] No native window operations were performed")
+            print("[OK] Native AppKit NSWindow host enabled")
 
             // Keep the AppKit main thread and MainActor alive.
             RunLoop.main.run()

@@ -1,3 +1,5 @@
+mod cli;
+
 use std::{env, error::Error, path::PathBuf, process::ExitCode};
 
 use mod_engine::mod_manager::{
@@ -5,7 +7,11 @@ use mod_engine::mod_manager::{
 };
 
 const USAGE: &str = "usage: mod_engine <mods_dir> <minecraft_version> \
-[--java <version>] [--recursive] [--json] [--out <dir>]";
+[--java <version>] [--recursive] [--json] [--out <dir>]\n\
+subcommands:\n  \
+mod_engine deps <mods_dir> <mc_version> --loader <L> --catalog <file> [options]\n  \
+mod_engine update <mods_dir> <mc_version> --loader <L> --catalog <file> [options]\n  \
+mod_engine config <workspace_dir> <action> [options]";
 
 struct CliArgs {
     mods_dir: PathBuf,
@@ -98,6 +104,22 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
+    match raw_args.first().map(String::as_str) {
+        Some("deps") => return cli::deps::run(&raw_args[1..]),
+        Some("update") => return cli::update::run(&raw_args[1..]),
+        Some("config") => return cli::config::run(&raw_args[1..]),
+        Some("help" | "--help" | "-h") => {
+            println!(
+                "{USAGE}\n\n{}\n{}\n{}",
+                cli::deps::DEPS_USAGE,
+                cli::update::UPDATE_USAGE,
+                cli::config::CONFIG_USAGE
+            );
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let args = parse_args(&raw_args).map_err(|e| -> Box<dyn Error> { e.into() })?;
 
     if !args.mods_dir.is_dir() {

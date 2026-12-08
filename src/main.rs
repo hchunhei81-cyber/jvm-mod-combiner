@@ -4482,6 +4482,265 @@ fn main() {
         return;
     }
 
+    let is_fabric_b2 = args
+        .windows(2)
+        .any(|pair| pair[0] == "--mode" && pair[1].eq_ignore_ascii_case("fabric-b2-ax-roundtrip"))
+        || args.iter().any(|arg| {
+            arg.eq_ignore_ascii_case("fabric-b2-ax-roundtrip")
+                || arg.eq_ignore_ascii_case("--mode=fabric-b2-ax-roundtrip")
+        });
+
+    if is_fabric_b2 {
+        println!("=== Stage B-2: Fabric Single-Window AX Reversible Roundtrip ===");
+        println!("[B2] Scope locked: Fabric window_id=25401 pid=5962; transaction_ready=false; global Mutation Gate=DISABLED");
+
+        let (window_id, pid, dx, dy) = match parse_fabric_b2_args(&args) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                eprintln!("[B2] {message}");
+                std::process::exit(2);
+            }
+        };
+
+        let stability = match window_transaction_adapter::wait_for_stable_window_geometry(
+            window_id,
+            window_transaction_adapter::GeometryStabilityConfig::default(),
+            window_discovery::discover_windows,
+            |p| (None, window_peer::process_start_time(p).ok()),
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                eprintln!("[B2] Geometry stability check failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+
+        let discovered = stability.stable_window;
+        if discovered.pid != pid {
+            eprintln!(
+                "[B2] PID mismatch: expected {pid}, discovered {}",
+                discovered.pid
+            );
+            std::process::exit(1);
+        }
+
+        let start_time = match window_peer::process_start_time(pid) {
+            Ok(st) => st,
+            Err(error) => {
+                eprintln!("[B2] Failed to capture process start_time for PID {pid}: {error}");
+                std::process::exit(1);
+            }
+        };
+
+        let mut target_bounds = discovered.bounds.clone();
+        target_bounds.x += dx;
+        target_bounds.y += dy;
+
+        let permit = match window_accessibility::SingleWindowAxPermit::issue(
+            &discovered,
+            target_bounds.clone(),
+            None,
+            start_time,
+        ) {
+            Ok(p) => p,
+            Err(error) => {
+                eprintln!("[B2] Failed to issue SingleWindowAxPermit: {error}");
+                std::process::exit(1);
+            }
+        };
+
+        println!(
+            "[B2] Permit issued: wid={} pid={} stable_samples={} consecutive={} ({:.1},{:.1},{:.1},{:.1}) -> ({:.1},{:.1},{:.1},{:.1})",
+            permit.window_id(),
+            permit.pid(),
+            stability.samples_taken,
+            stability.consecutive_stable,
+            discovered.bounds.x,
+            discovered.bounds.y,
+            discovered.bounds.width,
+            discovered.bounds.height,
+            target_bounds.x,
+            target_bounds.y,
+            target_bounds.width,
+            target_bounds.height,
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            match window_accessibility::execute_permitted_single_window_roundtrip(permit, None) {
+                Ok(report) => {
+                    println!(
+                        "[B2] ROUNDTRIP PASS: wid={} pid={} transaction_ready={} applied={} post_apply_verified={} rolled_back={} post_rollback_verified={} final=({:.1},{:.1},{:.1},{:.1})",
+                        report.window_id,
+                        report.pid,
+                        report.transaction_ready,
+                        report.applied,
+                        report.post_apply_verified,
+                        report.rolled_back,
+                        report.post_rollback_verified,
+                        report.final_bounds.x,
+                        report.final_bounds.y,
+                        report.final_bounds.width,
+                        report.final_bounds.height,
+                    );
+                }
+                Err(error) => {
+                    eprintln!("[B2] ROUNDTRIP FAILED/ABORTED: {error:?}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = permit;
+            eprintln!("[B2] macOS is required for AX roundtrip.");
+            std::process::exit(1);
+        }
+
+        return;
+    }
+
+    let is_fabric_b2_recover = args
+        .windows(2)
+        .any(|pair| pair[0] == "--mode" && pair[1].eq_ignore_ascii_case("fabric-b2-recover"))
+        || args.iter().any(|arg| {
+            arg.eq_ignore_ascii_case("fabric-b2-recover")
+                || arg.eq_ignore_ascii_case("--mode=fabric-b2-recover")
+        });
+
+    if is_fabric_b2_recover {
+        println!("=== Stage B-2 Targeted Recovery (Fabric 25401 / PID 5962) ===");
+        println!("[B2-Recover] Scope locked: wid=25401 pid=5962; target=(-1,465,735,431); global Mutation Gate=DISABLED");
+
+        let windows = match window_discovery::discover_windows() {
+            Ok(w) => w,
+            Err(error) => {
+                eprintln!("[B2-Recover] Window discovery failed: {error}");
+                std::process::exit(1);
+            }
+        };
+
+        let matches: Vec<&window_discovery::DiscoveredWindow> = windows
+            .iter()
+            .filter(|w| w.window_id == B2_AUTHORIZED_WINDOW_ID)
+            .collect();
+        let discovered = match matches.as_slice() {
+            [w] => (*w).clone(),
+            [] => {
+                eprintln!("[B2-Recover] Window {B2_AUTHORIZED_WINDOW_ID} not found; aborting.");
+                std::process::exit(1);
+            }
+            _ => {
+                eprintln!("[B2-Recover] Ambiguous window {B2_AUTHORIZED_WINDOW_ID}; aborting.");
+                std::process::exit(1);
+            }
+        };
+
+        if discovered.pid != B2_AUTHORIZED_PID {
+            eprintln!(
+                "[B2-Recover] PID mismatch: expected {B2_AUTHORIZED_PID}, got {}; aborting.",
+                discovered.pid
+            );
+            std::process::exit(1);
+        }
+
+        let start_time = match window_peer::process_start_time(B2_AUTHORIZED_PID) {
+            Ok(st) => st,
+            Err(error) => {
+                eprintln!("[B2-Recover] Failed to read start_time for PID {B2_AUTHORIZED_PID}: {error}");
+                std::process::exit(1);
+            }
+        };
+
+        let expected_current = window_discovery::WindowBounds {
+            x: 19.0,
+            y: 485.0,
+            width: 735.0,
+            height: 431.0,
+        };
+        let delta_ok = (discovered.bounds.x - expected_current.x).abs() <= 2.0
+            && (discovered.bounds.y - expected_current.y).abs() <= 2.0
+            && (discovered.bounds.width - expected_current.width).abs() <= 2.0
+            && (discovered.bounds.height - expected_current.height).abs() <= 2.0;
+
+        if !delta_ok {
+            eprintln!(
+                "[B2-Recover] Current bounds ({:.1},{:.1},{:.1},{:.1}) do not match expected (19,485,735,431); aborting.",
+                discovered.bounds.x,
+                discovered.bounds.y,
+                discovered.bounds.width,
+                discovered.bounds.height
+            );
+            std::process::exit(1);
+        }
+
+        let restore_bounds = window_discovery::WindowBounds {
+            x: -1.0,
+            y: 465.0,
+            width: 735.0,
+            height: 431.0,
+        };
+
+        let snapshot = match window_transaction_adapter::WindowSnapshot::new(
+            &discovered,
+            restore_bounds,
+        ) {
+            Ok(s) => s.with_start_time(start_time),
+            Err(error) => {
+                eprintln!("[B2-Recover] Snapshot creation failed: {error:?}");
+                std::process::exit(1);
+            }
+        };
+
+        // Issue a one-shot permit for recovery.
+        let permit = match window_accessibility::SingleWindowAxPermit::issue(
+            &discovered,
+            snapshot.target_bounds.clone(),
+            None,
+            snapshot.expected_start_time.clone().unwrap(),
+        ) {
+            Ok(p) => p,
+            Err(error) => {
+                eprintln!("[B2-Recover] Permit issue failed: {error}");
+                std::process::exit(1);
+            }
+        };
+
+        println!(
+            "[B2-Recover] Restoring wid={} pid={} ({:.1},{:.1},{:.1},{:.1}) -> (-1.0,465.0,735.0,431.0)",
+            permit.window_id(),
+            permit.pid(),
+            discovered.bounds.x,
+            discovered.bounds.y,
+            discovered.bounds.width,
+            discovered.bounds.height
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            match window_accessibility::execute_permitted_single_window_restore(permit, None) {
+                Ok(report) => {
+                    println!(
+                        "[B2-Recover] PASS: wid={} pid={} final=({:.1},{:.1},{:.1},{:.1})",
+                        report.window_id,
+                        report.pid,
+                        report.final_bounds.x,
+                        report.final_bounds.y,
+                        report.final_bounds.width,
+                        report.final_bounds.height
+                    );
+                }
+                Err(error) => {
+                    eprintln!("[B2-Recover] FAILED/ABORTED: {error:?}");
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        return;
+    }
+
     let is_window_verify = args
         .windows(2)
         .any(|pair| pair[0] == "--mode" && pair[1].eq_ignore_ascii_case("window-verify"))
@@ -6736,5 +6995,183 @@ mod single_window_ax_cli_tests {
             err,
             crate::window_accessibility::AccessibilityError::WindowMutationDisabled
         );
+    }
+}
+
+const B2_AUTHORIZED_WINDOW_ID: u32 = 25401;
+const B2_AUTHORIZED_PID: u32 = 5962;
+
+fn parse_fabric_b2_args(args: &[String]) -> Result<(u32, u32, f64, f64), String> {
+    let mut window_id: Option<u32> = None;
+    let mut pid: Option<u32> = None;
+    let mut dx: f64 = 20.0;
+    let mut dy: f64 = 20.0;
+    let mut dx_seen = false;
+    let mut dy_seen = false;
+    let mut mode_seen = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--mode" {
+            if mode_seen {
+                return Err("Duplicate --mode option.".to_owned());
+            }
+            let Some(val) = args.get(i + 1) else {
+                return Err("Missing value after --mode.".to_owned());
+            };
+            if !val.eq_ignore_ascii_case("fabric-b2-ax-roundtrip") {
+                return Err("Unexpected --mode value.".to_owned());
+            }
+            mode_seen = true;
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--mode=") || arg.eq_ignore_ascii_case("fabric-b2-ax-roundtrip") {
+            if mode_seen {
+                return Err("Duplicate --mode option.".to_owned());
+            }
+            mode_seen = true;
+            i += 1;
+            continue;
+        }
+
+        let (option, value, consumed) = if let Some((k, v)) = arg.split_once('=') {
+            (k, v, 1)
+        } else {
+            let Some(v) = args.get(i + 1) else {
+                return Err(format!("Missing value after {arg}."));
+            };
+            (arg, v.as_str(), 2)
+        };
+
+        match option {
+            "--window-id" => {
+                if window_id.is_some() {
+                    return Err("Duplicate --window-id option.".to_owned());
+                }
+                if value.contains(',') {
+                    return Err("Multi-window transactions are forbidden in Stage B-2.".to_owned());
+                }
+                match value.trim().parse::<u32>() {
+                    Ok(id) if id == B2_AUTHORIZED_WINDOW_ID => window_id = Some(id),
+                    Ok(id) => {
+                        return Err(format!(
+                            "Unauthorized window_id {id}: Stage B-2 is strictly locked to Fabric {B2_AUTHORIZED_WINDOW_ID}."
+                        ));
+                    }
+                    Err(_) => return Err("Invalid --window-id.".to_owned()),
+                }
+            }
+            "--pid" => {
+                if pid.is_some() {
+                    return Err("Duplicate --pid option.".to_owned());
+                }
+                match value.trim().parse::<u32>() {
+                    Ok(p) if p == B2_AUTHORIZED_PID => pid = Some(p),
+                    Ok(p) => {
+                        return Err(format!(
+                            "Unauthorized pid {p}: Stage B-2 is strictly locked to Fabric PID {B2_AUTHORIZED_PID}."
+                        ));
+                    }
+                    Err(_) => return Err("Invalid --pid.".to_owned()),
+                }
+            }
+            "--dx" => {
+                if dx_seen {
+                    return Err("Duplicate --dx option.".to_owned());
+                }
+                match value.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (-100.0..=100.0).contains(&v) => {
+                        dx = v;
+                        dx_seen = true;
+                    }
+                    _ => return Err("Invalid --dx (must be in [-100, 100]).".to_owned()),
+                }
+            }
+            "--dy" => {
+                if dy_seen {
+                    return Err("Duplicate --dy option.".to_owned());
+                }
+                match value.trim().parse::<f64>() {
+                    Ok(v) if v.is_finite() && (-100.0..=100.0).contains(&v) => {
+                        dy = v;
+                        dy_seen = true;
+                    }
+                    _ => return Err("Invalid --dy (must be in [-100, 100]).".to_owned()),
+                }
+            }
+            other => return Err(format!("Unknown option: {other}")),
+        }
+
+        i += consumed;
+    }
+
+    let wid = window_id.ok_or_else(|| {
+        format!("Missing required --window-id {B2_AUTHORIZED_WINDOW_ID}.")
+    })?;
+    let p = pid.ok_or_else(|| format!("Missing required --pid {B2_AUTHORIZED_PID}."))?;
+    if dx.abs() <= 4.0 && dy.abs() <= 4.0 {
+        return Err("At least one of --dx or --dy must exceed 4 pt.".to_owned());
+    }
+    Ok((wid, p, dx, dy))
+}
+
+#[cfg(test)]
+mod fabric_b2_cli_tests {
+    use super::parse_fabric_b2_args;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn accepts_only_authorized_fabric_window_and_pid() {
+        let (wid, pid, dx, dy) = parse_fabric_b2_args(&args(&[
+            "bin",
+            "--mode=fabric-b2-ax-roundtrip",
+            "--window-id",
+            "25401",
+            "--pid",
+            "5962",
+        ]))
+        .unwrap();
+        assert_eq!(wid, 25401);
+        assert_eq!(pid, 5962);
+        assert_eq!(dx, 20.0);
+        assert_eq!(dy, 20.0);
+    }
+
+    #[test]
+    fn rejects_neoforge_or_any_other_window_or_pid() {
+        assert!(parse_fabric_b2_args(&args(&[
+            "bin",
+            "--mode=fabric-b2-ax-roundtrip",
+            "--window-id",
+            "25383",
+            "--pid",
+            "6169",
+        ]))
+        .is_err());
+
+        assert!(parse_fabric_b2_args(&args(&[
+            "bin",
+            "--mode=fabric-b2-ax-roundtrip",
+            "--window-id",
+            "25401",
+            "--pid",
+            "9999",
+        ]))
+        .is_err());
+
+        assert!(parse_fabric_b2_args(&args(&[
+            "bin",
+            "--mode=fabric-b2-ax-roundtrip",
+            "--window-id",
+            "25401,25383",
+            "--pid",
+            "5962",
+        ]))
+        .is_err());
     }
 }

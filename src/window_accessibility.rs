@@ -1900,6 +1900,518 @@ pub fn set_application_window_bounds(
     }
 }
 
+/// One-shot, non-cloneable capability credential authorizing a single
+/// reversible AX move-and-restore roundtrip on one specific window.
+///
+/// Global `ensure_window_mutation_enabled()` and `set_application_window_bounds()`
+/// remain disabled; this permit is an isolated, single-window-only channel.
+pub struct SingleWindowAxPermit {
+    window_id: u32,
+    pid: u32,
+    owner_name: Option<String>,
+    title: String,
+    original_bounds: WindowBounds,
+    target_bounds: WindowBounds,
+    expected_identity: Option<crate::window_peer::PeerIdentity>,
+    expected_start_time: crate::window_peer::ProcessStartTime,
+    consumed: std::sync::atomic::AtomicBool,
+}
+
+impl SingleWindowAxPermit {
+    pub fn issue(
+        window: &DiscoveredWindow,
+        target_bounds: WindowBounds,
+        expected_identity: Option<crate::window_peer::PeerIdentity>,
+        expected_start_time: crate::window_peer::ProcessStartTime,
+    ) -> Result<Self, AccessibilityError> {
+        if window.window_id == 0 {
+            return Err(AccessibilityError::WindowIdentityUnavailable);
+        }
+        if window.pid == 0 {
+            return Err(AccessibilityError::InvalidPid);
+        }
+        let title = window
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or(AccessibilityError::WindowIdentityUnavailable)?;
+        if !valid_window_bounds(&window.bounds) || !valid_window_bounds(&target_bounds) {
+            return Err(AccessibilityError::InvalidWindowBounds);
+        }
+        if let Some(id) = &expected_identity {
+            if id.pid != window.pid {
+                return Err(AccessibilityError::ProcessMismatch {
+                    expected: window.pid,
+                    actual: id.pid,
+                });
+            }
+        }
+
+        Ok(Self {
+            window_id: window.window_id,
+            pid: window.pid,
+            owner_name: window.owner_name.clone(),
+            title: title.to_owned(),
+            original_bounds: window.bounds.clone(),
+            target_bounds,
+            expected_identity,
+            expected_start_time,
+            consumed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn window_id(&self) -> u32 {
+        self.window_id
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn consume_once(&self) -> Result<(), PermittedSingleWindowError> {
+        if self
+            .consumed
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Err(PermittedSingleWindowError::PermitAlreadyConsumed);
+        }
+        Ok(())
+    }
+
+    fn to_snapshot(&self) -> Result<crate::window_transaction_adapter::WindowSnapshot, PermittedSingleWindowError> {
+        let synthetic = DiscoveredWindow {
+            window_id: self.window_id,
+            pid: self.pid,
+            owner_name: self.owner_name.clone(),
+            title: Some(self.title.clone()),
+            bounds: self.original_bounds.clone(),
+        };
+        let mut snap = crate::window_transaction_adapter::WindowSnapshot::new(
+            &synthetic,
+            self.target_bounds.clone(),
+        )
+        .map_err(|err| PermittedSingleWindowError::Snapshot(format!("{err:?}")))?;
+        snap = snap.with_start_time(self.expected_start_time.clone());
+        if let Some(id) = &self.expected_identity {
+            snap = snap.with_peer_identity(id.clone());
+        }
+        Ok(snap)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PermittedSingleWindowReport {
+    pub window_id: u32,
+    pub pid: u32,
+    pub transaction_ready: bool,
+    pub applied: bool,
+    pub post_apply_verified: bool,
+    pub rolled_back: bool,
+    pub post_rollback_verified: bool,
+    pub final_bounds: WindowBounds,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PermittedSingleWindowError {
+    PermitAlreadyConsumed,
+    Snapshot(String),
+    Settle(crate::window_transaction_adapter::WindowSettleError<String>),
+    Discovery(String),
+    Accessibility(AccessibilityError),
+    RollbackFailed {
+        apply: Box<crate::window_transaction_adapter::WindowAdapterError<String, AccessibilityError>>,
+        rollback:
+            Box<crate::window_transaction_adapter::WindowAdapterError<String, AccessibilityError>>,
+    },
+}
+
+fn map_settle_error<D: std::fmt::Display>(
+    err: crate::window_transaction_adapter::WindowSettleError<D>,
+) -> crate::window_transaction_adapter::WindowSettleError<String> {
+    use crate::window_transaction_adapter::WindowSettleError;
+    match err {
+        WindowSettleError::InvalidConfig => WindowSettleError::InvalidConfig,
+        WindowSettleError::Discovery(d) => WindowSettleError::Discovery(d.to_string()),
+        WindowSettleError::AmbiguousWindow {
+            window_id,
+            count,
+            elapsed_ms,
+            samples,
+        } => WindowSettleError::AmbiguousWindow {
+            window_id,
+            count,
+            elapsed_ms,
+            samples,
+        },
+        WindowSettleError::WindowServerSettleTimeout(diag) => {
+            WindowSettleError::WindowServerSettleTimeout(diag)
+        }
+        WindowSettleError::UnexpectedSettledGeometry(diag) => {
+            WindowSettleError::UnexpectedSettledGeometry(diag)
+        }
+        WindowSettleError::WindowIdentityChanged { reason, diagnostic } => {
+            WindowSettleError::WindowIdentityChanged { reason, diagnostic }
+        }
+        WindowSettleError::WindowDisappeared(diag) => WindowSettleError::WindowDisappeared(diag),
+        WindowSettleError::WindowServerGeometryUnstable(diag) => {
+            WindowSettleError::WindowServerGeometryUnstable(diag)
+        }
+    }
+}
+
+fn map_adapter_error<D: std::fmt::Display>(
+    err: crate::window_transaction_adapter::WindowAdapterError<D, AccessibilityError>,
+) -> crate::window_transaction_adapter::WindowAdapterError<String, AccessibilityError> {
+    use crate::window_transaction_adapter::WindowAdapterError;
+    match err {
+        WindowAdapterError::Discovery(d) => WindowAdapterError::Discovery(d.to_string()),
+        WindowAdapterError::Snapshot(s) => WindowAdapterError::Snapshot(s),
+        WindowAdapterError::Settle(s) => WindowAdapterError::Settle(map_settle_error(s)),
+        WindowAdapterError::WindowNotFound { window_id } => {
+            WindowAdapterError::WindowNotFound { window_id }
+        }
+        WindowAdapterError::AmbiguousWindow { window_id, count } => {
+            WindowAdapterError::AmbiguousWindow { window_id, count }
+        }
+        WindowAdapterError::Setter(s) => WindowAdapterError::Setter(s),
+    }
+}
+
+fn map_single_window_ax_result<D: std::fmt::Display + std::fmt::Debug>(
+    res: Result<
+        crate::window_transaction_adapter::SingleWindowAxReport,
+        crate::window_transaction_adapter::SingleWindowAxError<D, AccessibilityError>,
+    >,
+) -> Result<PermittedSingleWindowReport, PermittedSingleWindowError> {
+    use crate::window_transaction_adapter::{SingleWindowAxError, WindowAdapterError};
+    match res {
+        Ok(report) => Ok(PermittedSingleWindowReport {
+            window_id: report.window_id,
+            pid: report.pid,
+            transaction_ready: false,
+            applied: report.applied,
+            post_apply_verified: report.post_apply_verified,
+            rolled_back: report.rolled_back,
+            post_rollback_verified: report.post_rollback_verified,
+            final_bounds: report.final_bounds,
+        }),
+        Err(SingleWindowAxError::RollbackFailed {
+            apply_error,
+            rollback_error,
+        }) => Err(PermittedSingleWindowError::RollbackFailed {
+            apply: Box::new(map_adapter_error(apply_error)),
+            rollback: Box::new(map_adapter_error(rollback_error)),
+        }),
+        Err(SingleWindowAxError::Adapter(WindowAdapterError::Discovery(err))) => {
+            Err(PermittedSingleWindowError::Discovery(err.to_string()))
+        }
+        Err(SingleWindowAxError::Adapter(WindowAdapterError::Setter(err))) => {
+            Err(PermittedSingleWindowError::Accessibility(err))
+        }
+        Err(SingleWindowAxError::Adapter(WindowAdapterError::Settle(err))) => {
+            Err(PermittedSingleWindowError::Settle(map_settle_error(err)))
+        }
+        Err(SingleWindowAxError::Adapter(other)) => {
+            Err(PermittedSingleWindowError::Snapshot(format!("{other:?}")))
+        }
+        Err(SingleWindowAxError::InvalidWindowCount(n)) => {
+            Err(PermittedSingleWindowError::Snapshot(format!(
+                "invalid window count: {n}"
+            )))
+        }
+    }
+}
+
+/// Executes a one-shot, reversible single-window AX move-and-restore roundtrip
+/// using an explicit `SingleWindowAxPermit`. Global `ensure_window_mutation_enabled()`
+/// remains disabled for all non-permitted callers.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn execute_permitted_single_window_roundtrip(
+    permit: SingleWindowAxPermit,
+    expected_identity: Option<crate::window_peer::PeerIdentity>,
+) -> Result<PermittedSingleWindowReport, PermittedSingleWindowError> {
+    execute_permitted_single_window_roundtrip_with_ops(
+        permit,
+        crate::window_discovery::discover_windows,
+        move |pid| {
+            (
+                expected_identity.clone().filter(|id| id.pid == pid),
+                crate::window_peer::process_start_time(pid).ok(),
+            )
+        },
+        macos::set_window_bounds,
+    )
+}
+
+/// Executes a one-shot permitted single-window restore (move to `target_bounds` without
+/// bouncing back), used strictly for targeted recovery when a roundtrip stopped at target.
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+pub fn execute_permitted_single_window_restore(
+    permit: SingleWindowAxPermit,
+    expected_identity: Option<crate::window_peer::PeerIdentity>,
+) -> Result<PermittedSingleWindowReport, PermittedSingleWindowError> {
+    permit.consume_once()?;
+    let snapshot = permit.to_snapshot()?;
+
+    let res = crate::window_transaction_adapter::execute_single_window_ax(
+        &[snapshot],
+        false,
+        crate::window_discovery::discover_windows,
+        move |pid| {
+            (
+                expected_identity.clone().filter(|id| id.pid == pid),
+                crate::window_peer::process_start_time(pid).ok(),
+            )
+        },
+        macos::set_window_bounds,
+    );
+
+    map_single_window_ax_result(res)
+}
+
+pub fn execute_permitted_single_window_roundtrip_with_ops<D, Discover, ProcessCheck, SetBounds>(
+    permit: SingleWindowAxPermit,
+    discover: Discover,
+    check_process: ProcessCheck,
+    set_bounds: SetBounds,
+) -> Result<PermittedSingleWindowReport, PermittedSingleWindowError>
+where
+    D: std::fmt::Display + std::fmt::Debug,
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<crate::window_peer::PeerIdentity>, Option<crate::window_peer::ProcessStartTime>),
+    SetBounds: FnMut(u32, &DiscoveredWindow, &WindowBounds) -> Result<(), AccessibilityError>,
+{
+    permit.consume_once()?;
+    let snapshot = permit.to_snapshot()?;
+
+    let res = crate::window_transaction_adapter::execute_single_window_ax(
+        &[snapshot],
+        true,
+        discover,
+        check_process,
+        set_bounds,
+    );
+
+    map_single_window_ax_result(res)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DualWindowPermitError {
+    AlreadyConsumed,
+    Expired,
+    ClockRegression,
+    InvalidTtl,
+    PlanIntegrity(crate::window_transaction_adapter::DualWindowPlanIntegrityError),
+    Identity(crate::window_transaction_adapter::DualWindowIdentityError),
+    PlanMismatch,
+    UnauthorizedWindow { window_id: u32 },
+    TargetGeometryMismatch {
+        expected: WindowBounds,
+        requested: WindowBounds,
+    },
+}
+
+/// One-shot dual-window capability credential (B6-3).
+///
+/// - Does NOT implement `Clone` or `Copy`.
+/// - Binds both Fabric & NeoForge full identities, original/target bounds, and plan seal.
+/// - Validation-only in B-6/B-7: NEVER calls any macOS AX API.
+pub struct DualWindowAxPermit {
+    fabric_identity: crate::window_transaction_adapter::VerifiedWindowIdentity,
+    neoforge_identity: crate::window_transaction_adapter::VerifiedWindowIdentity,
+    original_frames: crate::window_transaction_adapter::DualWindowFrames,
+    target_frames: crate::window_transaction_adapter::DualWindowFrames,
+    plan_seal: crate::window_transaction_adapter::DualWindowPlanSeal,
+    validator: crate::window_transaction_adapter::DualWindowIdentityValidator,
+    issued_at: std::time::Instant,
+    expires_at: std::time::Instant,
+    consumed: std::sync::atomic::AtomicBool,
+}
+
+impl DualWindowAxPermit {
+    pub fn issue(
+        plan: &crate::window_transaction_adapter::DualWindowTransactionPlan,
+        current_displays: &[crate::display_geometry::DisplayGeometry],
+        current_windows: &[DiscoveredWindow],
+        mut check_process: impl FnMut(u32) -> (
+            Option<crate::window_peer::PeerIdentity>,
+            Option<crate::window_peer::ProcessStartTime>,
+        ),
+        ttl: std::time::Duration,
+        now: std::time::Instant,
+    ) -> Result<Self, DualWindowPermitError> {
+        if ttl.is_zero() {
+            return Err(DualWindowPermitError::InvalidTtl);
+        }
+        let expires_at = now.checked_add(ttl).ok_or(DualWindowPermitError::InvalidTtl)?;
+
+        crate::window_transaction_adapter::validate_dual_window_plan_integrity(
+            plan,
+            current_displays,
+            current_windows,
+            &mut check_process,
+        )
+        .map_err(DualWindowPermitError::PlanIntegrity)?;
+
+        let validator = crate::window_transaction_adapter::DualWindowIdentityValidator::from_plan(plan);
+        validator
+            .validate_checkpoint(
+                crate::window_transaction_adapter::DualWindowIdentityCheckpoint::PrePermit,
+                current_windows,
+                current_displays,
+                &mut check_process,
+            )
+            .map_err(DualWindowPermitError::Identity)?;
+
+        Ok(Self {
+            fabric_identity: plan.fabric_identity.clone(),
+            neoforge_identity: plan.neoforge_identity.clone(),
+            original_frames: plan.original_frames.clone(),
+            target_frames: plan.target_frames.clone(),
+            plan_seal: plan.seal().clone(),
+            validator,
+            issued_at: now,
+            expires_at,
+            consumed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn validate_scope_and_consume(
+        &self,
+        plan: &crate::window_transaction_adapter::DualWindowTransactionPlan,
+        requested_window_id: u32,
+        requested_target: &WindowBounds,
+        current_displays: &[crate::display_geometry::DisplayGeometry],
+        current_windows: &[DiscoveredWindow],
+        mut check_process: impl FnMut(u32) -> (
+            Option<crate::window_peer::PeerIdentity>,
+            Option<crate::window_peer::ProcessStartTime>,
+        ),
+        now: std::time::Instant,
+    ) -> Result<(), DualWindowPermitError> {
+        if self.consumed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(DualWindowPermitError::AlreadyConsumed);
+        }
+        if now < self.issued_at {
+            return Err(DualWindowPermitError::ClockRegression);
+        }
+        if now >= self.expires_at {
+            return Err(DualWindowPermitError::Expired);
+        }
+        if plan.seal() != &self.plan_seal {
+            return Err(DualWindowPermitError::PlanMismatch);
+        }
+
+        crate::window_transaction_adapter::validate_dual_window_plan_integrity(
+            plan,
+            current_displays,
+            current_windows,
+            &mut check_process,
+        )
+        .map_err(DualWindowPermitError::PlanIntegrity)?;
+
+        let expected_target = if requested_window_id == self.fabric_identity.window_id {
+            &self.target_frames.fabric
+        } else if requested_window_id == self.neoforge_identity.window_id {
+            &self.target_frames.neoforge
+        } else {
+            return Err(DualWindowPermitError::UnauthorizedWindow {
+                window_id: requested_window_id,
+            });
+        };
+
+        let within_target = valid_window_bounds(requested_target)
+            && (requested_target.x - expected_target.x).abs() <= 2.0
+            && (requested_target.y - expected_target.y).abs() <= 2.0
+            && (requested_target.width - expected_target.width).abs() <= 2.0
+            && (requested_target.height - expected_target.height).abs() <= 2.0;
+        if !within_target {
+            return Err(DualWindowPermitError::TargetGeometryMismatch {
+                expected: expected_target.clone(),
+                requested: requested_target.clone(),
+            });
+        }
+
+        self.validator
+            .validate_checkpoint(
+                crate::window_transaction_adapter::DualWindowIdentityCheckpoint::PrePermit,
+                current_windows,
+                current_displays,
+                &mut check_process,
+            )
+            .map_err(DualWindowPermitError::Identity)?;
+
+        if self
+            .consumed
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Err(DualWindowPermitError::AlreadyConsumed);
+        }
+
+        Ok(())
+    }
+
+    pub fn original_frames(&self) -> &crate::window_transaction_adapter::DualWindowFrames {
+        &self.original_frames
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DualWindowAxExecutorError {
+    ExecutorDisabled,
+    MutationGateDisabled,
+}
+
+/// Fail-closed dual-window AX executor design (B6-4).
+/// Always disabled in B-6: `execute()` unconditionally refuses real AX execution.
+pub struct DualWindowAxExecutor {
+    enabled: bool,
+}
+
+impl Default for DualWindowAxExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DualWindowAxExecutor {
+    pub fn new() -> Self {
+        Self { enabled: false }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
+impl crate::window_transaction_adapter::DualWindowTransactionExecutor for DualWindowAxExecutor {
+    type Error = DualWindowAxExecutorError;
+
+    fn execute(
+        &mut self,
+        _plan: &crate::window_transaction_adapter::DualWindowTransactionPlan,
+    ) -> Result<crate::window_transaction_adapter::DualWindowTransactionReport, Self::Error> {
+        if let Err(AccessibilityError::WindowMutationDisabled) = ensure_window_mutation_enabled() {
+            return Err(DualWindowAxExecutorError::MutationGateDisabled);
+        }
+        Err(DualWindowAxExecutorError::ExecutorDisabled)
+    }
+}
+
 pub fn inspect_application_windows(
     pid: u32,
 ) -> Result<Vec<AccessibilityWindow>, AccessibilityError> {
@@ -2990,5 +3502,809 @@ mod mutation_gate_tests {
 
         assert!(message.contains("Window mutations are disabled"));
         assert!(message.contains("identity authorization"));
+    }
+
+    #[test]
+    fn permitted_single_window_roundtrip_enforces_all_safety_boundaries() {
+        use std::cell::RefCell;
+
+        // 1 & 2. Global gate remains disabled; unpermitted setter fails closed.
+        assert_eq!(
+            ensure_window_mutation_enabled(),
+            Err(AccessibilityError::WindowMutationDisabled)
+        );
+        let fabric = DiscoveredWindow {
+            window_id: 25401,
+            pid: 5962,
+            owner_name: Some("java".to_owned()),
+            title: Some("Minecraft* 1.21.4".to_owned()),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 464.0,
+                width: 735.0,
+                height: 431.0,
+            },
+        };
+        let neoforge = DiscoveredWindow {
+            window_id: 25383,
+            pid: 6169,
+            owner_name: Some("java".to_owned()),
+            title: Some("Minecraft* 1.21.4 - NeoForge".to_owned()),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 33.0,
+                width: 735.0,
+                height: 431.0,
+            },
+        };
+        let target = WindowBounds {
+            x: 20.0,
+            y: 484.0,
+            width: 735.0,
+            height: 431.0,
+        };
+        assert_eq!(
+            set_application_window_bounds(5962, &fabric, &target),
+            Err(AccessibilityError::WindowMutationDisabled)
+        );
+
+        let id_fabric = crate::window_peer::PeerIdentity {
+            pid: 5962,
+            pid_version: 11,
+            audit_token: [5962, 11, 0, 0, 0, 0, 0, 0],
+        };
+        let st_fabric = crate::window_peer::ProcessStartTime {
+            seconds: 1700001000,
+            microseconds: 42,
+        };
+
+        // 3. Wrong window_id / pid / audit_token / start_time are all rejected.
+        let p_bad_token = SingleWindowAxPermit::issue(
+            &fabric,
+            target.clone(),
+            Some(id_fabric.clone()),
+            st_fabric.clone(),
+        )
+        .unwrap();
+        let bad_id = crate::window_peer::PeerIdentity {
+            pid: 5962,
+            pid_version: 12,
+            audit_token: [5962, 12, 0, 0, 0, 0, 0, 0],
+        };
+        let err_token = execute_permitted_single_window_roundtrip_with_ops(
+            p_bad_token,
+            || Ok::<_, &'static str>(vec![fabric.clone(), neoforge.clone()]),
+            |_| (Some(bad_id.clone()), Some(st_fabric.clone())),
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err_token, PermittedSingleWindowError::Snapshot(_)));
+
+        let p_bad_st = SingleWindowAxPermit::issue(
+            &fabric,
+            target.clone(),
+            Some(id_fabric.clone()),
+            st_fabric.clone(),
+        )
+        .unwrap();
+        let err_st = execute_permitted_single_window_roundtrip_with_ops(
+            p_bad_st,
+            || Ok::<_, &'static str>(vec![fabric.clone(), neoforge.clone()]),
+            |_| {
+                (
+                    Some(id_fabric.clone()),
+                    Some(crate::window_peer::ProcessStartTime {
+                        seconds: 1700009999,
+                        microseconds: 42,
+                    }),
+                )
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(err_st, PermittedSingleWindowError::Snapshot(_)));
+
+        // 4. Permit is strictly one-shot (consume_once rejects any second consumption).
+        let p_once = SingleWindowAxPermit::issue(
+            &fabric,
+            target.clone(),
+            Some(id_fabric.clone()),
+            st_fabric.clone(),
+        )
+        .unwrap();
+        assert!(p_once.consume_once().is_ok());
+        assert_eq!(
+            execute_permitted_single_window_roundtrip_with_ops(
+                p_once,
+                || Ok::<_, &'static str>(vec![fabric.clone()]),
+                |_| (Some(id_fabric.clone()), Some(st_fabric.clone())),
+                |_, _, _| Ok(()),
+            ),
+            Err(PermittedSingleWindowError::PermitAlreadyConsumed)
+        );
+
+        // 5, 6, 7, 9. Valid roundtrip moves Fabric once, verifies target, restores original,
+        // verifies original, and leaves NeoForge completely untouched.
+        let state = RefCell::new(vec![fabric.clone(), neoforge.clone()]);
+        let setter_calls = RefCell::new(Vec::<(u32, u32, f64, f64)>::new());
+        let p_valid = SingleWindowAxPermit::issue(
+            &fabric,
+            target.clone(),
+            Some(id_fabric.clone()),
+            st_fabric.clone(),
+        )
+        .unwrap();
+
+        let report = execute_permitted_single_window_roundtrip_with_ops(
+            p_valid,
+            || Ok::<_, &'static str>(state.borrow().clone()),
+            |_| (Some(id_fabric.clone()), Some(st_fabric.clone())),
+            |pid, win, new_bounds| {
+                setter_calls
+                    .borrow_mut()
+                    .push((pid, win.window_id, new_bounds.x, new_bounds.y));
+                let mut guard = state.borrow_mut();
+                let entry = guard
+                    .iter_mut()
+                    .find(|w| w.window_id == win.window_id && w.pid == pid)
+                    .ok_or(AccessibilityError::WindowNotFound)?;
+                entry.bounds = new_bounds.clone();
+                Ok(())
+            },
+        )
+        .expect("permitted single-window roundtrip must succeed");
+
+        assert!(!report.transaction_ready);
+        assert!(report.applied);
+        assert!(report.post_apply_verified);
+        assert!(report.rolled_back);
+        assert!(report.post_rollback_verified);
+        assert_eq!(report.final_bounds, fabric.bounds);
+        assert_eq!(
+            *setter_calls.borrow(),
+            vec![(5962, 25401, 20.0, 484.0), (5962, 25401, 0.0, 464.0)]
+        );
+        assert_eq!(state.borrow()[0].bounds, fabric.bounds);
+        assert_eq!(state.borrow()[1].bounds, neoforge.bounds);
+
+        // 8. Rollback failure cannot return success.
+        let rb_state = RefCell::new(vec![fabric.clone()]);
+        let p_rb_fail = SingleWindowAxPermit::issue(
+            &fabric,
+            target.clone(),
+            Some(id_fabric.clone()),
+            st_fabric.clone(),
+        )
+        .unwrap();
+        let rb_err = execute_permitted_single_window_roundtrip_with_ops(
+            p_rb_fail,
+            || Ok::<_, &'static str>(rb_state.borrow().clone()),
+            |_| (Some(id_fabric.clone()), Some(st_fabric.clone())),
+            |_, _, new_bounds| {
+                if (new_bounds.x - 20.0).abs() < 1.0 {
+                    rb_state.borrow_mut()[0].bounds = new_bounds.clone();
+                    Ok(())
+                } else {
+                    Err(AccessibilityError::PermissionDenied)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            rb_err,
+            PermittedSingleWindowError::RollbackFailed { .. }
+        ));
+    }
+
+    // --- Stage B-6: DualWindowAxPermit & Executor Isolation Tests ---
+
+    fn b6_test_plan_and_env() -> (
+        crate::window_transaction_adapter::DualWindowTransactionPlan,
+        Vec<crate::display_geometry::DisplayGeometry>,
+        Vec<DiscoveredWindow>,
+    ) {
+        use crate::display_geometry::DisplayGeometry;
+        use crate::window_layout::{LayoutConstraints, LayoutDirection};
+        use crate::window_peer::{PeerIdentity, ProcessStartTime};
+        use crate::window_transaction_adapter::{
+            DualWindowCandidate, DualWindowPreflightRequest, DualWindowRole,
+            GeometryStabilityConfig, build_dual_window_read_only_preflight_with_clock,
+            build_dual_window_transaction_plan,
+        };
+
+        let displays = vec![DisplayGeometry {
+            display_id: 1,
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1470.0,
+                height: 956.0,
+            },
+            pixel_width: 2940,
+            pixel_height: 1912,
+            cg_pixel_width: 2940,
+            cg_pixel_height: 1912,
+            scale_x: 2.0,
+            scale_y: 2.0,
+            is_main: true,
+            is_builtin: true,
+            rotation_degrees: 0.0,
+        }];
+        let fabric = DiscoveredWindow {
+            window_id: 25401,
+            pid: 5962,
+            owner_name: Some("java".to_owned()),
+            title: Some("Minecraft* 1.21.4 (Fabric)".to_owned()),
+            bounds: WindowBounds {
+                x: -1.0,
+                y: 465.0,
+                width: 735.0,
+                height: 431.0,
+            },
+        };
+        let neoforge = DiscoveredWindow {
+            window_id: 25383,
+            pid: 6169,
+            owner_name: Some("java".to_owned()),
+            title: Some("Minecraft* 1.21.4 (NeoForge)".to_owned()),
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 33.0,
+                width: 735.0,
+                height: 431.0,
+            },
+        };
+        let req = DualWindowPreflightRequest {
+            fabric: DualWindowCandidate {
+                role: DualWindowRole::FabricAuthoritative,
+                loader: "fabric".to_owned(),
+                expected_window_id: 25401,
+                expected_pid: 5962,
+                expected_identity: Some(PeerIdentity {
+                    pid: 5962,
+                    pid_version: 42,
+                    audit_token: [11, 9, 0, 0, 0, 0, 0, 0],
+                }),
+                expected_start_time: Some(ProcessStartTime {
+                    seconds: 1_700_000_100,
+                    microseconds: 0,
+                }),
+                expected_owner: Some("java".to_owned()),
+                expected_title: Some("Minecraft* 1.21.4 (Fabric)".to_owned()),
+            },
+            neoforge: DualWindowCandidate {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                loader: "neoforge".to_owned(),
+                expected_window_id: 25383,
+                expected_pid: 6169,
+                expected_identity: Some(PeerIdentity {
+                    pid: 6169,
+                    pid_version: 42,
+                    audit_token: [22, 9, 0, 0, 0, 0, 0, 0],
+                }),
+                expected_start_time: Some(ProcessStartTime {
+                    seconds: 1_700_000_200,
+                    microseconds: 0,
+                }),
+                expected_owner: Some("java".to_owned()),
+                expected_title: Some("Minecraft* 1.21.4 (NeoForge)".to_owned()),
+            },
+            display_id: Some(1),
+            direction: LayoutDirection::Overlap,
+            constraints: LayoutConstraints::default(),
+            stability_config: GeometryStabilityConfig {
+                required_consecutive: 2,
+                sample_interval: std::time::Duration::from_millis(10),
+                timeout: std::time::Duration::from_millis(100),
+                tolerance: 2.0,
+            },
+        };
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+        let preflight = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![fabric.clone(), neoforge.clone()]),
+            || Ok(displays.clone()),
+            b6_test_proc,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap();
+        let plan = build_dual_window_transaction_plan(&preflight).unwrap();
+        (plan, displays, vec![fabric, neoforge])
+    }
+
+    fn b6_test_proc(
+        pid: u32,
+    ) -> (
+        Option<crate::window_peer::PeerIdentity>,
+        Option<crate::window_peer::ProcessStartTime>,
+    ) {
+        use crate::window_peer::{PeerIdentity, ProcessStartTime};
+        match pid {
+            5962 => (
+                Some(PeerIdentity {
+                    pid: 5962,
+                    pid_version: 42,
+                    audit_token: [11, 9, 0, 0, 0, 0, 0, 0],
+                }),
+                Some(ProcessStartTime {
+                    seconds: 1_700_000_100,
+                    microseconds: 0,
+                }),
+            ),
+            6169 => (
+                Some(PeerIdentity {
+                    pid: 6169,
+                    pid_version: 42,
+                    audit_token: [22, 9, 0, 0, 0, 0, 0, 0],
+                }),
+                Some(ProcessStartTime {
+                    seconds: 1_700_000_200,
+                    microseconds: 0,
+                }),
+            ),
+            _ => (None, None),
+        }
+    }
+
+    #[test]
+    fn b6_permit_issues_and_consumes_once_without_ax() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(5),
+            now,
+        )
+        .expect("permit should issue for valid plan");
+        assert_eq!(permit.original_frames(), &plan.original_frames);
+
+        permit
+            .validate_scope_and_consume(
+                &plan,
+                plan.fabric_identity.window_id,
+                &plan.target_frames.fabric,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now + std::time::Duration::from_secs(1),
+            )
+            .expect("first scope validation and consume should succeed");
+    }
+
+    #[test]
+    fn b6_permit_rejects_double_consumption() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(5),
+            now,
+        )
+        .unwrap();
+
+        permit
+            .validate_scope_and_consume(
+                &plan,
+                plan.fabric_identity.window_id,
+                &plan.target_frames.fabric,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now,
+            )
+            .unwrap();
+
+        let err = permit
+            .validate_scope_and_consume(
+                &plan,
+                plan.neoforge_identity.window_id,
+                &plan.target_frames.neoforge,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err, DualWindowPermitError::AlreadyConsumed);
+    }
+
+    #[test]
+    fn b6_permit_rejects_expired_consumption() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(5),
+            now,
+        )
+        .unwrap();
+
+        let err = permit
+            .validate_scope_and_consume(
+                &plan,
+                plan.fabric_identity.window_id,
+                &plan.target_frames.fabric,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now + std::time::Duration::from_secs(6),
+            )
+            .unwrap_err();
+        assert_eq!(err, DualWindowPermitError::Expired);
+    }
+
+    #[test]
+    fn b6_permit_rejects_consumption_after_identity_change() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(5),
+            now,
+        )
+        .unwrap();
+
+        let err = permit
+            .validate_scope_and_consume(
+                &plan,
+                plan.fabric_identity.window_id,
+                &plan.target_frames.fabric,
+                &displays,
+                &windows,
+                |pid| {
+                    if pid == 5962 {
+                        (None, None)
+                    } else {
+                        b6_test_proc(pid)
+                    }
+                },
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(err, DualWindowPermitError::PlanIntegrity(_)));
+    }
+
+    #[test]
+    fn b6_permit_rejects_consumption_after_plan_change() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(5),
+            now,
+        )
+        .unwrap();
+
+        let mut modified_plan = plan.clone();
+        modified_plan.target_frames.fabric.x += 10.0;
+        let err = permit
+            .validate_scope_and_consume(
+                &modified_plan,
+                plan.fabric_identity.window_id,
+                &plan.target_frames.fabric,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DualWindowPermitError::PlanIntegrity(
+                crate::window_transaction_adapter::DualWindowPlanIntegrityError::PlanFieldTampered(
+                    "target_frames"
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn b6_permit_rejects_unauthorized_window() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(5),
+            now,
+        )
+        .unwrap();
+
+        let err = permit
+            .validate_scope_and_consume(
+                &plan,
+                99999,
+                &plan.target_frames.fabric,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DualWindowPermitError::UnauthorizedWindow { window_id: 99999 }
+        );
+    }
+
+    #[test]
+    fn b6_permit_rejects_modified_target_geometry() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(5),
+            now,
+        )
+        .unwrap();
+
+        let mut modified_target = plan.target_frames.fabric.clone();
+        modified_target.x += 50.0;
+        let err = permit
+            .validate_scope_and_consume(
+                &plan,
+                plan.fabric_identity.window_id,
+                &modified_target,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DualWindowPermitError::TargetGeometryMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn b6_ax_executor_is_disabled_by_default_and_fails_closed() {
+        use crate::window_transaction_adapter::DualWindowTransactionExecutor;
+        let (plan, _, _) = b6_test_plan_and_env();
+        let mut executor = DualWindowAxExecutor::new();
+        assert!(!executor.is_enabled());
+        assert_eq!(
+            executor.execute(&plan),
+            Err(DualWindowAxExecutorError::MutationGateDisabled)
+        );
+    }
+
+    #[test]
+    fn b6_cli_has_no_dual_window_ax_enable_flag_and_gate_stays_disabled() {
+        assert_eq!(
+            ensure_window_mutation_enabled(),
+            Err(AccessibilityError::WindowMutationDisabled)
+        );
+        let main_src = include_str!("main.rs");
+        assert!(!main_src.contains("DualWindowAxExecutor"));
+        assert!(!main_src.contains("DualWindowAxPermit"));
+    }
+
+    // --- Stage B-7: Adversarial Concurrency, Clock & Boundary Tests ---
+
+    #[test]
+    fn b7_permit_concurrent_consumption_allows_exactly_one_winner() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(10),
+            now,
+        )
+        .unwrap();
+
+        let thread_count = 8usize;
+        let barrier = std::sync::Barrier::new(thread_count);
+        let results: Vec<Result<(), DualWindowPermitError>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(thread_count);
+            for _ in 0..thread_count {
+                handles.push(s.spawn(|| {
+                    barrier.wait();
+                    permit.validate_scope_and_consume(
+                        &plan,
+                        plan.fabric_identity.window_id,
+                        &plan.target_frames.fabric,
+                        &displays,
+                        &windows,
+                        b6_test_proc,
+                        now,
+                    )
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        let already_consumed_count = results
+            .iter()
+            .filter(|r| matches!(r, Err(DualWindowPermitError::AlreadyConsumed)))
+            .count();
+        assert_eq!(ok_count, 1, "exactly one thread must win the permit");
+        assert_eq!(
+            already_consumed_count,
+            thread_count - 1,
+            "all losing threads must receive AlreadyConsumed"
+        );
+    }
+
+    #[test]
+    fn b7_permit_exact_ttl_boundary_expires_at_deadline() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_millis(500);
+
+        let permit_at_deadline = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            ttl,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            permit_at_deadline.validate_scope_and_consume(
+                &plan,
+                plan.fabric_identity.window_id,
+                &plan.target_frames.fabric,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now + ttl,
+            ),
+            Err(DualWindowPermitError::Expired)
+        );
+
+        let permit_before_deadline = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            ttl,
+            now,
+        )
+        .unwrap();
+        assert!(
+            permit_before_deadline
+                .validate_scope_and_consume(
+                    &plan,
+                    plan.fabric_identity.window_id,
+                    &plan.target_frames.fabric,
+                    &displays,
+                    &windows,
+                    b6_test_proc,
+                    now + ttl - std::time::Duration::from_nanos(1),
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn b7_permit_rejects_clock_regression_fail_closed() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let issued_at = std::time::Instant::now();
+        let regressed = issued_at
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap_or(issued_at);
+        // Only run regression assertion if platform Instant supports subtracting 10s.
+        if regressed < issued_at {
+            let permit = DualWindowAxPermit::issue(
+                &plan,
+                &displays,
+                &windows,
+                b6_test_proc,
+                std::time::Duration::from_secs(5),
+                issued_at,
+            )
+            .unwrap();
+            assert_eq!(
+                permit.validate_scope_and_consume(
+                    &plan,
+                    plan.fabric_identity.window_id,
+                    &plan.target_frames.fabric,
+                    &displays,
+                    &windows,
+                    b6_test_proc,
+                    regressed,
+                ),
+                Err(DualWindowPermitError::ClockRegression)
+            );
+        }
+    }
+
+    #[test]
+    fn b7_permit_rejects_ttl_overflow_and_zero_ttl() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+
+        let err_zero = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::ZERO,
+            now,
+        );
+        assert!(matches!(err_zero, Err(DualWindowPermitError::InvalidTtl)));
+
+        let err_overflow = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::MAX,
+            now,
+        );
+        assert!(matches!(err_overflow, Err(DualWindowPermitError::InvalidTtl)));
+    }
+
+    #[test]
+    fn b7_permit_rejects_nan_target_bounds() {
+        let (plan, displays, windows) = b6_test_plan_and_env();
+        let now = std::time::Instant::now();
+        let permit = DualWindowAxPermit::issue(
+            &plan,
+            &displays,
+            &windows,
+            b6_test_proc,
+            std::time::Duration::from_secs(5),
+            now,
+        )
+        .unwrap();
+
+        let mut nan_target = plan.target_frames.fabric.clone();
+        nan_target.x = f64::NAN;
+        let err = permit
+            .validate_scope_and_consume(
+                &plan,
+                plan.fabric_identity.window_id,
+                &nan_target,
+                &displays,
+                &windows,
+                b6_test_proc,
+                now,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DualWindowPermitError::TargetGeometryMismatch { .. }
+        ));
+    }
+
+    #[test]
+    fn b7_macos_ax_module_is_private_and_no_unpermitted_public_ax_setter() {
+        let src = include_str!("window_accessibility.rs");
+        let prod = src
+            .split("#[cfg(test)]\nmod mutation_gate_tests")
+            .next()
+            .expect("prod section");
+        assert!(prod.contains("\nmod macos {"));
+        assert!(!prod.contains("pub mod macos"));
+        assert!(!prod.contains("pub(crate) mod macos"));
     }
 }

@@ -3,8 +3,10 @@
 //! This module is pure logic. It does not call CoreGraphics or Accessibility
 //! APIs and does not perform window mutations.
 
+use crate::display_geometry::DisplayGeometry;
 use crate::window_discovery::{DiscoveredWindow, WindowBounds};
 use crate::window_dry_run::WindowDryRunReport;
+use crate::window_layout::{self, LayoutConstraints, LayoutDirection, LayoutError};
 use crate::window_peer::{PeerIdentity, ProcessStartTime};
 
 const GEOMETRY_TOLERANCE: f64 = 2.0;
@@ -584,13 +586,240 @@ mod tests {
 }
 
 /// Errors produced while adapting immutable snapshots to platform operations.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WindowAdapterError<D, S> {
     Discovery(D),
     Snapshot(SnapshotError),
+    Settle(WindowSettleError<D>),
     WindowNotFound { window_id: u32 },
     AmbiguousWindow { window_id: u32, count: usize },
     Setter(S),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowSettleConfig {
+    pub poll_interval: std::time::Duration,
+    pub timeout: std::time::Duration,
+    pub tolerance: f64,
+    pub consecutive_matching: usize,
+}
+
+impl Default for WindowSettleConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: std::time::Duration::from_millis(25),
+            timeout: std::time::Duration::from_millis(500),
+            tolerance: GEOMETRY_TOLERANCE,
+            consecutive_matching: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSettleDiagnostic {
+    pub expected: WindowBounds,
+    pub actual: Option<WindowBounds>,
+    pub original: WindowBounds,
+    pub elapsed_ms: u64,
+    pub samples: usize,
+    pub identity_verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowSettleReport {
+    pub window: DiscoveredWindow,
+    pub elapsed_ms: u64,
+    pub samples: usize,
+    pub identity_verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowSettleError<D> {
+    InvalidConfig,
+    Discovery(D),
+    AmbiguousWindow {
+        window_id: u32,
+        count: usize,
+        elapsed_ms: u64,
+        samples: usize,
+    },
+    WindowServerSettleTimeout(WindowSettleDiagnostic),
+    UnexpectedSettledGeometry(WindowSettleDiagnostic),
+    WindowIdentityChanged {
+        reason: &'static str,
+        diagnostic: WindowSettleDiagnostic,
+    },
+    WindowDisappeared(WindowSettleDiagnostic),
+    WindowServerGeometryUnstable(WindowSettleDiagnostic),
+}
+
+pub fn wait_for_window_geometry_settle<D, Discover, ProcessCheck>(
+    snapshot: &WindowSnapshot,
+    expected_bounds: &WindowBounds,
+    config: WindowSettleConfig,
+    discover: Discover,
+    check_process: ProcessCheck,
+) -> Result<WindowSettleReport, WindowSettleError<D>>
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+{
+    wait_for_window_geometry_settle_with_clock(
+        snapshot,
+        expected_bounds,
+        config,
+        discover,
+        check_process,
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
+}
+
+pub fn wait_for_window_geometry_settle_with_clock<D, Discover, ProcessCheck, Now, Sleep>(
+    snapshot: &WindowSnapshot,
+    expected_bounds: &WindowBounds,
+    config: WindowSettleConfig,
+    mut discover: Discover,
+    mut check_process: ProcessCheck,
+    mut now_fn: Now,
+    mut sleep_fn: Sleep,
+) -> Result<WindowSettleReport, WindowSettleError<D>>
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    Now: FnMut() -> std::time::Instant,
+    Sleep: FnMut(std::time::Duration),
+{
+    if config.consecutive_matching == 0
+        || !config.tolerance.is_finite()
+        || config.tolerance < 0.0
+    {
+        return Err(WindowSettleError::InvalidConfig);
+    }
+
+    let start = now_fn();
+    let deadline = start + config.timeout;
+    let mut samples = 0usize;
+    let mut consecutive_expected = 0usize;
+    let mut consecutive_same = 0usize;
+    let mut prev_bounds: Option<WindowBounds> = None;
+    let mut saw_change_between_samples = false;
+
+    loop {
+        if samples > 0 && now_fn() >= deadline {
+            break;
+        }
+
+        samples += 1;
+        let windows = discover().map_err(WindowSettleError::Discovery)?;
+        let elapsed = now_fn().saturating_duration_since(start);
+        let elapsed_ms = elapsed.as_millis() as u64;
+
+        let fresh = match find_fresh_window::<D, &'static str>(&windows, snapshot.window_id) {
+            Ok(w) => w,
+            Err(WindowAdapterError::WindowNotFound { .. }) => {
+                return Err(WindowSettleError::WindowDisappeared(
+                    WindowSettleDiagnostic {
+                        expected: expected_bounds.clone(),
+                        actual: prev_bounds,
+                        original: snapshot.original_bounds.clone(),
+                        elapsed_ms,
+                        samples,
+                        identity_verified: false,
+                    },
+                ));
+            }
+            Err(WindowAdapterError::AmbiguousWindow { window_id, count }) => {
+                return Err(WindowSettleError::AmbiguousWindow {
+                    window_id,
+                    count,
+                    elapsed_ms,
+                    samples,
+                });
+            }
+            Err(_) => unreachable!(),
+        };
+
+        let (actual_id, actual_st) = check_process(snapshot.pid);
+        if let Err(SnapshotError::IdentityChanged(reason)) =
+            snapshot.validate_identity_with_process(&fresh, actual_id.as_ref(), actual_st.as_ref())
+        {
+            return Err(WindowSettleError::WindowIdentityChanged {
+                reason,
+                diagnostic: WindowSettleDiagnostic {
+                    expected: expected_bounds.clone(),
+                    actual: Some(fresh.bounds.clone()),
+                    original: snapshot.original_bounds.clone(),
+                    elapsed_ms,
+                    samples,
+                    identity_verified: false,
+                },
+            });
+        }
+
+        if bounds_within_tolerance(&fresh.bounds, expected_bounds, config.tolerance) {
+            consecutive_expected += 1;
+        } else {
+            consecutive_expected = 0;
+        }
+
+        if let Some(prev) = &prev_bounds {
+            if bounds_within_tolerance(&fresh.bounds, prev, config.tolerance) {
+                consecutive_same += 1;
+            } else {
+                consecutive_same = 1;
+                saw_change_between_samples = true;
+            }
+        } else {
+            consecutive_same = 1;
+        }
+
+        prev_bounds = Some(fresh.bounds.clone());
+
+        if consecutive_expected >= config.consecutive_matching {
+            return Ok(WindowSettleReport {
+                window: fresh,
+                elapsed_ms,
+                samples,
+                identity_verified: true,
+            });
+        }
+
+        let now_after = now_fn();
+        if now_after >= deadline {
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(now_after);
+        sleep_fn(config.poll_interval.min(remaining));
+    }
+
+    let elapsed_ms = now_fn().saturating_duration_since(start).as_millis() as u64;
+    let actual_bounds = prev_bounds;
+    let diag = WindowSettleDiagnostic {
+        expected: expected_bounds.clone(),
+        actual: actual_bounds.clone(),
+        original: snapshot.original_bounds.clone(),
+        elapsed_ms,
+        samples,
+        identity_verified: true,
+    };
+
+    let waiting_for_original =
+        bounds_within_tolerance(expected_bounds, &snapshot.original_bounds, config.tolerance);
+    let settled_at_original = !waiting_for_original
+        && actual_bounds
+            .as_ref()
+            .is_some_and(|b| bounds_within_tolerance(b, &snapshot.original_bounds, config.tolerance))
+        && (consecutive_same >= config.consecutive_matching || !saw_change_between_samples);
+
+    if settled_at_original {
+        Err(WindowSettleError::WindowServerSettleTimeout(diag))
+    } else if consecutive_same >= config.consecutive_matching {
+        Err(WindowSettleError::UnexpectedSettledGeometry(diag))
+    } else {
+        Err(WindowSettleError::WindowServerGeometryUnstable(diag))
+    }
 }
 
 fn find_fresh_window<D, S>(
@@ -897,14 +1126,52 @@ pub struct SingleWindowAxReport {
 pub fn execute_single_window_ax<D, S, Discover, ProcessCheck, SetBounds>(
     snapshots: &[WindowSnapshot],
     rollback_after_verify: bool,
-    mut discover: Discover,
-    mut check_process: ProcessCheck,
-    mut set_bounds: SetBounds,
+    discover: Discover,
+    check_process: ProcessCheck,
+    set_bounds: SetBounds,
 ) -> Result<SingleWindowAxReport, SingleWindowAxError<D, S>>
 where
     Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
     ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
     SetBounds: FnMut(u32, &DiscoveredWindow, &WindowBounds) -> Result<(), S>,
+{
+    execute_single_window_ax_with_settle(
+        snapshots,
+        rollback_after_verify,
+        WindowSettleConfig::default(),
+        discover,
+        check_process,
+        set_bounds,
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn execute_single_window_ax_with_settle<
+    D,
+    S,
+    Discover,
+    ProcessCheck,
+    SetBounds,
+    Now,
+    Sleep,
+>(
+    snapshots: &[WindowSnapshot],
+    rollback_after_verify: bool,
+    settle_config: WindowSettleConfig,
+    mut discover: Discover,
+    mut check_process: ProcessCheck,
+    mut set_bounds: SetBounds,
+    mut now_fn: Now,
+    mut sleep_fn: Sleep,
+) -> Result<SingleWindowAxReport, SingleWindowAxError<D, S>>
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    SetBounds: FnMut(u32, &DiscoveredWindow, &WindowBounds) -> Result<(), S>,
+    Now: FnMut() -> std::time::Instant,
+    Sleep: FnMut(std::time::Duration),
 {
     if snapshots.len() != 1 {
         return Err(SingleWindowAxError::InvalidWindowCount(snapshots.len()));
@@ -932,11 +1199,14 @@ where
         if let Err(err) = set_bounds(snapshot.pid, &fresh, &snapshot.target_bounds) {
             let apply_error = WindowAdapterError::Setter(err);
             // Attempt fail-safe rollback in case setter partially mutated bounds before failing.
-            if let Err(rb_err) = attempt_single_rollback(
+            if let Err(rb_err) = attempt_single_rollback_with_settle(
                 snapshot,
+                settle_config,
                 &mut discover,
                 &mut check_process,
                 &mut set_bounds,
+                &mut now_fn,
+                &mut sleep_fn,
             ) {
                 return Err(SingleWindowAxError::RollbackFailed {
                     apply_error,
@@ -947,42 +1217,83 @@ where
         }
     }
 
-    // 4. Post-apply verification: re-discover + re-verify identity & target bounds.
-    let post_windows = match discover() {
-        Ok(w) => w,
-        Err(err) => {
-            let apply_error = WindowAdapterError::Discovery(err);
-            return Err(SingleWindowAxError::Adapter(apply_error));
-        }
-    };
-    let post_fresh = match find_fresh_window(&post_windows, snapshot.window_id) {
-        Ok(w) => w,
-        Err(err) => return Err(SingleWindowAxError::Adapter(err)),
-    };
-    let (post_id, post_st) = check_process(snapshot.pid);
-    if let Err(err) = snapshot
-        .validate_identity_with_process(&post_fresh, post_id.as_ref(), post_st.as_ref())
-        .and_then(|()| snapshot.validate_fresh(&post_fresh, WindowTransactionPhase::Target))
-    {
-        let apply_error = WindowAdapterError::Snapshot(err);
-        if let Err(rb_err) = attempt_single_rollback(
+    // 4. Post-apply verification: bounded WindowServer settle poll with full identity check.
+    let post_fresh = if is_noop {
+        let post_windows = discover()
+            .map_err(WindowAdapterError::Discovery)
+            .map_err(SingleWindowAxError::Adapter)?;
+        let post_fresh =
+            find_fresh_window(&post_windows, snapshot.window_id).map_err(SingleWindowAxError::Adapter)?;
+        let (post_id, post_st) = check_process(snapshot.pid);
+        snapshot
+            .validate_identity_with_process(&post_fresh, post_id.as_ref(), post_st.as_ref())
+            .and_then(|()| snapshot.validate_fresh(&post_fresh, WindowTransactionPhase::Target))
+            .map_err(WindowAdapterError::Snapshot)
+            .map_err(SingleWindowAxError::Adapter)?;
+        post_fresh
+    } else {
+        match wait_for_window_geometry_settle_with_clock(
             snapshot,
+            &snapshot.target_bounds,
+            settle_config,
             &mut discover,
             &mut check_process,
-            &mut set_bounds,
+            &mut now_fn,
+            &mut sleep_fn,
         ) {
-            return Err(SingleWindowAxError::RollbackFailed {
-                apply_error,
-                rollback_error: rb_err,
-            });
+            Ok(report) => report.window,
+            Err(settle_err)
+                if matches!(
+                    settle_err,
+                    WindowSettleError::WindowIdentityChanged { .. }
+                        | WindowSettleError::WindowDisappeared(_)
+                        | WindowSettleError::AmbiguousWindow { .. }
+                ) =>
+            {
+                // Identity changed or window disappeared: stop immediately, do NOT send AX commands.
+                return Err(SingleWindowAxError::Adapter(WindowAdapterError::Settle(
+                    settle_err,
+                )));
+            }
+            Err(settle_err) => {
+                let apply_error = WindowAdapterError::Settle(settle_err);
+                if let Err(rb_err) = attempt_single_rollback_with_settle(
+                    snapshot,
+                    settle_config,
+                    &mut discover,
+                    &mut check_process,
+                    &mut set_bounds,
+                    &mut now_fn,
+                    &mut sleep_fn,
+                ) {
+                    return Err(SingleWindowAxError::RollbackFailed {
+                        apply_error,
+                        rollback_error: rb_err,
+                    });
+                }
+                return Err(SingleWindowAxError::Adapter(apply_error));
+            }
         }
-        return Err(SingleWindowAxError::Adapter(apply_error));
-    }
+    };
 
     // 5. Optional verified rollback (for single-window reversible smoke testing).
     if rollback_after_verify && !is_noop {
-        attempt_single_rollback(snapshot, &mut discover, &mut check_process, &mut set_bounds)
-            .map_err(SingleWindowAxError::Adapter)?;
+        if let Err(rollback_error) = attempt_single_rollback_with_settle(
+            snapshot,
+            settle_config,
+            &mut discover,
+            &mut check_process,
+            &mut set_bounds,
+            &mut now_fn,
+            &mut sleep_fn,
+        ) {
+            return Err(SingleWindowAxError::RollbackFailed {
+                apply_error: WindowAdapterError::Snapshot(
+                    SnapshotError::GeometryDoesNotMatch(WindowTransactionPhase::Original),
+                ),
+                rollback_error,
+            });
+        }
         return Ok(SingleWindowAxReport {
             window_id: snapshot.window_id,
             pid: snapshot.pid,
@@ -1009,16 +1320,21 @@ where
     })
 }
 
-fn attempt_single_rollback<D, S, Discover, ProcessCheck, SetBounds>(
+fn attempt_single_rollback_with_settle<D, S, Discover, ProcessCheck, SetBounds, Now, Sleep>(
     snapshot: &WindowSnapshot,
+    settle_config: WindowSettleConfig,
     discover: &mut Discover,
     check_process: &mut ProcessCheck,
     set_bounds: &mut SetBounds,
+    now_fn: &mut Now,
+    sleep_fn: &mut Sleep,
 ) -> Result<(), WindowAdapterError<D, S>>
 where
     Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
     ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
     SetBounds: FnMut(u32, &DiscoveredWindow, &WindowBounds) -> Result<(), S>,
+    Now: FnMut() -> std::time::Instant,
+    Sleep: FnMut(std::time::Duration),
 {
     let windows = discover().map_err(WindowAdapterError::Discovery)?;
     let fresh = find_fresh_window(&windows, snapshot.window_id)?;
@@ -1027,27 +1343,66 @@ where
         .validate_identity_with_process(&fresh, actual_id.as_ref(), actual_st.as_ref())
         .map_err(WindowAdapterError::Snapshot)?;
 
-    match snapshot.classify_fresh(&fresh) {
-        Ok(WindowTransactionPhase::Original) => return Ok(()),
-        Ok(WindowTransactionPhase::Target)
-        | Err(SnapshotError::GeometryDoesNotMatch(_)) => {}
-        Err(err) => return Err(WindowAdapterError::Snapshot(err)),
-    }
+    // Never trust a single CGWindowList read as proof of Original: require settled Original
+    // across `consecutive_matching` samples before skipping rollback.
+    let fresh_for_restore = if bounds_within_tolerance(
+        &fresh.bounds,
+        &snapshot.original_bounds,
+        settle_config.tolerance,
+    ) {
+        match wait_for_window_geometry_settle_with_clock(
+            snapshot,
+            &snapshot.original_bounds,
+            settle_config,
+            &mut *discover,
+            &mut *check_process,
+            &mut *now_fn,
+            &mut *sleep_fn,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err)
+                if matches!(
+                    err,
+                    WindowSettleError::WindowIdentityChanged { .. }
+                        | WindowSettleError::WindowDisappeared(_)
+                        | WindowSettleError::AmbiguousWindow { .. }
+                ) =>
+            {
+                return Err(WindowAdapterError::Settle(err))
+            }
+            Err(_) => {
+                // Re-discover and re-verify full identity before issuing restricted restore.
+                let recheck_windows = discover().map_err(WindowAdapterError::Discovery)?;
+                let recheck_fresh = find_fresh_window(&recheck_windows, snapshot.window_id)?;
+                let (recheck_id, recheck_st) = check_process(snapshot.pid);
+                snapshot
+                    .validate_identity_with_process(
+                        &recheck_fresh,
+                        recheck_id.as_ref(),
+                        recheck_st.as_ref(),
+                    )
+                    .map_err(WindowAdapterError::Snapshot)?;
+                recheck_fresh
+            }
+        }
+    } else {
+        fresh
+    };
 
-    set_bounds(snapshot.pid, &fresh, &snapshot.original_bounds)
+    set_bounds(snapshot.pid, &fresh_for_restore, &snapshot.original_bounds)
         .map_err(WindowAdapterError::Setter)?;
 
-    let after_windows = discover().map_err(WindowAdapterError::Discovery)?;
-    let after_fresh = find_fresh_window(&after_windows, snapshot.window_id)?;
-    let (after_id, after_st) = check_process(snapshot.pid);
-    snapshot
-        .validate_identity_with_process(&after_fresh, after_id.as_ref(), after_st.as_ref())
-        .map_err(WindowAdapterError::Snapshot)?;
-    snapshot
-        .validate_fresh(&after_fresh, WindowTransactionPhase::Original)
-        .map_err(WindowAdapterError::Snapshot)?;
-
-    Ok(())
+    wait_for_window_geometry_settle_with_clock(
+        snapshot,
+        &snapshot.original_bounds,
+        settle_config,
+        discover,
+        check_process,
+        now_fn,
+        sleep_fn,
+    )
+    .map(|_| ())
+    .map_err(WindowAdapterError::Settle)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1221,6 +1576,1516 @@ where
         samples_taken,
         consecutive_stable,
         stable_window: latest_window,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualWindowRole {
+    FabricAuthoritative,
+    NeoForgeVisualDelegate,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowCandidate {
+    pub role: DualWindowRole,
+    pub loader: String,
+    pub expected_window_id: u32,
+    pub expected_pid: u32,
+    pub expected_identity: Option<PeerIdentity>,
+    pub expected_start_time: Option<ProcessStartTime>,
+    pub expected_owner: Option<String>,
+    pub expected_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowPreflightRequest {
+    pub fabric: DualWindowCandidate,
+    pub neoforge: DualWindowCandidate,
+    pub display_id: Option<u32>,
+    pub direction: LayoutDirection,
+    pub constraints: LayoutConstraints,
+    pub stability_config: GeometryStabilityConfig,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VerifiedWindowIdentity {
+    pub role: DualWindowRole,
+    pub loader: String,
+    pub window_id: u32,
+    pub pid: u32,
+    pub peer_identity: PeerIdentity,
+    pub start_time: ProcessStartTime,
+    pub owner_name: Option<String>,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowFrames {
+    pub fabric: WindowBounds,
+    pub neoforge: WindowBounds,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayTopologySnapshot {
+    pub target_display_id: u32,
+    pub target_display: DisplayGeometry,
+    pub displays: Vec<DisplayGeometry>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PreflightProvenance {
+    authentic: bool,
+    display_bounds: WindowBounds,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowPreflightReport {
+    pub fabric_identity: VerifiedWindowIdentity,
+    pub neoforge_identity: VerifiedWindowIdentity,
+    pub original_frames: DualWindowFrames,
+    pub proposed_frames: DualWindowFrames,
+    pub display_topology: DisplayTopologySnapshot,
+    pub identity_verified: bool,
+    pub geometry_stable: bool,
+    pub layout_valid: bool,
+    pub transaction_ready: bool,
+    preflight_provenance: PreflightProvenance,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DualWindowPreflightError<D> {
+    InvalidConfig,
+    RoleReversed,
+    DuplicateWindowId { window_id: u32 },
+    Discovery(D),
+    WindowNotFound {
+        role: DualWindowRole,
+        window_id: u32,
+    },
+    AmbiguousWindow {
+        role: DualWindowRole,
+        window_id: u32,
+        count: usize,
+    },
+    IncompleteProcessIdentity {
+        role: DualWindowRole,
+        pid: u32,
+    },
+    IdentityMismatch {
+        role: DualWindowRole,
+        reason: &'static str,
+    },
+    IdentityChangedDuringPreflight {
+        role: DualWindowRole,
+        reason: &'static str,
+    },
+    CrossedWindowIdentity {
+        reason: &'static str,
+    },
+    GeometryUnstable {
+        role: DualWindowRole,
+        window_id: u32,
+        samples_taken: usize,
+    },
+    GeometryDriftedDuringPreflight {
+        role: DualWindowRole,
+        window_id: u32,
+    },
+    DisplayTopologyInvalid(LayoutError),
+    DisplayTopologyChanged,
+    LayoutOutOfBounds {
+        role: DualWindowRole,
+        proposed: WindowBounds,
+        display_bounds: WindowBounds,
+    },
+}
+
+fn verify_candidate_window_live<D>(
+    candidate: &DualWindowCandidate,
+    windows: &[DiscoveredWindow],
+    check_process: &mut impl FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+) -> Result<(DiscoveredWindow, VerifiedWindowIdentity), DualWindowPreflightError<D>> {
+    if candidate.expected_window_id == 0 {
+        return Err(DualWindowPreflightError::WindowNotFound {
+            role: candidate.role,
+            window_id: 0,
+        });
+    }
+    if candidate.expected_pid == 0 {
+        return Err(DualWindowPreflightError::IncompleteProcessIdentity {
+            role: candidate.role,
+            pid: 0,
+        });
+    }
+
+    let mut matches = windows
+        .iter()
+        .filter(|w| w.window_id == candidate.expected_window_id);
+    let Some(first) = matches.next() else {
+        return Err(DualWindowPreflightError::WindowNotFound {
+            role: candidate.role,
+            window_id: candidate.expected_window_id,
+        });
+    };
+    let count = 1 + matches.count();
+    if count != 1 {
+        return Err(DualWindowPreflightError::AmbiguousWindow {
+            role: candidate.role,
+            window_id: candidate.expected_window_id,
+            count,
+        });
+    }
+    let fresh = first.clone();
+
+    if fresh.pid != candidate.expected_pid {
+        return Err(DualWindowPreflightError::IdentityMismatch {
+            role: candidate.role,
+            reason: "PID",
+        });
+    }
+
+    let title = fresh
+        .title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or(DualWindowPreflightError::IdentityMismatch {
+            role: candidate.role,
+            reason: "title",
+        })?
+        .to_owned();
+
+    if let Some(expected_owner) = &candidate.expected_owner {
+        if fresh.owner_name.as_ref() != Some(expected_owner) {
+            return Err(DualWindowPreflightError::IdentityMismatch {
+                role: candidate.role,
+                reason: "owner",
+            });
+        }
+    }
+    if let Some(expected_title) = &candidate.expected_title {
+        if &title != expected_title {
+            return Err(DualWindowPreflightError::IdentityMismatch {
+                role: candidate.role,
+                reason: "title",
+            });
+        }
+    }
+    if !valid_bounds(&fresh.bounds) {
+        return Err(DualWindowPreflightError::GeometryDriftedDuringPreflight {
+            role: candidate.role,
+            window_id: fresh.window_id,
+        });
+    }
+
+    let (actual_id_opt, actual_st_opt) = check_process(fresh.pid);
+    let (Some(peer_identity), Some(start_time)) = (actual_id_opt, actual_st_opt) else {
+        return Err(DualWindowPreflightError::IncompleteProcessIdentity {
+            role: candidate.role,
+            pid: fresh.pid,
+        });
+    };
+
+    if peer_identity.pid != fresh.pid {
+        return Err(DualWindowPreflightError::IdentityMismatch {
+            role: candidate.role,
+            reason: "peer pid",
+        });
+    }
+    if let Some(expected_id) = &candidate.expected_identity {
+        if &peer_identity != expected_id {
+            return Err(DualWindowPreflightError::IdentityMismatch {
+                role: candidate.role,
+                reason: "peer audit_token/pid_version",
+            });
+        }
+    }
+    if let Some(expected_st) = &candidate.expected_start_time {
+        if &start_time != expected_st {
+            return Err(DualWindowPreflightError::IdentityMismatch {
+                role: candidate.role,
+                reason: "process start_time",
+            });
+        }
+    }
+
+    let verified = VerifiedWindowIdentity {
+        role: candidate.role,
+        loader: candidate.loader.clone(),
+        window_id: fresh.window_id,
+        pid: fresh.pid,
+        peer_identity,
+        start_time,
+        owner_name: fresh.owner_name.clone(),
+        title,
+    };
+
+    Ok((fresh, verified))
+}
+
+fn ensure_identities_unchanged<D>(
+    baseline: &VerifiedWindowIdentity,
+    current_win: &DiscoveredWindow,
+    current_ver: &VerifiedWindowIdentity,
+) -> Result<(), DualWindowPreflightError<D>> {
+    if current_win.window_id != baseline.window_id {
+        return Err(DualWindowPreflightError::IdentityChangedDuringPreflight {
+            role: baseline.role,
+            reason: "window_id",
+        });
+    }
+    if current_ver.pid != baseline.pid {
+        return Err(DualWindowPreflightError::IdentityChangedDuringPreflight {
+            role: baseline.role,
+            reason: "PID",
+        });
+    }
+    if current_ver.owner_name != baseline.owner_name {
+        return Err(DualWindowPreflightError::IdentityChangedDuringPreflight {
+            role: baseline.role,
+            reason: "owner",
+        });
+    }
+    if current_ver.title != baseline.title {
+        return Err(DualWindowPreflightError::IdentityChangedDuringPreflight {
+            role: baseline.role,
+            reason: "title",
+        });
+    }
+    if current_ver.peer_identity != baseline.peer_identity {
+        return Err(DualWindowPreflightError::IdentityChangedDuringPreflight {
+            role: baseline.role,
+            reason: "peer audit_token/pid_version",
+        });
+    }
+    if current_ver.start_time != baseline.start_time {
+        return Err(DualWindowPreflightError::IdentityChangedDuringPreflight {
+            role: baseline.role,
+            reason: "process start_time",
+        });
+    }
+    Ok(())
+}
+
+fn ensure_distinct_identities<D>(
+    fabric: &VerifiedWindowIdentity,
+    neoforge: &VerifiedWindowIdentity,
+) -> Result<(), DualWindowPreflightError<D>> {
+    if fabric.window_id == neoforge.window_id {
+        return Err(DualWindowPreflightError::DuplicateWindowId {
+            window_id: fabric.window_id,
+        });
+    }
+    if fabric.pid == neoforge.pid {
+        return Err(DualWindowPreflightError::CrossedWindowIdentity {
+            reason: "fabric and neoforge share the same PID",
+        });
+    }
+    if fabric.peer_identity.audit_token == neoforge.peer_identity.audit_token {
+        return Err(DualWindowPreflightError::CrossedWindowIdentity {
+            reason: "fabric and neoforge share the same audit_token",
+        });
+    }
+    if fabric.title == neoforge.title && fabric.owner_name == neoforge.owner_name {
+        return Err(DualWindowPreflightError::CrossedWindowIdentity {
+            reason: "fabric and neoforge have indistinguishable owner/title",
+        });
+    }
+    Ok(())
+}
+
+fn bounds_contained_in_display(bounds: &WindowBounds, display: &DisplayGeometry) -> bool {
+    const EPSILON: f64 = 0.5;
+    valid_bounds(bounds)
+        && bounds.x >= display.bounds.x - EPSILON
+        && bounds.y >= display.bounds.y - EPSILON
+        && (bounds.x + bounds.width) <= (display.bounds.x + display.bounds.width) + EPSILON
+        && (bounds.y + bounds.height) <= (display.bounds.y + display.bounds.height) + EPSILON
+}
+
+/// Read-only dual-window coordination & transaction preflight.
+///
+/// Validates both Fabric (authoritative) and NeoForge (visual delegate) identities,
+/// dual-window geometry stability, display topology consistency, and layout bounds
+/// without issuing any AX or window mutations. `transaction_ready` is always `false`.
+pub fn build_dual_window_read_only_preflight<
+    D,
+    DiscoverWindows,
+    DiscoverDisplays,
+    ProcessCheck,
+>(
+    request: &DualWindowPreflightRequest,
+    discover_windows: DiscoverWindows,
+    discover_displays: DiscoverDisplays,
+    check_process: ProcessCheck,
+) -> Result<DualWindowPreflightReport, DualWindowPreflightError<D>>
+where
+    DiscoverWindows: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    DiscoverDisplays: FnMut() -> Result<Vec<DisplayGeometry>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+{
+    build_dual_window_read_only_preflight_with_clock(
+        request,
+        discover_windows,
+        discover_displays,
+        check_process,
+        std::time::Instant::now,
+        std::thread::sleep,
+    )
+}
+
+pub fn build_dual_window_read_only_preflight_with_clock<
+    D,
+    DiscoverWindows,
+    DiscoverDisplays,
+    ProcessCheck,
+    Now,
+    Sleep,
+>(
+    request: &DualWindowPreflightRequest,
+    mut discover_windows: DiscoverWindows,
+    mut discover_displays: DiscoverDisplays,
+    mut check_process: ProcessCheck,
+    mut now_fn: Now,
+    mut sleep_fn: Sleep,
+) -> Result<DualWindowPreflightReport, DualWindowPreflightError<D>>
+where
+    DiscoverWindows: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    DiscoverDisplays: FnMut() -> Result<Vec<DisplayGeometry>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    Now: FnMut() -> std::time::Instant,
+    Sleep: FnMut(std::time::Duration),
+{
+    // 1. Validate roles (Fabric = authoritative, NeoForge = visual delegate) & config.
+    if request.fabric.role != DualWindowRole::FabricAuthoritative
+        || request.neoforge.role != DualWindowRole::NeoForgeVisualDelegate
+        || request.fabric.loader.eq_ignore_ascii_case(&request.neoforge.loader)
+        || !request.fabric.loader.eq_ignore_ascii_case("fabric")
+        || !request.neoforge.loader.eq_ignore_ascii_case("neoforge")
+    {
+        return Err(DualWindowPreflightError::RoleReversed);
+    }
+    if request.fabric.expected_window_id == request.neoforge.expected_window_id {
+        return Err(DualWindowPreflightError::DuplicateWindowId {
+            window_id: request.fabric.expected_window_id,
+        });
+    }
+    let cfg = request.stability_config;
+    if cfg.required_consecutive == 0 || !cfg.tolerance.is_finite() || cfg.tolerance < 0.0 {
+        return Err(DualWindowPreflightError::InvalidConfig);
+    }
+
+    // 2. Initial display topology & layout plan validation.
+    let initial_displays = discover_displays().map_err(DualWindowPreflightError::Discovery)?;
+    let layout_plan = match request.display_id {
+        Some(display_id) => window_layout::plan_on_display_id(
+            &initial_displays,
+            display_id,
+            2,
+            request.direction,
+            request.constraints,
+        ),
+        None => window_layout::plan_on_main_display(
+            &initial_displays,
+            2,
+            request.direction,
+            request.constraints,
+        ),
+    }
+    .map_err(DualWindowPreflightError::DisplayTopologyInvalid)?;
+
+    let target_display = initial_displays
+        .iter()
+        .find(|d| d.display_id == layout_plan.display_id)
+        .cloned()
+        .ok_or(DualWindowPreflightError::DisplayTopologyInvalid(
+            LayoutError::DisplayNotFound(layout_plan.display_id),
+        ))?;
+
+    let display_bounds = target_display.bounds.clone();
+    let proposed_fabric = layout_plan.placements[0].bounds.clone();
+    let proposed_neoforge = layout_plan.placements[1].bounds.clone();
+    if !bounds_contained_in_display(&proposed_fabric, &target_display) {
+        return Err(DualWindowPreflightError::LayoutOutOfBounds {
+            role: DualWindowRole::FabricAuthoritative,
+            proposed: proposed_fabric,
+            display_bounds,
+        });
+    }
+    if !bounds_contained_in_display(&proposed_neoforge, &target_display) {
+        return Err(DualWindowPreflightError::LayoutOutOfBounds {
+            role: DualWindowRole::NeoForgeVisualDelegate,
+            proposed: proposed_neoforge,
+            display_bounds,
+        });
+    }
+
+    // 3. Initial live discovery + full identity check for both windows.
+    let initial_windows = discover_windows().map_err(DualWindowPreflightError::Discovery)?;
+    let (mut latest_fabric_win, fabric_baseline) =
+        verify_candidate_window_live(&request.fabric, &initial_windows, &mut check_process)?;
+    let (mut latest_neoforge_win, neoforge_baseline) =
+        verify_candidate_window_live(&request.neoforge, &initial_windows, &mut check_process)?;
+    ensure_distinct_identities(&fabric_baseline, &neoforge_baseline)?;
+
+    // 4. Synchronized dual-window geometry stability & identity continuity loop.
+    let start = now_fn();
+    let deadline = start + cfg.timeout;
+    let mut fabric_anchor = latest_fabric_win.bounds.clone();
+    let mut neoforge_anchor = latest_neoforge_win.bounds.clone();
+    let mut fabric_consecutive = 1usize;
+    let mut neoforge_consecutive = 1usize;
+    let mut samples_taken = 1usize;
+
+    while fabric_consecutive < cfg.required_consecutive
+        || neoforge_consecutive < cfg.required_consecutive
+    {
+        let now = now_fn();
+        if now >= deadline {
+            let failing_role = if fabric_consecutive < cfg.required_consecutive {
+                DualWindowRole::FabricAuthoritative
+            } else {
+                DualWindowRole::NeoForgeVisualDelegate
+            };
+            let failing_id = match failing_role {
+                DualWindowRole::FabricAuthoritative => fabric_baseline.window_id,
+                DualWindowRole::NeoForgeVisualDelegate => neoforge_baseline.window_id,
+            };
+            return Err(DualWindowPreflightError::GeometryUnstable {
+                role: failing_role,
+                window_id: failing_id,
+                samples_taken,
+            });
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        sleep_fn(cfg.sample_interval.min(remaining));
+
+        let cur_displays = discover_displays().map_err(DualWindowPreflightError::Discovery)?;
+        if cur_displays != initial_displays {
+            return Err(DualWindowPreflightError::DisplayTopologyChanged);
+        }
+
+        let cur_windows = discover_windows().map_err(DualWindowPreflightError::Discovery)?;
+        let (cur_fabric_win, cur_fabric_ver) =
+            verify_candidate_window_live(&request.fabric, &cur_windows, &mut check_process)
+                .map_err(|err| match err {
+                    DualWindowPreflightError::IdentityMismatch { role, reason } => {
+                        DualWindowPreflightError::IdentityChangedDuringPreflight { role, reason }
+                    }
+                    other => other,
+                })?;
+        let (cur_neoforge_win, cur_neoforge_ver) =
+            verify_candidate_window_live(&request.neoforge, &cur_windows, &mut check_process)
+                .map_err(|err| match err {
+                    DualWindowPreflightError::IdentityMismatch { role, reason } => {
+                        DualWindowPreflightError::IdentityChangedDuringPreflight { role, reason }
+                    }
+                    other => other,
+                })?;
+
+        ensure_identities_unchanged(&fabric_baseline, &cur_fabric_win, &cur_fabric_ver)?;
+        ensure_identities_unchanged(&neoforge_baseline, &cur_neoforge_win, &cur_neoforge_ver)?;
+        ensure_distinct_identities(&cur_fabric_ver, &cur_neoforge_ver)?;
+
+        samples_taken += 1;
+        if bounds_within_tolerance(&cur_fabric_win.bounds, &fabric_anchor, cfg.tolerance) {
+            fabric_consecutive += 1;
+        } else {
+            fabric_consecutive = 1;
+            fabric_anchor = cur_fabric_win.bounds.clone();
+        }
+        if bounds_within_tolerance(&cur_neoforge_win.bounds, &neoforge_anchor, cfg.tolerance) {
+            neoforge_consecutive += 1;
+        } else {
+            neoforge_consecutive = 1;
+            neoforge_anchor = cur_neoforge_win.bounds.clone();
+        }
+
+        latest_fabric_win = cur_fabric_win;
+        latest_neoforge_win = cur_neoforge_win;
+    }
+
+    // 5. Final display topology + window geometry consistency check (no drift after stabilization).
+    let final_displays = discover_displays().map_err(DualWindowPreflightError::Discovery)?;
+    if final_displays != initial_displays {
+        return Err(DualWindowPreflightError::DisplayTopologyChanged);
+    }
+
+    let target_display_bounds = target_display.bounds.clone();
+    Ok(DualWindowPreflightReport {
+        fabric_identity: fabric_baseline,
+        neoforge_identity: neoforge_baseline,
+        original_frames: DualWindowFrames {
+            fabric: latest_fabric_win.bounds,
+            neoforge: latest_neoforge_win.bounds,
+        },
+        proposed_frames: DualWindowFrames {
+            fabric: proposed_fabric,
+            neoforge: proposed_neoforge,
+        },
+        display_topology: DisplayTopologySnapshot {
+            target_display_id: layout_plan.display_id,
+            target_display,
+            displays: final_displays,
+        },
+        identity_verified: true,
+        geometry_stable: true,
+        layout_valid: true,
+        transaction_ready: false,
+        preflight_provenance: PreflightProvenance {
+            authentic: true,
+            display_bounds: target_display_bounds,
+        },
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualWindowTransactionState {
+    Planned,
+    Applying,
+    Verifying,
+    RollingBack,
+    /// Simulated commit only — never grants real OS/AX execution authority.
+    Committed,
+    RolledBack,
+    RollbackIncomplete,
+    Aborted,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowTransactionStep {
+    pub role: DualWindowRole,
+    pub loader: String,
+    pub window_id: u32,
+    pub pid: u32,
+    pub peer_identity: PeerIdentity,
+    pub start_time: ProcessStartTime,
+    pub owner_name: Option<String>,
+    pub title: String,
+    pub from_bounds: WindowBounds,
+    pub to_bounds: WindowBounds,
+}
+
+/// Unforgeable seal binding a `DualWindowTransactionPlan` to its originating
+/// `DualWindowPreflightReport`, both identities, original/target bounds, and display bounds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowPlanSeal {
+    provenance_authentic: bool,
+    fabric_identity: VerifiedWindowIdentity,
+    neoforge_identity: VerifiedWindowIdentity,
+    original_frames: DualWindowFrames,
+    target_frames: DualWindowFrames,
+    display_geometry: DisplayGeometry,
+    transaction_ready_at_seal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DualWindowPlanIntegrity {
+    Valid,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DualWindowPlanIntegrityError {
+    ForgedPreflightProvenance,
+    ForgedTransactionReady,
+    PlanFieldTampered(&'static str),
+    RoleSwapped,
+    DuplicateWindowId { window_id: u32 },
+    DuplicatePid { pid: u32 },
+    CrossedAuditToken,
+    TargetOutOfDisplayBounds {
+        role: DualWindowRole,
+        target: WindowBounds,
+        display_bounds: WindowBounds,
+    },
+    DisplayTopologyMismatch,
+    PreflightExpired {
+        role: DualWindowRole,
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowTransactionPlan {
+    pub preflight_verified: bool,
+    pub fabric_identity: VerifiedWindowIdentity,
+    pub neoforge_identity: VerifiedWindowIdentity,
+    pub original_frames: DualWindowFrames,
+    pub target_frames: DualWindowFrames,
+    pub display_topology: DisplayTopologySnapshot,
+    pub apply_steps: Vec<DualWindowTransactionStep>,
+    pub rollback_steps: Vec<DualWindowTransactionStep>,
+    pub state: DualWindowTransactionState,
+    pub failure_policy: &'static str,
+    pub transaction_ready: bool,
+    seal: DualWindowPlanSeal,
+}
+
+impl DualWindowTransactionPlan {
+    pub fn seal(&self) -> &DualWindowPlanSeal {
+        &self.seal
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DualWindowPlanError {
+    PreflightNotVerified(&'static str),
+    ForgedTransactionReady,
+    RoleMismatch,
+    CrossedOrDuplicateIdentity(&'static str),
+    InvalidGeometry(&'static str),
+}
+
+fn make_tx_step(
+    id: &VerifiedWindowIdentity,
+    from_bounds: WindowBounds,
+    to_bounds: WindowBounds,
+) -> DualWindowTransactionStep {
+    DualWindowTransactionStep {
+        role: id.role,
+        loader: id.loader.clone(),
+        window_id: id.window_id,
+        pid: id.pid,
+        peer_identity: id.peer_identity.clone(),
+        start_time: id.start_time.clone(),
+        owner_name: id.owner_name.clone(),
+        title: id.title.clone(),
+        from_bounds,
+        to_bounds,
+    }
+}
+
+/// Builds a pure-data dual-window transaction plan from a verified B-4 preflight report.
+/// `transaction_ready` is always `false`.
+pub fn build_dual_window_transaction_plan(
+    preflight: &DualWindowPreflightReport,
+) -> Result<DualWindowTransactionPlan, DualWindowPlanError> {
+    if !preflight.preflight_provenance.authentic {
+        return Err(DualWindowPlanError::PreflightNotVerified(
+            "forged preflight provenance",
+        ));
+    }
+    if preflight.transaction_ready {
+        return Err(DualWindowPlanError::ForgedTransactionReady);
+    }
+    if !preflight.identity_verified {
+        return Err(DualWindowPlanError::PreflightNotVerified("identity_verified=false"));
+    }
+    if !preflight.geometry_stable {
+        return Err(DualWindowPlanError::PreflightNotVerified("geometry_stable=false"));
+    }
+    if !preflight.layout_valid {
+        return Err(DualWindowPlanError::PreflightNotVerified("layout_valid=false"));
+    }
+    if preflight.fabric_identity.role != DualWindowRole::FabricAuthoritative
+        || preflight.neoforge_identity.role != DualWindowRole::NeoForgeVisualDelegate
+    {
+        return Err(DualWindowPlanError::RoleMismatch);
+    }
+    if let Err(DualWindowPreflightError::DuplicateWindowId { .. })
+    | Err(DualWindowPreflightError::CrossedWindowIdentity { .. }) =
+        ensure_distinct_identities::<&'static str>(
+            &preflight.fabric_identity,
+            &preflight.neoforge_identity,
+        )
+    {
+        return Err(DualWindowPlanError::CrossedOrDuplicateIdentity(
+            "fabric and neoforge identities are not distinct",
+        ));
+    }
+    if !valid_bounds(&preflight.original_frames.fabric)
+        || !valid_bounds(&preflight.original_frames.neoforge)
+        || !valid_bounds(&preflight.proposed_frames.fabric)
+        || !valid_bounds(&preflight.proposed_frames.neoforge)
+    {
+        return Err(DualWindowPlanError::InvalidGeometry(
+            "invalid original or proposed bounds",
+        ));
+    }
+
+    let apply_steps = vec![
+        make_tx_step(
+            &preflight.fabric_identity,
+            preflight.original_frames.fabric.clone(),
+            preflight.proposed_frames.fabric.clone(),
+        ),
+        make_tx_step(
+            &preflight.neoforge_identity,
+            preflight.original_frames.neoforge.clone(),
+            preflight.proposed_frames.neoforge.clone(),
+        ),
+    ];
+
+    let rollback_steps = vec![
+        make_tx_step(
+            &preflight.neoforge_identity,
+            preflight.proposed_frames.neoforge.clone(),
+            preflight.original_frames.neoforge.clone(),
+        ),
+        make_tx_step(
+            &preflight.fabric_identity,
+            preflight.proposed_frames.fabric.clone(),
+            preflight.original_frames.fabric.clone(),
+        ),
+    ];
+
+    let seal = DualWindowPlanSeal {
+        provenance_authentic: preflight.preflight_provenance.authentic,
+        fabric_identity: preflight.fabric_identity.clone(),
+        neoforge_identity: preflight.neoforge_identity.clone(),
+        original_frames: preflight.original_frames.clone(),
+        target_frames: preflight.proposed_frames.clone(),
+        display_geometry: preflight.display_topology.target_display.clone(),
+        transaction_ready_at_seal: false,
+    };
+
+    Ok(DualWindowTransactionPlan {
+        preflight_verified: true,
+        fabric_identity: preflight.fabric_identity.clone(),
+        neoforge_identity: preflight.neoforge_identity.clone(),
+        original_frames: preflight.original_frames.clone(),
+        target_frames: preflight.proposed_frames.clone(),
+        display_topology: preflight.display_topology.clone(),
+        apply_steps,
+        rollback_steps,
+        state: DualWindowTransactionState::Planned,
+        failure_policy: "fail_closed_reverse_rollback_memory_only",
+        transaction_ready: false,
+        seal,
+    })
+}
+
+/// Validates plan seal, field immutability, role ordering, display containment,
+/// and live window/process freshness to reject tampered or expired plans.
+pub fn validate_dual_window_plan_integrity(
+    plan: &DualWindowTransactionPlan,
+    current_displays: &[DisplayGeometry],
+    current_windows: &[DiscoveredWindow],
+    mut check_process: impl FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+) -> Result<DualWindowPlanIntegrity, DualWindowPlanIntegrityError> {
+    if !plan.seal.provenance_authentic {
+        return Err(DualWindowPlanIntegrityError::ForgedPreflightProvenance);
+    }
+    if plan.transaction_ready || plan.seal.transaction_ready_at_seal {
+        return Err(DualWindowPlanIntegrityError::ForgedTransactionReady);
+    }
+    if !plan.preflight_verified {
+        return Err(DualWindowPlanIntegrityError::PlanFieldTampered(
+            "preflight_verified=false",
+        ));
+    }
+    if plan.fabric_identity != plan.seal.fabric_identity {
+        return Err(DualWindowPlanIntegrityError::PlanFieldTampered(
+            "fabric_identity",
+        ));
+    }
+    if plan.neoforge_identity != plan.seal.neoforge_identity {
+        return Err(DualWindowPlanIntegrityError::PlanFieldTampered(
+            "neoforge_identity",
+        ));
+    }
+    if plan.original_frames != plan.seal.original_frames {
+        return Err(DualWindowPlanIntegrityError::PlanFieldTampered(
+            "original_frames",
+        ));
+    }
+    if plan.target_frames != plan.seal.target_frames {
+        return Err(DualWindowPlanIntegrityError::PlanFieldTampered(
+            "target_frames",
+        ));
+    }
+    if plan.fabric_identity.role != DualWindowRole::FabricAuthoritative
+        || plan.neoforge_identity.role != DualWindowRole::NeoForgeVisualDelegate
+        || !plan.fabric_identity.loader.eq_ignore_ascii_case("fabric")
+        || !plan.neoforge_identity.loader.eq_ignore_ascii_case("neoforge")
+    {
+        return Err(DualWindowPlanIntegrityError::RoleSwapped);
+    }
+    if plan.fabric_identity.window_id == plan.neoforge_identity.window_id {
+        return Err(DualWindowPlanIntegrityError::DuplicateWindowId {
+            window_id: plan.fabric_identity.window_id,
+        });
+    }
+    if plan.fabric_identity.pid == plan.neoforge_identity.pid {
+        return Err(DualWindowPlanIntegrityError::DuplicatePid {
+            pid: plan.fabric_identity.pid,
+        });
+    }
+    if plan.fabric_identity.peer_identity.audit_token
+        == plan.neoforge_identity.peer_identity.audit_token
+    {
+        return Err(DualWindowPlanIntegrityError::CrossedAuditToken);
+    }
+
+    if plan.apply_steps.len() != 2
+        || plan.rollback_steps.len() != 2
+        || plan.apply_steps[0].role != DualWindowRole::FabricAuthoritative
+        || plan.apply_steps[1].role != DualWindowRole::NeoForgeVisualDelegate
+        || plan.rollback_steps[0].role != DualWindowRole::NeoForgeVisualDelegate
+        || plan.rollback_steps[1].role != DualWindowRole::FabricAuthoritative
+        || plan.apply_steps[0].to_bounds != plan.target_frames.fabric
+        || plan.apply_steps[1].to_bounds != plan.target_frames.neoforge
+        || plan.apply_steps[0].from_bounds != plan.original_frames.fabric
+        || plan.apply_steps[1].from_bounds != plan.original_frames.neoforge
+    {
+        return Err(DualWindowPlanIntegrityError::PlanFieldTampered(
+            "apply/rollback steps",
+        ));
+    }
+
+    let live_display = current_displays
+        .iter()
+        .find(|d| d.display_id == plan.seal.display_geometry.display_id)
+        .ok_or(DualWindowPlanIntegrityError::DisplayTopologyMismatch)?;
+    if live_display != &plan.seal.display_geometry {
+        return Err(DualWindowPlanIntegrityError::DisplayTopologyMismatch);
+    }
+    if !bounds_contained_in_display(&plan.target_frames.fabric, live_display) {
+        return Err(DualWindowPlanIntegrityError::TargetOutOfDisplayBounds {
+            role: DualWindowRole::FabricAuthoritative,
+            target: plan.target_frames.fabric.clone(),
+            display_bounds: live_display.bounds.clone(),
+        });
+    }
+    if !bounds_contained_in_display(&plan.target_frames.neoforge, live_display) {
+        return Err(DualWindowPlanIntegrityError::TargetOutOfDisplayBounds {
+            role: DualWindowRole::NeoForgeVisualDelegate,
+            target: plan.target_frames.neoforge.clone(),
+            display_bounds: live_display.bounds.clone(),
+        });
+    }
+
+    for (id, expected_orig) in [
+        (&plan.fabric_identity, &plan.original_frames.fabric),
+        (&plan.neoforge_identity, &plan.original_frames.neoforge),
+    ] {
+        let mut matches = current_windows.iter().filter(|w| w.window_id == id.window_id);
+        let Some(win) = matches.next() else {
+            return Err(DualWindowPlanIntegrityError::PreflightExpired {
+                role: id.role,
+                reason: "window_id missing",
+            });
+        };
+        if matches.next().is_some() {
+            return Err(DualWindowPlanIntegrityError::PreflightExpired {
+                role: id.role,
+                reason: "duplicate window_id",
+            });
+        }
+        if win.pid != id.pid
+            || win.owner_name != id.owner_name
+            || win.title.as_deref() != Some(id.title.as_str())
+        {
+            return Err(DualWindowPlanIntegrityError::PreflightExpired {
+                role: id.role,
+                reason: "window identity changed",
+            });
+        }
+        let (peer_opt, st_opt) = check_process(id.pid);
+        let (Some(peer), Some(st)) = (peer_opt, st_opt) else {
+            return Err(DualWindowPlanIntegrityError::PreflightExpired {
+                role: id.role,
+                reason: "process exited or identity unavailable",
+            });
+        };
+        if peer != id.peer_identity || st != id.start_time {
+            return Err(DualWindowPlanIntegrityError::PreflightExpired {
+                role: id.role,
+                reason: "process audit_token/pid_version/start_time changed",
+            });
+        }
+        if !bounds_within_tolerance(&win.bounds, expected_orig, GEOMETRY_TOLERANCE) {
+            return Err(DualWindowPlanIntegrityError::PreflightExpired {
+                role: id.role,
+                reason: "original bounds drifted",
+            });
+        }
+    }
+
+    Ok(DualWindowPlanIntegrity::Valid)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualWindowIdentityCheckpoint {
+    PostPreflight,
+    PrePermit,
+    PreFabricApply,
+    PostFabricVerify,
+    PreNeoForgeApply,
+    PostNeoForgeVerify,
+    FinalDualVerify,
+    PreRollback { role: DualWindowRole },
+    PostRollback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DualWindowIdentityError {
+    WindowDisappeared {
+        checkpoint: DualWindowIdentityCheckpoint,
+        role: DualWindowRole,
+        window_id: u32,
+    },
+    ProcessExited {
+        checkpoint: DualWindowIdentityCheckpoint,
+        role: DualWindowRole,
+        pid: u32,
+    },
+    IdentityChanged {
+        checkpoint: DualWindowIdentityCheckpoint,
+        role: DualWindowRole,
+        reason: &'static str,
+    },
+    DisplayTopologyChanged {
+        checkpoint: DualWindowIdentityCheckpoint,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowIdentityValidator {
+    fabric_identity: VerifiedWindowIdentity,
+    neoforge_identity: VerifiedWindowIdentity,
+    expected_displays: Vec<DisplayGeometry>,
+}
+
+impl DualWindowIdentityValidator {
+    pub fn from_plan(plan: &DualWindowTransactionPlan) -> Self {
+        Self {
+            fabric_identity: plan.fabric_identity.clone(),
+            neoforge_identity: plan.neoforge_identity.clone(),
+            expected_displays: plan.display_topology.displays.clone(),
+        }
+    }
+
+    fn validate_single_identity(
+        checkpoint: DualWindowIdentityCheckpoint,
+        expected: &VerifiedWindowIdentity,
+        windows: &[DiscoveredWindow],
+        check_process: &mut impl FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    ) -> Result<(), DualWindowIdentityError> {
+        let mut matches = windows.iter().filter(|w| w.window_id == expected.window_id);
+        let Some(win) = matches.next() else {
+            return Err(DualWindowIdentityError::WindowDisappeared {
+                checkpoint,
+                role: expected.role,
+                window_id: expected.window_id,
+            });
+        };
+        if matches.next().is_some() {
+            return Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint,
+                role: expected.role,
+                reason: "duplicate window_id",
+            });
+        }
+        if win.pid != expected.pid {
+            return Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint,
+                role: expected.role,
+                reason: "PID",
+            });
+        }
+        if win.owner_name != expected.owner_name {
+            return Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint,
+                role: expected.role,
+                reason: "owner",
+            });
+        }
+        if win.title.as_deref() != Some(expected.title.as_str()) {
+            return Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint,
+                role: expected.role,
+                reason: "title",
+            });
+        }
+
+        let (peer_opt, st_opt) = check_process(expected.pid);
+        let (Some(peer), Some(st)) = (peer_opt, st_opt) else {
+            return Err(DualWindowIdentityError::ProcessExited {
+                checkpoint,
+                role: expected.role,
+                pid: expected.pid,
+            });
+        };
+        if peer.pid_version != expected.peer_identity.pid_version {
+            return Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint,
+                role: expected.role,
+                reason: "pid_version",
+            });
+        }
+        if peer.audit_token != expected.peer_identity.audit_token {
+            return Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint,
+                role: expected.role,
+                reason: "audit_token",
+            });
+        }
+        if st != expected.start_time {
+            return Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint,
+                role: expected.role,
+                reason: "process start_time",
+            });
+        }
+        Ok(())
+    }
+
+    /// Re-verifies window & process identity continuity at the specified checkpoint.
+    ///
+    /// Note: macOS window discovery/process checks and AX calls are not atomic at the
+    /// WindowServer level; repeated checkpoints minimize but cannot eliminate TOCTOU risk.
+    pub fn validate_checkpoint(
+        &self,
+        checkpoint: DualWindowIdentityCheckpoint,
+        windows: &[DiscoveredWindow],
+        displays: &[DisplayGeometry],
+        mut check_process: impl FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    ) -> Result<(), DualWindowIdentityError> {
+        if displays != self.expected_displays.as_slice() {
+            return Err(DualWindowIdentityError::DisplayTopologyChanged { checkpoint });
+        }
+
+        match checkpoint {
+            DualWindowIdentityCheckpoint::PreFabricApply
+            | DualWindowIdentityCheckpoint::PostFabricVerify
+            | DualWindowIdentityCheckpoint::PreRollback {
+                role: DualWindowRole::FabricAuthoritative,
+            } => Self::validate_single_identity(
+                checkpoint,
+                &self.fabric_identity,
+                windows,
+                &mut check_process,
+            ),
+            DualWindowIdentityCheckpoint::PreNeoForgeApply
+            | DualWindowIdentityCheckpoint::PostNeoForgeVerify
+            | DualWindowIdentityCheckpoint::PreRollback {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+            } => Self::validate_single_identity(
+                checkpoint,
+                &self.neoforge_identity,
+                windows,
+                &mut check_process,
+            ),
+            DualWindowIdentityCheckpoint::PostPreflight
+            | DualWindowIdentityCheckpoint::PrePermit
+            | DualWindowIdentityCheckpoint::FinalDualVerify
+            | DualWindowIdentityCheckpoint::PostRollback => {
+                Self::validate_single_identity(
+                    checkpoint,
+                    &self.fabric_identity,
+                    windows,
+                    &mut check_process,
+                )?;
+                Self::validate_single_identity(
+                    checkpoint,
+                    &self.neoforge_identity,
+                    windows,
+                    &mut check_process,
+                )
+            }
+        }
+    }
+}
+
+pub type DualWindowTransactionReport = DualWindowSimulationReport;
+
+pub trait DualWindowTransactionExecutor {
+    type Error;
+    fn execute(
+        &mut self,
+        plan: &DualWindowTransactionPlan,
+    ) -> Result<DualWindowTransactionReport, Self::Error>;
+}
+
+/// Pure in-memory dual-window transaction executor (B6-4).
+/// Never touches macOS AX, CoreGraphics, or any real window.
+pub struct DualWindowMemorySimulator {
+    pub current_windows: Vec<DiscoveredWindow>,
+    pub current_processes: Vec<(u32, PeerIdentity, ProcessStartTime)>,
+    pub fault: DualWindowFault,
+}
+
+impl DualWindowTransactionExecutor for DualWindowMemorySimulator {
+    type Error = DualWindowSimulationError;
+
+    fn execute(
+        &mut self,
+        plan: &DualWindowTransactionPlan,
+    ) -> Result<DualWindowTransactionReport, Self::Error> {
+        simulate_dual_window_transaction(
+            plan,
+            &self.current_windows,
+            &self.current_processes,
+            self.fault.clone(),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DualWindowFault {
+    None,
+    FabricApplyFail,
+    FabricVerifyFail,
+    NeoForgeApplyFail,
+    NeoForgeVerifyFail,
+    NeoForgePartialMutate(WindowBounds),
+    FabricRollbackFail,
+    NeoForgeRollbackFail,
+    BothRollbackFail,
+    IdentityChangedDuringRollback { role: DualWindowRole },
+    OriginalVerifyFailAfterRollback { role: DualWindowRole },
+    InconsistentFinalState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DualWindowSimulationStage {
+    PreflightRevalidation,
+    FabricApply,
+    FabricVerify,
+    NeoForgeApply,
+    NeoForgeVerify,
+    DualVerify,
+    NeoForgeRollback,
+    NeoForgeRollbackVerify,
+    FabricRollback,
+    FabricRollbackVerify,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulatedStepOutcome {
+    pub role: DualWindowRole,
+    pub window_id: u32,
+    pub stage: DualWindowSimulationStage,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualWindowSimulationReport {
+    pub state: DualWindowTransactionState,
+    pub transaction_ready: bool,
+    pub applied_roles: Vec<DualWindowRole>,
+    pub rolled_back_roles: Vec<DualWindowRole>,
+    pub rollback_failures: Vec<SimulatedStepOutcome>,
+    pub final_frames: DualWindowFrames,
+    pub failure_stage: Option<DualWindowSimulationStage>,
+    pub failure_reason: Option<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DualWindowSimulationError {
+    InvalidPlan(&'static str),
+    PreflightExpired {
+        role: DualWindowRole,
+        reason: &'static str,
+    },
+}
+
+fn validate_plan_against_memory(
+    id: &VerifiedWindowIdentity,
+    expected_bounds: &WindowBounds,
+    current_windows: &[DiscoveredWindow],
+    current_processes: &[(u32, PeerIdentity, ProcessStartTime)],
+) -> Result<DiscoveredWindow, DualWindowSimulationError> {
+    let mut matches = current_windows.iter().filter(|w| w.window_id == id.window_id);
+    let Some(win) = matches.next() else {
+        return Err(DualWindowSimulationError::PreflightExpired {
+            role: id.role,
+            reason: "window_id missing",
+        });
+    };
+    if matches.next().is_some() {
+        return Err(DualWindowSimulationError::PreflightExpired {
+            role: id.role,
+            reason: "duplicate window_id",
+        });
+    }
+    if win.pid != id.pid || win.owner_name != id.owner_name || win.title.as_deref() != Some(id.title.as_str()) {
+        return Err(DualWindowSimulationError::PreflightExpired {
+            role: id.role,
+            reason: "window identity changed",
+        });
+    }
+    let Some((_, peer_id, start_time)) = current_processes.iter().find(|(p, _, _)| *p == id.pid) else {
+        return Err(DualWindowSimulationError::PreflightExpired {
+            role: id.role,
+            reason: "process identity missing",
+        });
+    };
+    if peer_id != &id.peer_identity || start_time != &id.start_time {
+        return Err(DualWindowSimulationError::PreflightExpired {
+            role: id.role,
+            reason: "process identity/start_time changed",
+        });
+    }
+    if !bounds_within_tolerance(&win.bounds, expected_bounds, GEOMETRY_TOLERANCE) {
+        return Err(DualWindowSimulationError::PreflightExpired {
+            role: id.role,
+            reason: "original geometry drifted",
+        });
+    }
+    Ok(win.clone())
+}
+
+/// Pure in-memory dual-window transaction simulator with fault injection and reverse rollback.
+/// Never calls macOS AX, CoreGraphics, or any real window mutation API. `transaction_ready` is always `false`.
+pub fn simulate_dual_window_transaction(
+    plan: &DualWindowTransactionPlan,
+    current_windows: &[DiscoveredWindow],
+    current_processes: &[(u32, PeerIdentity, ProcessStartTime)],
+    fault: DualWindowFault,
+) -> Result<DualWindowSimulationReport, DualWindowSimulationError> {
+    if plan.transaction_ready || !plan.preflight_verified || plan.state != DualWindowTransactionState::Planned {
+        return Err(DualWindowSimulationError::InvalidPlan(
+            "plan must be Planned, preflight_verified=true, and transaction_ready=false",
+        ));
+    }
+    if plan.apply_steps.len() != 2 || plan.rollback_steps.len() != 2 {
+        return Err(DualWindowSimulationError::InvalidPlan(
+            "plan must contain exactly 2 apply steps and 2 rollback steps",
+        ));
+    }
+
+    let mut sim_fabric = validate_plan_against_memory(
+        &plan.fabric_identity,
+        &plan.original_frames.fabric,
+        current_windows,
+        current_processes,
+    )?;
+    let mut sim_neoforge = validate_plan_against_memory(
+        &plan.neoforge_identity,
+        &plan.original_frames.neoforge,
+        current_windows,
+        current_processes,
+    )?;
+
+    let mut applied_roles: Vec<DualWindowRole> = Vec::new();
+    let mut neoforge_partially_mutated = false;
+    let mut failure: Option<(DualWindowSimulationStage, String)> = None;
+
+    // 1. Apply Fabric (simulated)
+    if matches!(fault, DualWindowFault::FabricApplyFail) {
+        failure = Some((
+            DualWindowSimulationStage::FabricApply,
+            "simulated Fabric apply failure".to_owned(),
+        ));
+    } else {
+        sim_fabric.bounds = plan.target_frames.fabric.clone();
+        applied_roles.push(DualWindowRole::FabricAuthoritative);
+
+        // 2. Verify Fabric target
+        if matches!(fault, DualWindowFault::FabricVerifyFail) {
+            failure = Some((
+                DualWindowSimulationStage::FabricVerify,
+                "simulated Fabric target verify failure".to_owned(),
+            ));
+        }
+    }
+
+    // 3. Apply NeoForge (simulated) if Fabric succeeded
+    if failure.is_none() {
+        match &fault {
+            DualWindowFault::NeoForgeApplyFail => {
+                failure = Some((
+                    DualWindowSimulationStage::NeoForgeApply,
+                    "simulated NeoForge apply failure".to_owned(),
+                ));
+            }
+            DualWindowFault::NeoForgePartialMutate(partial_bounds) => {
+                sim_neoforge.bounds = partial_bounds.clone();
+                neoforge_partially_mutated = true;
+                failure = Some((
+                    DualWindowSimulationStage::NeoForgeApply,
+                    "simulated NeoForge partial mutation failure".to_owned(),
+                ));
+            }
+            _ => {
+                sim_neoforge.bounds = plan.target_frames.neoforge.clone();
+                applied_roles.push(DualWindowRole::NeoForgeVisualDelegate);
+
+                // 4. Verify NeoForge target
+                if matches!(fault, DualWindowFault::NeoForgeVerifyFail) {
+                    failure = Some((
+                        DualWindowSimulationStage::NeoForgeVerify,
+                        "simulated NeoForge target verify failure".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    // 5. Verify both windows together (DualVerify)
+    if failure.is_none() {
+        let inconsistent = matches!(fault, DualWindowFault::InconsistentFinalState)
+            || !bounds_within_tolerance(
+                &sim_fabric.bounds,
+                &plan.target_frames.fabric,
+                GEOMETRY_TOLERANCE,
+            )
+            || !bounds_within_tolerance(
+                &sim_neoforge.bounds,
+                &plan.target_frames.neoforge,
+                GEOMETRY_TOLERANCE,
+            );
+        if inconsistent {
+            failure = Some((
+                DualWindowSimulationStage::DualVerify,
+                "simulated dual-window state inconsistency".to_owned(),
+            ));
+        }
+    }
+
+    // If no forward failure occurred, check if a rollback-only fault was injected for testing:
+    // rollback-only faults force a post-dual-verify rollback simulation so rollback failure paths are testable.
+    if failure.is_none()
+        && matches!(
+            fault,
+            DualWindowFault::FabricRollbackFail
+                | DualWindowFault::NeoForgeRollbackFail
+                | DualWindowFault::BothRollbackFail
+                | DualWindowFault::IdentityChangedDuringRollback { .. }
+                | DualWindowFault::OriginalVerifyFailAfterRollback { .. }
+        )
+    {
+        failure = Some((
+            DualWindowSimulationStage::DualVerify,
+            "injected failure to exercise reverse rollback".to_owned(),
+        ));
+    }
+
+    if let Some((failure_stage, failure_reason)) = failure {
+        if applied_roles.is_empty() && !neoforge_partially_mutated {
+            return Ok(DualWindowSimulationReport {
+                state: DualWindowTransactionState::Aborted,
+                transaction_ready: false,
+                applied_roles,
+                rolled_back_roles: Vec::new(),
+                rollback_failures: Vec::new(),
+                final_frames: DualWindowFrames {
+                    fabric: sim_fabric.bounds,
+                    neoforge: sim_neoforge.bounds,
+                },
+                failure_stage: Some(failure_stage),
+                failure_reason: Some(failure_reason),
+                notes: vec!["aborted before any simulated mutation; transaction_ready=false".to_owned()],
+            });
+        }
+
+        // Reverse rollback: NeoForge first, then Fabric (only for applied or partially mutated steps).
+        let mut rolled_back_roles = Vec::new();
+        let mut rollback_failures = Vec::new();
+
+        for step in &plan.rollback_steps {
+            let needs_rollback = applied_roles.contains(&step.role)
+                || (step.role == DualWindowRole::NeoForgeVisualDelegate && neoforge_partially_mutated);
+            if !needs_rollback {
+                continue;
+            }
+
+            let (rb_stage, verify_stage) = match step.role {
+                DualWindowRole::NeoForgeVisualDelegate => (
+                    DualWindowSimulationStage::NeoForgeRollback,
+                    DualWindowSimulationStage::NeoForgeRollbackVerify,
+                ),
+                DualWindowRole::FabricAuthoritative => (
+                    DualWindowSimulationStage::FabricRollback,
+                    DualWindowSimulationStage::FabricRollbackVerify,
+                ),
+            };
+
+            if matches!(
+                fault,
+                DualWindowFault::IdentityChangedDuringRollback { role } if role == step.role
+            ) {
+                rollback_failures.push(SimulatedStepOutcome {
+                    role: step.role,
+                    window_id: step.window_id,
+                    stage: rb_stage,
+                    reason: "identity changed during rollback; refused to send restore command".to_owned(),
+                });
+                continue;
+            }
+
+            let fail_this_rb = matches!(
+                (&fault, step.role),
+                (DualWindowFault::FabricRollbackFail, DualWindowRole::FabricAuthoritative)
+                    | (DualWindowFault::NeoForgeRollbackFail, DualWindowRole::NeoForgeVisualDelegate)
+                    | (DualWindowFault::BothRollbackFail, _)
+            );
+            if fail_this_rb {
+                rollback_failures.push(SimulatedStepOutcome {
+                    role: step.role,
+                    window_id: step.window_id,
+                    stage: rb_stage,
+                    reason: "simulated rollback mutation failed".to_owned(),
+                });
+                continue;
+            }
+
+            let sim_win = match step.role {
+                DualWindowRole::FabricAuthoritative => &mut sim_fabric,
+                DualWindowRole::NeoForgeVisualDelegate => &mut sim_neoforge,
+            };
+            sim_win.bounds = step.to_bounds.clone();
+
+            let fail_verify = matches!(
+                fault,
+                DualWindowFault::OriginalVerifyFailAfterRollback { role } if role == step.role
+            ) || !bounds_within_tolerance(
+                &sim_win.bounds,
+                &step.to_bounds,
+                GEOMETRY_TOLERANCE,
+            );
+
+            if fail_verify {
+                rollback_failures.push(SimulatedStepOutcome {
+                    role: step.role,
+                    window_id: step.window_id,
+                    stage: verify_stage,
+                    reason: "original geometry verification failed after rollback".to_owned(),
+                });
+                continue;
+            }
+
+            rolled_back_roles.push(step.role);
+        }
+
+        let final_state = if rollback_failures.is_empty() {
+            DualWindowTransactionState::RolledBack
+        } else {
+            DualWindowTransactionState::RollbackIncomplete
+        };
+
+        return Ok(DualWindowSimulationReport {
+            state: final_state,
+            transaction_ready: false,
+            applied_roles,
+            rolled_back_roles,
+            rollback_failures,
+            final_frames: DualWindowFrames {
+                fabric: sim_fabric.bounds,
+                neoforge: sim_neoforge.bounds,
+            },
+            failure_stage: Some(failure_stage),
+            failure_reason: Some(failure_reason),
+            notes: vec!["pure in-memory rollback simulation; transaction_ready=false".to_owned()],
+        });
+    }
+
+    Ok(DualWindowSimulationReport {
+        state: DualWindowTransactionState::Committed,
+        transaction_ready: false,
+        applied_roles,
+        rolled_back_roles: Vec::new(),
+        rollback_failures: Vec::new(),
+        final_frames: DualWindowFrames {
+            fabric: sim_fabric.bounds,
+            neoforge: sim_neoforge.bounds,
+        },
+        failure_stage: None,
+        failure_reason: None,
+        notes: vec!["simulated commit only; real OS execution remains disabled (transaction_ready=false)".to_owned()],
     })
 }
 
@@ -1978,8 +3843,8 @@ mod execution_tests {
         .unwrap_err();
         assert!(matches!(
             err_post,
-            SingleWindowAxError::Adapter(WindowAdapterError::Snapshot(
-                SnapshotError::GeometryDoesNotMatch(_)
+            SingleWindowAxError::Adapter(WindowAdapterError::Settle(
+                WindowSettleError::UnexpectedSettledGeometry(_)
             ))
         ));
         assert_eq!(state_partial.borrow()[0].bounds, s1.original_bounds);
@@ -2095,5 +3960,1877 @@ mod execution_tests {
                 ..
             }
         ));
+    }
+
+    fn test_identity(pid: u32, token_word: u32) -> PeerIdentity {
+        PeerIdentity {
+            pid,
+            pid_version: 42,
+            audit_token: [token_word, 9, 0, 0, 0, 0, 0, 0],
+        }
+    }
+
+    fn test_start_time(sec: u64) -> ProcessStartTime {
+        ProcessStartTime {
+            seconds: sec,
+            microseconds: 0,
+        }
+    }
+
+    fn test_snapshot_with_full_identity() -> WindowSnapshot {
+        WindowSnapshot::new(&window(1), bounds(20.0, 484.0, 700.0, 900.0))
+            .unwrap()
+            .with_peer_identity(test_identity(457, 7))
+            .with_start_time(test_start_time(1_700_000_000))
+    }
+
+    // 1. AX 回读成功、CGWindowList 延迟更新，最终 Target
+    #[test]
+    fn settle_succeeds_after_cgwindowlist_lag_to_target() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let mut w_target = window(1);
+        w_target.bounds = snap.target_bounds.clone();
+
+        let seq = [w_orig.clone(), w_orig, w_target.clone(), w_target];
+        let idx = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let report = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || {
+                let mut i = idx.borrow_mut();
+                let item = seq[*i].clone();
+                *i += 1;
+                Ok::<_, &'static str>(vec![item])
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .expect("should settle to target after lag");
+
+        assert_eq!(report.samples, 4);
+        assert_eq!(report.elapsed_ms, 75);
+        assert!(report.identity_verified);
+        assert_eq!(report.window.bounds, snap.target_bounds);
+    }
+
+    // 2. CGWindowList 始终停留在 Original
+    #[test]
+    fn settle_reports_window_server_settle_timeout_when_stuck_at_original() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![w_orig.clone()]),
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        match err {
+            WindowSettleError::WindowServerSettleTimeout(diag) => {
+                assert_eq!(diag.expected, snap.target_bounds);
+                assert_eq!(diag.actual, Some(snap.original_bounds.clone()));
+                assert_eq!(diag.original, snap.original_bounds);
+                assert!(diag.elapsed_ms >= 500);
+                assert!(diag.samples >= 2);
+                assert!(diag.identity_verified);
+            }
+            other => panic!("expected WindowServerSettleTimeout, got {other:?}"),
+        }
+    }
+
+    // 3. CGWindowList 更新到非预期位置
+    #[test]
+    fn settle_reports_unexpected_settled_geometry() {
+        let snap = test_snapshot_with_full_identity();
+        let mut w_other = window(1);
+        w_other.bounds = bounds(400.0, 400.0, 700.0, 900.0);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![w_other.clone()]),
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        match err {
+            WindowSettleError::UnexpectedSettledGeometry(diag) => {
+                assert_eq!(diag.expected, snap.target_bounds);
+                assert_eq!(diag.actual, Some(w_other.bounds));
+                assert_eq!(diag.original, snap.original_bounds);
+                assert!(diag.identity_verified);
+            }
+            other => panic!("expected UnexpectedSettledGeometry, got {other:?}"),
+        }
+    }
+
+    // 4. 几何持续振荡直到超时
+    #[test]
+    fn settle_reports_window_server_geometry_unstable_when_oscillating() {
+        let snap = test_snapshot_with_full_identity();
+        let mut w_a = window(1);
+        w_a.bounds = bounds(10.0, 464.0, 700.0, 900.0);
+        let mut w_b = window(1);
+        w_b.bounds = bounds(300.0, 464.0, 700.0, 900.0);
+        let toggle = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || {
+                let mut t = toggle.borrow_mut();
+                *t += 1;
+                Ok::<_, &'static str>(vec![if *t % 2 == 0 {
+                    w_a.clone()
+                } else {
+                    w_b.clone()
+                }])
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        match err {
+            WindowSettleError::WindowServerGeometryUnstable(diag) => {
+                assert!(diag.identity_verified);
+                assert!(diag.elapsed_ms >= 500);
+            }
+            other => panic!("expected WindowServerGeometryUnstable, got {other:?}"),
+        }
+    }
+
+    // 5. 轮询过程中 PID 变化
+    #[test]
+    fn settle_rejects_pid_change_during_poll() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let mut w_other_pid = window(1);
+        w_other_pid.pid = 999;
+        let poll = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || {
+                let mut p = poll.borrow_mut();
+                *p += 1;
+                Ok::<_, &'static str>(vec![if *p == 1 {
+                    w_orig.clone()
+                } else {
+                    w_other_pid.clone()
+                }])
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            WindowSettleError::WindowIdentityChanged {
+                reason: "PID",
+                diagnostic: WindowSettleDiagnostic {
+                    identity_verified: false,
+                    samples: 2,
+                    ..
+                }
+            }
+        ));
+    }
+
+    // 6. audit token 变化
+    #[test]
+    fn settle_rejects_audit_token_change_during_poll() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let poll = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![w_orig.clone()]),
+            |pid| {
+                let mut p = poll.borrow_mut();
+                *p += 1;
+                let token = if *p == 1 { 7 } else { 99 };
+                (Some(test_identity(pid, token)), Some(test_start_time(1_700_000_000)))
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            WindowSettleError::WindowIdentityChanged {
+                reason: "peer audit_token/pid_version",
+                diagnostic: WindowSettleDiagnostic {
+                    identity_verified: false,
+                    samples: 2,
+                    ..
+                }
+            }
+        ));
+    }
+
+    // 7. Process start time 变化
+    #[test]
+    fn settle_rejects_start_time_change_during_poll() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let poll = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![w_orig.clone()]),
+            |pid| {
+                let mut p = poll.borrow_mut();
+                *p += 1;
+                let st = if *p == 1 { 1_700_000_000 } else { 1_700_000_999 };
+                (Some(test_identity(pid, 7)), Some(test_start_time(st)))
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            WindowSettleError::WindowIdentityChanged {
+                reason: "process start_time",
+                diagnostic: WindowSettleDiagnostic {
+                    identity_verified: false,
+                    samples: 2,
+                    ..
+                }
+            }
+        ));
+    }
+
+    // 8. Window ID 消失
+    #[test]
+    fn settle_rejects_window_disappeared_during_poll() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let poll = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || {
+                let mut p = poll.borrow_mut();
+                *p += 1;
+                if *p == 1 {
+                    Ok::<_, &'static str>(vec![w_orig.clone()])
+                } else {
+                    Ok(vec![])
+                }
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            WindowSettleError::WindowDisappeared(WindowSettleDiagnostic {
+                identity_verified: false,
+                samples: 2,
+                ..
+            })
+        ));
+    }
+
+    // 9. 回滚期间出现 WindowServer 延迟
+    #[test]
+    fn rollback_succeeds_with_window_server_lag() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let mut w_target = window(1);
+        w_target.bounds = snap.target_bounds.clone();
+
+        let state = RefCell::new(w_orig.clone());
+        let lag_countdown = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let report = execute_single_window_ax_with_settle(
+            &[snap.clone()],
+            true,
+            WindowSettleConfig::default(),
+            || {
+                let mut rem = lag_countdown.borrow_mut();
+                if *rem > 0 {
+                    *rem -= 1;
+                    // Return stale Target during rollback lag before WindowServer catches up.
+                    return Ok::<_, &'static str>(vec![w_target.clone()]);
+                }
+                Ok(vec![state.borrow().clone()])
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            |_, _, new_bounds| {
+                state.borrow_mut().bounds = new_bounds.clone();
+                if geometries_identical(new_bounds, &snap.original_bounds) {
+                    *lag_countdown.borrow_mut() = 2;
+                }
+                Ok::<(), &'static str>(())
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .expect("rollback should succeed despite WindowServer lag");
+
+        assert!(report.rolled_back);
+        assert!(report.post_rollback_verified);
+        assert_eq!(report.final_bounds, snap.original_bounds);
+    }
+
+    // 10. 回滚后稳定恢复 Original（含前向与回滚双阶段延迟）
+    #[test]
+    fn roundtrip_settles_target_and_restores_original_with_lag() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let mut w_target = window(1);
+        w_target.bounds = snap.target_bounds.clone();
+
+        let state = RefCell::new(w_orig.clone());
+        let stale_override: RefCell<Option<(DiscoveredWindow, usize)>> = RefCell::new(None);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let report = execute_single_window_ax_with_settle(
+            &[snap.clone()],
+            true,
+            WindowSettleConfig::default(),
+            || {
+                let mut ov = stale_override.borrow_mut();
+                if let Some((stale_win, rem)) = ov.as_mut() {
+                    if *rem > 0 {
+                        *rem -= 1;
+                        return Ok::<_, &'static str>(vec![stale_win.clone()]);
+                    }
+                }
+                Ok(vec![state.borrow().clone()])
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            |_, _, new_bounds| {
+                if geometries_identical(new_bounds, &snap.target_bounds) {
+                    *stale_override.borrow_mut() = Some((w_orig.clone(), 2));
+                } else {
+                    *stale_override.borrow_mut() = Some((w_target.clone(), 2));
+                }
+                state.borrow_mut().bounds = new_bounds.clone();
+                Ok::<(), &'static str>(())
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .expect("roundtrip should settle target and restore original with lag");
+
+        assert!(report.applied);
+        assert!(report.post_apply_verified);
+        assert!(report.rolled_back);
+        assert!(report.post_rollback_verified);
+        assert_eq!(report.final_bounds, snap.original_bounds);
+    }
+
+    // 11. 回滚期间身份变化，禁止继续发送 AX 命令
+    #[test]
+    fn rollback_stops_without_sending_ax_when_identity_changes() {
+        let snap = test_snapshot_with_full_identity();
+        let mut w_target = window(1);
+        w_target.bounds = snap.target_bounds.clone();
+
+        let state = RefCell::new(window(1));
+        let set_calls = RefCell::new(0usize);
+        let current_token = RefCell::new(7u32);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = execute_single_window_ax_with_settle(
+            &[snap.clone()],
+            true,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![state.borrow().clone()]),
+            |pid| {
+                (
+                    Some(test_identity(pid, *current_token.borrow())),
+                    Some(test_start_time(1_700_000_000)),
+                )
+            },
+            |_, _, new_bounds| {
+                *set_calls.borrow_mut() += 1;
+                state.borrow_mut().bounds = new_bounds.clone();
+                // Simulate process identity changing right after forward apply succeeds.
+                *current_token.borrow_mut() = 88;
+                Ok::<(), &'static str>(())
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        // Only 1 forward set_bounds call; identity change during post-apply stops before any rollback AX call.
+        assert_eq!(*set_calls.borrow(), 1);
+        assert!(matches!(
+            err,
+            SingleWindowAxError::Adapter(WindowAdapterError::Settle(
+                WindowSettleError::WindowIdentityChanged {
+                    reason: "peer audit_token/pid_version",
+                    ..
+                }
+            ))
+        ));
+    }
+
+    // 12. 超时与回滚失败能够分别报告
+    #[test]
+    fn timeout_and_rollback_failure_reported_separately() {
+        let snap = test_snapshot_with_full_identity();
+        let mut w_wrong = window(1);
+        w_wrong.bounds = bounds(450.0, 450.0, 700.0, 900.0);
+        let state = RefCell::new(window(1));
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = execute_single_window_ax_with_settle(
+            &[snap.clone()],
+            false,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![state.borrow().clone()]),
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            |_, _, new_bounds| {
+                if geometries_identical(new_bounds, &snap.target_bounds) {
+                    state.borrow_mut().bounds = w_wrong.bounds.clone();
+                    Ok(())
+                } else {
+                    Err("rollback_ax_rejected")
+                }
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            SingleWindowAxError::RollbackFailed {
+                apply_error: WindowAdapterError::Settle(
+                    WindowSettleError::UnexpectedSettledGeometry(_)
+                ),
+                rollback_error: WindowAdapterError::Setter("rollback_ax_rejected"),
+            }
+        ));
+    }
+
+    // 13. 验证修复回滚短路：单次陈旧 Original 读数不会跳过恢复
+    #[test]
+    fn rollback_does_not_short_circuit_on_single_stale_original_sample() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let mut w_target = window(1);
+        w_target.bounds = snap.target_bounds.clone();
+
+        // Forward apply fails with an error after partially moving to Target,
+        // while the very first rollback discover() returns a single stale Original sample
+        // followed by Target on subsequent polls.
+        let state = RefCell::new(w_orig.clone());
+        let discover_calls = RefCell::new(0usize);
+        let set_calls = RefCell::new(Vec::<WindowBounds>::new());
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = execute_single_window_ax_with_settle(
+            &[snap.clone()],
+            false,
+            WindowSettleConfig::default(),
+            || {
+                let mut c = discover_calls.borrow_mut();
+                *c += 1;
+                // Call 1: preflight -> Original
+                // Call 2: first rollback discover -> single stale Original sample
+                // Call 3: second sample during Original settle check -> Target (revealing stale read!)
+                if *c == 2 {
+                    return Ok::<_, &'static str>(vec![w_orig.clone()]);
+                }
+                Ok(vec![state.borrow().clone()])
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            |_, _, new_bounds| {
+                set_calls.borrow_mut().push(new_bounds.clone());
+                if geometries_identical(new_bounds, &snap.target_bounds) {
+                    state.borrow_mut().bounds = snap.target_bounds.clone();
+                    Err("forward_partial_error")
+                } else {
+                    state.borrow_mut().bounds = snap.original_bounds.clone();
+                    Ok(())
+                }
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        // Must have called set_bounds twice (forward + rollback) instead of short-circuiting!
+        assert_eq!(set_calls.borrow().len(), 2);
+        assert_eq!(set_calls.borrow()[1], snap.original_bounds);
+        assert_eq!(state.borrow().bounds, snap.original_bounds);
+        assert_eq!(
+            err,
+            SingleWindowAxError::Adapter(WindowAdapterError::Setter("forward_partial_error"))
+        );
+    }
+
+    // 14. 严格 deadline 检查：最后一次 sleep 达到/跨越 500 ms 后不再执行额外 discover 或身份检查
+    #[test]
+    fn settle_enforces_strict_deadline_without_polling_past_timeout() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+        let discover_calls = RefCell::new(0usize);
+        let process_calls = RefCell::new(0usize);
+
+        let cfg = WindowSettleConfig {
+            poll_interval: std::time::Duration::from_millis(40),
+            timeout: std::time::Duration::from_millis(100),
+            tolerance: GEOMETRY_TOLERANCE,
+            consecutive_matching: 2,
+        };
+
+        let err = wait_for_window_geometry_settle_with_clock(
+            &snap,
+            &snap.target_bounds,
+            cfg,
+            || {
+                *discover_calls.borrow_mut() += 1;
+                assert!(
+                    elapsed.get() < cfg.timeout,
+                    "discover must never be called at or past deadline: elapsed={:?}",
+                    elapsed.get()
+                );
+                Ok::<_, &'static str>(vec![w_orig.clone()])
+            },
+            |pid| {
+                *process_calls.borrow_mut() += 1;
+                (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000)))
+            },
+            || base + elapsed.get(),
+            |d| {
+                assert!(
+                    elapsed.get() + d <= cfg.timeout,
+                    "sleep must clamp to deadline: elapsed={:?} + d={:?}",
+                    elapsed.get(),
+                    d
+                );
+                elapsed.set(elapsed.get() + d);
+            },
+        )
+        .unwrap_err();
+
+        // t=0 (sample 1), sleep 40 -> t=40 (sample 2), sleep 40 -> t=80 (sample 3), sleep 20 -> t=100 (break).
+        assert_eq!(*discover_calls.borrow(), 3);
+        assert_eq!(*process_calls.borrow(), 3);
+        assert!(matches!(
+            err,
+            WindowSettleError::WindowServerSettleTimeout(WindowSettleDiagnostic {
+                elapsed_ms: 100,
+                samples: 3,
+                identity_verified: true,
+                ..
+            })
+        ));
+    }
+
+    fn dual_displays() -> Vec<DisplayGeometry> {
+        vec![DisplayGeometry {
+            display_id: 1,
+            bounds: bounds(0.0, 0.0, 1470.0, 956.0),
+            pixel_width: 2940,
+            pixel_height: 1912,
+            cg_pixel_width: 2940,
+            cg_pixel_height: 1912,
+            scale_x: 2.0,
+            scale_y: 2.0,
+            is_main: true,
+            is_builtin: true,
+            rotation_degrees: 0.0,
+        }]
+    }
+
+    fn dual_windows() -> (DiscoveredWindow, DiscoveredWindow) {
+        let fabric = DiscoveredWindow {
+            window_id: 25401,
+            pid: 5962,
+            owner_name: Some("java".to_owned()),
+            title: Some("Minecraft* 1.21.4 (Fabric)".to_owned()),
+            bounds: bounds(-1.0, 465.0, 735.0, 431.0),
+        };
+        let neoforge = DiscoveredWindow {
+            window_id: 25383,
+            pid: 6169,
+            owner_name: Some("java".to_owned()),
+            title: Some("Minecraft* 1.21.4 (NeoForge)".to_owned()),
+            bounds: bounds(0.0, 33.0, 735.0, 431.0),
+        };
+        (fabric, neoforge)
+    }
+
+    fn dual_request() -> DualWindowPreflightRequest {
+        DualWindowPreflightRequest {
+            fabric: DualWindowCandidate {
+                role: DualWindowRole::FabricAuthoritative,
+                loader: "fabric".to_owned(),
+                expected_window_id: 25401,
+                expected_pid: 5962,
+                expected_identity: Some(test_identity(5962, 11)),
+                expected_start_time: Some(test_start_time(1_700_000_100)),
+                expected_owner: Some("java".to_owned()),
+                expected_title: Some("Minecraft* 1.21.4 (Fabric)".to_owned()),
+            },
+            neoforge: DualWindowCandidate {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                loader: "neoforge".to_owned(),
+                expected_window_id: 25383,
+                expected_pid: 6169,
+                expected_identity: Some(test_identity(6169, 22)),
+                expected_start_time: Some(test_start_time(1_700_000_200)),
+                expected_owner: Some("java".to_owned()),
+                expected_title: Some("Minecraft* 1.21.4 (NeoForge)".to_owned()),
+            },
+            display_id: Some(1),
+            direction: LayoutDirection::Overlap,
+            constraints: LayoutConstraints::default(),
+            stability_config: GeometryStabilityConfig {
+                required_consecutive: 3,
+                sample_interval: std::time::Duration::from_millis(20),
+                timeout: std::time::Duration::from_millis(200),
+                tolerance: GEOMETRY_TOLERANCE,
+            },
+        }
+    }
+
+    fn dual_process_check(pid: u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>) {
+        match pid {
+            5962 => (
+                Some(test_identity(5962, 11)),
+                Some(test_start_time(1_700_000_100)),
+            ),
+            6169 => (
+                Some(test_identity(6169, 22)),
+                Some(test_start_time(1_700_000_200)),
+            ),
+            _ => (None, None),
+        }
+    }
+
+    #[test]
+    fn preflight_succeeds_for_valid_dual_windows_with_transaction_ready_false() {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let report = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .expect("valid dual windows should pass read-only preflight");
+
+        assert!(report.identity_verified);
+        assert!(report.geometry_stable);
+        assert!(report.layout_valid);
+        assert!(!report.transaction_ready);
+        assert_eq!(report.fabric_identity.role, DualWindowRole::FabricAuthoritative);
+        assert_eq!(report.neoforge_identity.role, DualWindowRole::NeoForgeVisualDelegate);
+        assert_eq!(report.original_frames.fabric, f.bounds);
+        assert_eq!(report.original_frames.neoforge, n.bounds);
+        assert_eq!(report.display_topology.target_display_id, 1);
+    }
+
+    // 1. Fabric 窗口消失
+    #[test]
+    fn preflight_rejects_fabric_window_disappeared() {
+        let req = dual_request();
+        let (_, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![n.clone()]),
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::WindowNotFound {
+                role: DualWindowRole::FabricAuthoritative,
+                window_id: 25401,
+            }
+        );
+    }
+
+    // 2. NeoForge 窗口消失
+    #[test]
+    fn preflight_rejects_neoforge_window_disappeared() {
+        let req = dual_request();
+        let (f, _) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone()]),
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::WindowNotFound {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                window_id: 25383,
+            }
+        );
+    }
+
+    // 3. PID 重用（PID version 改变）
+    #[test]
+    fn preflight_rejects_pid_reuse() {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            |pid| {
+                if pid == 5962 {
+                    let mut id = test_identity(5962, 11);
+                    id.pid_version = 999; // PID reused
+                    (Some(id), Some(test_start_time(1_700_000_100)))
+                } else {
+                    dual_process_check(pid)
+                }
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::IdentityMismatch {
+                role: DualWindowRole::FabricAuthoritative,
+                reason: "peer audit_token/pid_version",
+            }
+        );
+    }
+
+    // 4. audit token 变化
+    #[test]
+    fn preflight_rejects_audit_token_change() {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            |pid| {
+                if pid == 6169 {
+                    (Some(test_identity(6169, 99)), Some(test_start_time(1_700_000_200)))
+                } else {
+                    dual_process_check(pid)
+                }
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::IdentityMismatch {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                reason: "peer audit_token/pid_version",
+            }
+        );
+    }
+
+    // 5. Process start time 变化
+    #[test]
+    fn preflight_rejects_start_time_change() {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            |pid| {
+                if pid == 5962 {
+                    (Some(test_identity(5962, 11)), Some(test_start_time(1_700_999_999)))
+                } else {
+                    dual_process_check(pid)
+                }
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::IdentityMismatch {
+                role: DualWindowRole::FabricAuthoritative,
+                reason: "process start_time",
+            }
+        );
+    }
+
+    // 6. 两个窗口身份交叉 / 角色颠倒
+    #[test]
+    fn preflight_rejects_crossed_window_identities() {
+        let mut req = dual_request();
+        // Both candidates point to the same PID/audit_token (crossed identity).
+        req.neoforge.expected_pid = 5962;
+        req.neoforge.expected_identity = Some(test_identity(5962, 11));
+        req.neoforge.expected_start_time = Some(test_start_time(1_700_000_100));
+
+        let (f, mut n) = dual_windows();
+        n.pid = 5962;
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::CrossedWindowIdentity {
+                reason: "fabric and neoforge share the same PID",
+            }
+        );
+
+        // Also verify reversed roles are rejected.
+        let mut req_rev = dual_request();
+        req_rev.fabric.role = DualWindowRole::NeoForgeVisualDelegate;
+        let err_rev = build_dual_window_read_only_preflight_with_clock(
+            &req_rev,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+        assert_eq!(err_rev, DualWindowPreflightError::RoleReversed);
+    }
+
+    // 7. 重复 Window ID
+    #[test]
+    fn preflight_rejects_duplicate_window_id() {
+        let mut req = dual_request();
+        req.neoforge.expected_window_id = req.fabric.expected_window_id;
+        let (f, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::DuplicateWindowId { window_id: 25401 }
+        );
+    }
+
+    // 8. 几何不稳定
+    #[test]
+    fn preflight_rejects_unstable_geometry() {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let toggle = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || {
+                let mut t = toggle.borrow_mut();
+                *t += 1;
+                let mut f_cur = f.clone();
+                if *t % 2 == 0 {
+                    f_cur.bounds.x += 30.0;
+                }
+                Ok::<_, &'static str>(vec![f_cur, n.clone()])
+            },
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            DualWindowPreflightError::GeometryUnstable {
+                role: DualWindowRole::FabricAuthoritative,
+                window_id: 25401,
+                ..
+            }
+        ));
+    }
+
+    // 9. 显示器拓扑变化
+    #[test]
+    fn preflight_rejects_display_topology_change() {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let disp_calls = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || {
+                let mut c = disp_calls.borrow_mut();
+                *c += 1;
+                let mut displays = dual_displays();
+                if *c >= 2 {
+                    displays[0].bounds.width = 1920.0;
+                }
+                Ok(displays)
+            },
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(err, DualWindowPreflightError::DisplayTopologyChanged);
+    }
+
+    // 10. 布局越界 / 屏幕空间不足
+    #[test]
+    fn preflight_rejects_layout_out_of_bounds() {
+        let mut req = dual_request();
+        req.constraints.min_width = 2000.0; // Exceeds 1470 pt display width
+        let (f, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::DisplayTopologyInvalid(LayoutError::InsufficientDisplaySpace)
+        );
+    }
+
+    // 11. 单窗口预检成功、另一个窗口预检失败（部分成功不能产生整体预检成功）
+    #[test]
+    fn preflight_rejects_partial_success_when_one_window_fails() {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        // Fabric process identity is complete, NeoForge process identity is missing.
+        let result = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            |pid| {
+                if pid == 5962 {
+                    dual_process_check(pid)
+                } else {
+                    (None, None)
+                }
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+
+        assert_eq!(
+            result,
+            Err(DualWindowPreflightError::IncompleteProcessIdentity {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                pid: 6169,
+            })
+        );
+    }
+
+    // 12. 预检期间身份变化
+    #[test]
+    fn preflight_rejects_identity_change_during_preflight() {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let poll = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let err = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            |pid| {
+                if pid == 6169 {
+                    let mut p = poll.borrow_mut();
+                    *p += 1;
+                    let tok = if *p <= 1 { 22 } else { 77 };
+                    (Some(test_identity(6169, tok)), Some(test_start_time(1_700_000_200)))
+                } else {
+                    dual_process_check(pid)
+                }
+            },
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            DualWindowPreflightError::IdentityChangedDuringPreflight {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                reason: "peer audit_token/pid_version",
+            }
+        );
+    }
+
+    fn build_valid_b5_plan() -> (
+        DualWindowPreflightReport,
+        DualWindowTransactionPlan,
+        Vec<DiscoveredWindow>,
+        Vec<(u32, PeerIdentity, ProcessStartTime)>,
+    ) {
+        let req = dual_request();
+        let (f, n) = dual_windows();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+        let preflight = build_dual_window_read_only_preflight_with_clock(
+            &req,
+            || Ok::<_, &'static str>(vec![f.clone(), n.clone()]),
+            || Ok(dual_displays()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        )
+        .unwrap();
+        let plan = build_dual_window_transaction_plan(&preflight).unwrap();
+        let procs = vec![
+            (5962, test_identity(5962, 11), test_start_time(1_700_000_100)),
+            (6169, test_identity(6169, 22), test_start_time(1_700_000_200)),
+        ];
+        (preflight, plan, vec![f, n], procs)
+    }
+
+    #[test]
+    fn b5_plan_and_happy_path_simulation_keep_transaction_ready_false() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        assert_eq!(plan.state, DualWindowTransactionState::Planned);
+        assert!(!plan.transaction_ready);
+        assert_eq!(plan.apply_steps[0].role, DualWindowRole::FabricAuthoritative);
+        assert_eq!(plan.apply_steps[1].role, DualWindowRole::NeoForgeVisualDelegate);
+        assert_eq!(plan.rollback_steps[0].role, DualWindowRole::NeoForgeVisualDelegate);
+        assert_eq!(plan.rollback_steps[1].role, DualWindowRole::FabricAuthoritative);
+
+        let report =
+            simulate_dual_window_transaction(&plan, &windows, &procs, DualWindowFault::None)
+                .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::Committed);
+        assert!(!report.transaction_ready);
+        assert_eq!(
+            report.applied_roles,
+            vec![
+                DualWindowRole::FabricAuthoritative,
+                DualWindowRole::NeoForgeVisualDelegate
+            ]
+        );
+        assert_eq!(report.final_frames, plan.target_frames);
+    }
+
+    #[test]
+    fn b5_fabric_apply_fail_does_not_touch_neoforge() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::FabricApplyFail,
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::Aborted);
+        assert!(!report.transaction_ready);
+        assert!(report.applied_roles.is_empty());
+        assert_eq!(report.failure_stage, Some(DualWindowSimulationStage::FabricApply));
+        assert_eq!(report.final_frames, plan.original_frames);
+    }
+
+    #[test]
+    fn b5_fabric_verify_fail_rolls_back_fabric_only() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::FabricVerifyFail,
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RolledBack);
+        assert_eq!(report.applied_roles, vec![DualWindowRole::FabricAuthoritative]);
+        assert_eq!(report.rolled_back_roles, vec![DualWindowRole::FabricAuthoritative]);
+        assert_eq!(report.failure_stage, Some(DualWindowSimulationStage::FabricVerify));
+        assert_eq!(report.final_frames, plan.original_frames);
+    }
+
+    #[test]
+    fn b5_neoforge_apply_fail_rolls_back_fabric() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::NeoForgeApplyFail,
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RolledBack);
+        assert_eq!(report.rolled_back_roles, vec![DualWindowRole::FabricAuthoritative]);
+        assert_eq!(report.failure_stage, Some(DualWindowSimulationStage::NeoForgeApply));
+        assert_eq!(report.final_frames, plan.original_frames);
+    }
+
+    #[test]
+    fn b5_neoforge_verify_fail_rolls_back_both_in_reverse_order() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::NeoForgeVerifyFail,
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RolledBack);
+        assert_eq!(
+            report.rolled_back_roles,
+            vec![
+                DualWindowRole::NeoForgeVisualDelegate,
+                DualWindowRole::FabricAuthoritative
+            ]
+        );
+        assert_eq!(report.failure_stage, Some(DualWindowSimulationStage::NeoForgeVerify));
+        assert_eq!(report.final_frames, plan.original_frames);
+    }
+
+    #[test]
+    fn b5_neoforge_partial_mutate_is_detected_and_rolled_back() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::NeoForgePartialMutate(bounds(333.0, 222.0, 700.0, 400.0)),
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RolledBack);
+        assert_eq!(
+            report.rolled_back_roles,
+            vec![
+                DualWindowRole::NeoForgeVisualDelegate,
+                DualWindowRole::FabricAuthoritative
+            ]
+        );
+        assert_eq!(report.final_frames, plan.original_frames);
+    }
+
+    #[test]
+    fn b5_fabric_rollback_fail_reports_incomplete() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::FabricRollbackFail,
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RollbackIncomplete);
+        assert_eq!(report.rolled_back_roles, vec![DualWindowRole::NeoForgeVisualDelegate]);
+        assert_eq!(report.rollback_failures.len(), 1);
+        assert_eq!(report.rollback_failures[0].role, DualWindowRole::FabricAuthoritative);
+        assert_eq!(report.final_frames.neoforge, plan.original_frames.neoforge);
+        assert_eq!(report.final_frames.fabric, plan.target_frames.fabric);
+    }
+
+    #[test]
+    fn b5_neoforge_rollback_fail_reports_incomplete() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::NeoForgeRollbackFail,
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RollbackIncomplete);
+        assert_eq!(report.rolled_back_roles, vec![DualWindowRole::FabricAuthoritative]);
+        assert_eq!(report.rollback_failures.len(), 1);
+        assert_eq!(
+            report.rollback_failures[0].role,
+            DualWindowRole::NeoForgeVisualDelegate
+        );
+    }
+
+    #[test]
+    fn b5_both_rollback_fail_reports_double_failure() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::BothRollbackFail,
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RollbackIncomplete);
+        assert!(report.rolled_back_roles.is_empty());
+        assert_eq!(report.rollback_failures.len(), 2);
+    }
+
+    #[test]
+    fn b5_identity_change_during_rollback_refuses_restore() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::IdentityChangedDuringRollback {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RollbackIncomplete);
+        assert_eq!(report.rollback_failures.len(), 1);
+        assert_eq!(
+            report.rollback_failures[0].role,
+            DualWindowRole::NeoForgeVisualDelegate
+        );
+        // Refused to mutate NeoForge after identity change, so it stayed at target_frames.neoforge.
+        assert_eq!(report.final_frames.neoforge, plan.target_frames.neoforge);
+    }
+
+    #[test]
+    fn b5_original_verify_fail_after_rollback_does_not_report_rolled_back() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::OriginalVerifyFailAfterRollback {
+                role: DualWindowRole::FabricAuthoritative,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RollbackIncomplete);
+        assert_eq!(
+            report.rollback_failures[0].stage,
+            DualWindowSimulationStage::FabricRollbackVerify
+        );
+    }
+
+    #[test]
+    fn b5_rejects_expired_or_forged_preflight() {
+        let (mut preflight, plan, mut windows, procs) = build_valid_b5_plan();
+
+        // Forged transaction_ready=true rejected at plan construction.
+        preflight.transaction_ready = true;
+        assert_eq!(
+            build_dual_window_transaction_plan(&preflight),
+            Err(DualWindowPlanError::ForgedTransactionReady)
+        );
+
+        // Expired preflight (window geometry drifted) rejected at simulation start.
+        windows[0].bounds.x += 50.0;
+        let err = simulate_dual_window_transaction(&plan, &windows, &procs, DualWindowFault::None)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DualWindowSimulationError::PreflightExpired {
+                role: DualWindowRole::FabricAuthoritative,
+                reason: "original geometry drifted",
+            }
+        );
+    }
+
+    #[test]
+    fn b5_inconsistent_final_state_refuses_commit_and_rolls_back() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let report = simulate_dual_window_transaction(
+            &plan,
+            &windows,
+            &procs,
+            DualWindowFault::InconsistentFinalState,
+        )
+        .unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::RolledBack);
+        assert_eq!(report.failure_stage, Some(DualWindowSimulationStage::DualVerify));
+        assert!(!report.transaction_ready);
+    }
+
+    #[test]
+    fn b5_architecture_safety_no_ax_mutation_and_global_gate_disabled() {
+        let dummy = window(1);
+        assert_eq!(
+            crate::window_accessibility::set_application_window_bounds(
+                dummy.pid,
+                &dummy,
+                &bounds(10.0, 20.0, 800.0, 600.0),
+            ),
+            Err(crate::window_accessibility::AccessibilityError::WindowMutationDisabled)
+        );
+        // Pure-logic module must never call macOS AX setter or Accessibility APIs directly.
+        let adapter_src = include_str!("window_transaction_adapter.rs");
+        let prod_code = adapter_src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        assert!(!prod_code.contains("AXUIElement"));
+        assert!(!prod_code.contains("set_window_bounds"));
+        assert!(!prod_code.contains("set_application_window_bounds"));
+        assert!(!prod_code.contains("SingleWindowAxPermit"));
+    }
+
+    #[test]
+    fn b5_plan_rejects_unverified_preflight_flags() {
+        let (mut preflight, _, _, _) = build_valid_b5_plan();
+        preflight.identity_verified = false;
+        assert_eq!(
+            build_dual_window_transaction_plan(&preflight),
+            Err(DualWindowPlanError::PreflightNotVerified("identity_verified=false"))
+        );
+
+        let (mut preflight2, _, _, _) = build_valid_b5_plan();
+        preflight2.geometry_stable = false;
+        assert_eq!(
+            build_dual_window_transaction_plan(&preflight2),
+            Err(DualWindowPlanError::PreflightNotVerified("geometry_stable=false"))
+        );
+    }
+
+    // --- Stage B-6: Plan Integrity Tests ---
+
+    fn b6_check_process(pid: u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>) {
+        dual_process_check(pid)
+    }
+
+    #[test]
+    fn b6_integrity_rejects_tampered_fabric_identity() {
+        let (_, mut plan, windows, _) = build_valid_b5_plan();
+        plan.fabric_identity.pid += 1;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::PlanFieldTampered("fabric_identity"))
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_tampered_neoforge_identity() {
+        let (_, mut plan, windows, _) = build_valid_b5_plan();
+        plan.neoforge_identity.window_id += 1;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::PlanFieldTampered("neoforge_identity"))
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_tampered_original_bounds() {
+        let (_, mut plan, windows, _) = build_valid_b5_plan();
+        plan.original_frames.fabric.x += 5.0;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::PlanFieldTampered("original_frames"))
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_tampered_target_bounds() {
+        let (_, mut plan, windows, _) = build_valid_b5_plan();
+        plan.target_frames.neoforge.x += 5.0;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::PlanFieldTampered("target_frames"))
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_role_swapped() {
+        let (_, mut plan, windows, _) = build_valid_b5_plan();
+        plan.fabric_identity.role = DualWindowRole::NeoForgeVisualDelegate;
+        plan.seal.fabric_identity.role = DualWindowRole::NeoForgeVisualDelegate;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::RoleSwapped)
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_duplicate_pid() {
+        let (_, mut plan, windows, _) = build_valid_b5_plan();
+        plan.neoforge_identity.pid = plan.fabric_identity.pid;
+        plan.seal.neoforge_identity.pid = plan.fabric_identity.pid;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::DuplicatePid {
+                pid: plan.fabric_identity.pid
+            })
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_duplicate_window_id() {
+        let (_, mut plan, windows, _) = build_valid_b5_plan();
+        plan.neoforge_identity.window_id = plan.fabric_identity.window_id;
+        plan.seal.neoforge_identity.window_id = plan.fabric_identity.window_id;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::DuplicateWindowId {
+                window_id: plan.fabric_identity.window_id
+            })
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_expired_preflight() {
+        let (_, plan, mut windows, _) = build_valid_b5_plan();
+        windows[0].bounds.x += 25.0;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::PreflightExpired {
+                role: DualWindowRole::FabricAuthoritative,
+                reason: "original bounds drifted",
+            })
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_forged_preflight() {
+        let (mut preflight, mut plan, windows, _) = build_valid_b5_plan();
+        preflight.preflight_provenance.authentic = false;
+        assert_eq!(
+            build_dual_window_transaction_plan(&preflight),
+            Err(DualWindowPlanError::PreflightNotVerified("forged preflight provenance"))
+        );
+
+        plan.seal.provenance_authentic = false;
+        assert_eq!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::ForgedPreflightProvenance)
+        );
+    }
+
+    #[test]
+    fn b6_integrity_rejects_target_out_of_display_bounds() {
+        let (_, mut plan, windows, _) = build_valid_b5_plan();
+        plan.target_frames.fabric.x = 5000.0;
+        plan.seal.target_frames.fabric.x = 5000.0;
+        plan.apply_steps[0].to_bounds.x = 5000.0;
+        assert!(matches!(
+            validate_dual_window_plan_integrity(&plan, &dual_displays(), &windows, b6_check_process),
+            Err(DualWindowPlanIntegrityError::TargetOutOfDisplayBounds {
+                role: DualWindowRole::FabricAuthoritative,
+                ..
+            })
+        ));
+    }
+
+    // --- Stage B-6: Identity Continuity Tests ---
+
+    #[test]
+    fn b6_continuity_rejects_fabric_audit_token_change() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        let err = validator
+            .validate_checkpoint(
+                DualWindowIdentityCheckpoint::PreFabricApply,
+                &windows,
+                &dual_displays(),
+                |pid| {
+                    if pid == 5962 {
+                        (Some(test_identity(5962, 99)), Some(test_start_time(1_700_000_100)))
+                    } else {
+                        dual_process_check(pid)
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DualWindowIdentityError::IdentityChanged {
+                checkpoint: DualWindowIdentityCheckpoint::PreFabricApply,
+                role: DualWindowRole::FabricAuthoritative,
+                reason: "audit_token",
+            }
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_neoforge_audit_token_change() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        let err = validator
+            .validate_checkpoint(
+                DualWindowIdentityCheckpoint::PreNeoForgeApply,
+                &windows,
+                &dual_displays(),
+                |pid| {
+                    if pid == 6169 {
+                        (Some(test_identity(6169, 99)), Some(test_start_time(1_700_000_200)))
+                    } else {
+                        dual_process_check(pid)
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DualWindowIdentityError::IdentityChanged {
+                checkpoint: DualWindowIdentityCheckpoint::PreNeoForgeApply,
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                reason: "audit_token",
+            }
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_pid_version_change() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        let err = validator
+            .validate_checkpoint(
+                DualWindowIdentityCheckpoint::PostFabricVerify,
+                &windows,
+                &dual_displays(),
+                |pid| {
+                    if pid == 5962 {
+                        let mut id = test_identity(5962, 11);
+                        id.pid_version = 777;
+                        (Some(id), Some(test_start_time(1_700_000_100)))
+                    } else {
+                        dual_process_check(pid)
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DualWindowIdentityError::IdentityChanged {
+                checkpoint: DualWindowIdentityCheckpoint::PostFabricVerify,
+                role: DualWindowRole::FabricAuthoritative,
+                reason: "pid_version",
+            }
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_start_time_change() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        let err = validator
+            .validate_checkpoint(
+                DualWindowIdentityCheckpoint::PostNeoForgeVerify,
+                &windows,
+                &dual_displays(),
+                |pid| {
+                    if pid == 6169 {
+                        (Some(test_identity(6169, 22)), Some(test_start_time(1_700_999_999)))
+                    } else {
+                        dual_process_check(pid)
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DualWindowIdentityError::IdentityChanged {
+                checkpoint: DualWindowIdentityCheckpoint::PostNeoForgeVerify,
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                reason: "process start_time",
+            }
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_owner_name_change() {
+        let (_, plan, mut windows, _) = build_valid_b5_plan();
+        windows[0].owner_name = Some("OtherApp".to_owned());
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        assert_eq!(
+            validator.validate_checkpoint(
+                DualWindowIdentityCheckpoint::FinalDualVerify,
+                &windows,
+                &dual_displays(),
+                b6_check_process,
+            ),
+            Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint: DualWindowIdentityCheckpoint::FinalDualVerify,
+                role: DualWindowRole::FabricAuthoritative,
+                reason: "owner",
+            })
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_title_change() {
+        let (_, plan, mut windows, _) = build_valid_b5_plan();
+        windows[1].title = Some("Changed Title".to_owned());
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        assert_eq!(
+            validator.validate_checkpoint(
+                DualWindowIdentityCheckpoint::FinalDualVerify,
+                &windows,
+                &dual_displays(),
+                b6_check_process,
+            ),
+            Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint: DualWindowIdentityCheckpoint::FinalDualVerify,
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                reason: "title",
+            })
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_window_disappeared() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        assert_eq!(
+            validator.validate_checkpoint(
+                DualWindowIdentityCheckpoint::PostPreflight,
+                &[windows[1].clone()],
+                &dual_displays(),
+                b6_check_process,
+            ),
+            Err(DualWindowIdentityError::WindowDisappeared {
+                checkpoint: DualWindowIdentityCheckpoint::PostPreflight,
+                role: DualWindowRole::FabricAuthoritative,
+                window_id: 25401,
+            })
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_process_exited() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        assert_eq!(
+            validator.validate_checkpoint(
+                DualWindowIdentityCheckpoint::PostRollback,
+                &windows,
+                &dual_displays(),
+                |pid| {
+                    if pid == 6169 {
+                        (None, None)
+                    } else {
+                        dual_process_check(pid)
+                    }
+                },
+            ),
+            Err(DualWindowIdentityError::ProcessExited {
+                checkpoint: DualWindowIdentityCheckpoint::PostRollback,
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                pid: 6169,
+            })
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_display_topology_change() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        let mut displays = dual_displays();
+        displays[0].bounds.width = 1920.0;
+        assert_eq!(
+            validator.validate_checkpoint(
+                DualWindowIdentityCheckpoint::PrePermit,
+                &windows,
+                &displays,
+                b6_check_process,
+            ),
+            Err(DualWindowIdentityError::DisplayTopologyChanged {
+                checkpoint: DualWindowIdentityCheckpoint::PrePermit,
+            })
+        );
+    }
+
+    #[test]
+    fn b6_continuity_rejects_identity_change_at_pre_rollback() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let validator = DualWindowIdentityValidator::from_plan(&plan);
+        let cp = DualWindowIdentityCheckpoint::PreRollback {
+            role: DualWindowRole::NeoForgeVisualDelegate,
+        };
+        assert_eq!(
+            validator.validate_checkpoint(
+                cp,
+                &windows,
+                &dual_displays(),
+                |pid| {
+                    if pid == 6169 {
+                        (Some(test_identity(6169, 88)), Some(test_start_time(1_700_000_200)))
+                    } else {
+                        dual_process_check(pid)
+                    }
+                },
+            ),
+            Err(DualWindowIdentityError::IdentityChanged {
+                checkpoint: cp,
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                reason: "audit_token",
+            })
+        );
+    }
+
+    #[test]
+    fn b6_simulator_executes_via_executor_trait_without_ax_setter() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        let mut sim = DualWindowMemorySimulator {
+            current_windows: windows,
+            current_processes: procs,
+            fault: DualWindowFault::None,
+        };
+        let report = sim.execute(&plan).unwrap();
+        assert_eq!(report.state, DualWindowTransactionState::Committed);
+        assert!(!report.transaction_ready);
+    }
+
+    // --- Stage B-7: Adversarial Fault State Machine & Provenance Audit Tests ---
+
+    #[test]
+    fn b7_fault_state_machine_never_reports_rolled_back_on_partial_or_uncertain_recovery() {
+        let (_, plan, windows, procs) = build_valid_b5_plan();
+        for fault in [
+            DualWindowFault::FabricRollbackFail,
+            DualWindowFault::NeoForgeRollbackFail,
+            DualWindowFault::BothRollbackFail,
+            DualWindowFault::IdentityChangedDuringRollback {
+                role: DualWindowRole::FabricAuthoritative,
+            },
+            DualWindowFault::OriginalVerifyFailAfterRollback {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+            },
+        ] {
+            let report =
+                simulate_dual_window_transaction(&plan, &windows, &procs, fault.clone()).unwrap();
+            assert_eq!(
+                report.state,
+                DualWindowTransactionState::RollbackIncomplete,
+                "fault {fault:?} must report RollbackIncomplete, never RolledBack"
+            );
+            assert!(!report.rollback_failures.is_empty());
+            assert!(!report.transaction_ready);
+        }
+    }
+
+    #[test]
+    fn b7_provenance_and_seal_only_issued_from_preflight_and_plan_builder() {
+        let adapter_src = include_str!("window_transaction_adapter.rs");
+        let prod = adapter_src
+            .split("#[cfg(test)]\nmod execution_tests")
+            .next()
+            .expect("production section");
+        assert_eq!(
+            prod.matches("preflight_provenance: PreflightProvenance {").count(),
+            1,
+            "PreflightProvenance must have a single issuer"
+        );
+        assert_eq!(
+            prod.matches("Ok(DualWindowTransactionPlan {").count(),
+            1,
+            "DualWindowTransactionPlan must have a single constructor"
+        );
+        assert_eq!(
+            prod.matches("let seal = DualWindowPlanSeal {").count(),
+            1,
+            "DualWindowPlanSeal must have a single issuer"
+        );
     }
 }

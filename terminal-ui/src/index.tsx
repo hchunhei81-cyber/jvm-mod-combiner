@@ -5,6 +5,10 @@ import {
   type DiagnosticsState,
 } from "./diagnostics.js";
 import { useLogs, type LogsState } from "./logs.js";
+import {
+  OrchestratorEventTracker,
+  type OrchestratorFeedState,
+} from "./orchestrator_feed.js";
 import { render, Box, Text, useApp, useInput } from "ink";
 
 type Page =
@@ -392,6 +396,16 @@ function DiagnosticsPage({ diagnostics }: { diagnostics: DiagnosticsState }) {
             : "NOT VERIFIED"
         }
         color={diagnostics.connection === "connected" ? "green" : "yellow"}
+      />
+      <Status
+        name="Orchestrator gate"
+        value="DISABLED (transaction_ready=false)"
+        color="green"
+      />
+      <Status
+        name="Stale data guard"
+        value={diagnostics.stale ? "STALE" : "FRESH"}
+        color={diagnostics.stale ? "yellow" : "green"}
       />
       {diagnostics.error && <Text color="yellow">{diagnostics.error}</Text>}
       <Text color="gray">

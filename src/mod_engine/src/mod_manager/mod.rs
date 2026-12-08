@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod assignment;
 pub mod compatibility;
 pub mod conflict;
 pub mod dependency;

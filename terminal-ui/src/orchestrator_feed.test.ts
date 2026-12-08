@@ -1,0 +1,293 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  OrchestratorEventTracker,
+  validateOrchestratorSnapshot,
+} from "./orchestrator_feed.js";
+
+function validRaw(seq: number, extra: Record<string, unknown> = {}) {
+  return {
+    session_id: "orch-session-1",
+    state_version: seq,
+    seq,
+    timestamp_ms: 1000 * seq,
+    stale: false,
+    history_incomplete: false,
+    session_reset_detected: false,
+    mutation_gate_enabled: false,
+    transaction_ready: false,
+    ax_executor_enabled: false,
+    window_count: 2,
+    topology_valid: true,
+    display_count: 1,
+    recovery: {
+      overlay_status: "active",
+      consistency: "consistent_read_only",
+      requires_repreflight: false,
+    },
+    recent_event_count: 1,
+    dropped_events: 0,
+    ...extra,
+  };
+}
+
+test("C-3 rejects snapshot with mutation_gate_enabled=true", () => {
+  assert.throws(
+    () =>
+      validateOrchestratorSnapshot(
+        validRaw(1, { mutation_gate_enabled: true }),
+      ),
+    /Safety invariant violated/,
+  );
+});
+
+test("C-3 tracks sequence gaps, dropped events, and fault history", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.ingestSnapshot(
+    validRaw(5, {
+      stale: true,
+      recovery: {
+        overlay_status: "exited_unexpectedly",
+        consistency: "overlay_exited_windows_untouched",
+        requires_repreflight: true,
+      },
+    }),
+  );
+
+  const state = tracker.getState();
+  assert.equal(state.connection, "connected");
+  assert.equal(state.lastSeq, 5);
+  assert.equal(state.totalDroppedEvents, 3);
+  assert.equal(state.stale, true);
+  assert.equal(state.faultHistory.length, 2);
+});
+
+test("C-3 transitions disconnected -> reconnecting -> connected cleanly", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.markDisconnected("UDS EOF", 2000);
+  assert.equal(tracker.getState().connection, "disconnected");
+  assert.equal(tracker.getState().stale, true);
+
+  assert.equal(tracker.markReconnecting(), 1);
+  assert.equal(tracker.getState().connection, "reconnecting");
+
+  tracker.ingestSnapshot(validRaw(2));
+  assert.equal(tracker.getState().connection, "connected");
+  assert.equal(tracker.getState().reconnectAttempts, 0);
+});
+
+test("D-3 rejects missing or wrong-type safety flags and event version mismatch", () => {
+  const missingFlag = validRaw(1);
+  delete (missingFlag as Record<string, unknown>).mutation_gate_enabled;
+  assert.throws(() => validateOrchestratorSnapshot(missingFlag), /Safety invariant/);
+
+  assert.throws(
+    () => validateOrchestratorSnapshot(validRaw(1, { ax_executor_enabled: "false" })),
+    /Safety invariant/,
+  );
+
+  assert.throws(
+    () =>
+      validateOrchestratorSnapshot(
+        validRaw(2, {
+          state_version: 2,
+          recent_events: [{ seq: 2, state_version: 99, timestamp_ms: 2000 }],
+        }),
+      ),
+    /consistency violated/,
+  );
+});
+
+test("D-3 detects session reset on reconnect, stateVersion regression, stale expiry, and fault overflow", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1, { session_id: "s1", state_version: 2 }));
+  assert.equal(tracker.isDataFresh(1500, 1000), true);
+  assert.equal(tracker.isDataFresh(5000, 1000), false);
+
+  assert.throws(
+    () => tracker.ingestSnapshot(validRaw(2, { session_id: "s1", state_version: 1 })),
+    /State version regression/,
+  );
+
+  // Reconnect into a new orchestrator session
+  tracker.markDisconnected("kernel restarted", 2000);
+  assert.equal(tracker.isDataFresh(2001, 5000), false);
+  tracker.ingestSnapshot(validRaw(1, { session_id: "s2", state_version: 1 }));
+  assert.equal(tracker.getState().hasEventGap, true);
+  assert.equal(tracker.getState().sessionId, "s2");
+
+  // Overflow the 64-entry fault ring buffer and verify droppedFaultCount is preserved
+  for (let i = 0; i < 70; i++) {
+    tracker.markDisconnected(`drop-${i}`, 3000 + i);
+  }
+  const finalState = tracker.getState();
+  assert.equal(finalState.faultHistory.length, 64);
+  assert.ok(finalState.droppedFaultCount >= 6);
+  assert.ok(finalState.totalFaultCount >= 70);
+});
+
+test("E-3 tracks latency, event throughput, and rebuilds state cleanly after gap", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1, { recent_event_count: 2 }), 1012);
+  tracker.ingestSnapshot(
+    validRaw(4, { timestamp_ms: 3000, recent_event_count: 3 }),
+    3025,
+  );
+  assert.equal(tracker.getState().hasEventGap, true);
+  assert.equal(tracker.getState().lastIngestLatencyMs, 25);
+  assert.equal(tracker.getState().maxIngestLatencyMs, 25);
+  assert.ok(tracker.getState().eventsPerSec > 0);
+
+  tracker.rebuildFromSnapshot(
+    validRaw(1, {
+      session_id: "s-rebuilt",
+      state_version: 1,
+      timestamp_ms: 4000,
+      recent_event_count: 1,
+    }),
+    4010,
+  );
+  const s = tracker.getState();
+  assert.equal(s.hasEventGap, false);
+  assert.equal(s.rebuildCount, 1);
+  assert.equal(s.sessionId, "s-rebuilt");
+  assert.ok(s.faultHistory.length >= 2);
+});
+
+test("F-6 handles 2000-snapshot throughput, fault history queries, and observability summary", () => {
+  const tracker = new OrchestratorEventTracker();
+  for (let i = 1; i <= 2000; i++) {
+    tracker.ingestSnapshot(
+      validRaw(i, {
+        timestamp_ms: 1000 + i * 10,
+        recent_event_count: 2,
+        recovery:
+          i % 500 === 0
+            ? {
+                overlay_status: "exited_unexpectedly",
+                consistency: "overlay_exited_windows_untouched",
+                requires_repreflight: true,
+              }
+            : {
+                overlay_status: "active",
+                consistency: "consistent_read_only",
+                requires_repreflight: false,
+              },
+      }),
+      1005 + i * 10,
+    );
+  }
+  const swiftFaults = tracker.queryFaults({ subsystem: "swift", sinceSeq: 1000, limit: 2 });
+  assert.equal(swiftFaults.length, 2);
+  const summary = tracker.getObservabilitySummary();
+  assert.equal(summary.totalIngestedSnapshots, 2000);
+  assert.equal(summary.totalIngestedEvents, 4000);
+  assert.ok(summary.eventsPerSec > 100);
+  assert.equal(summary.maxIngestLatencyMs, 5);
+  assert.equal(summary.p50_ingest_latency_ms, 5);
+  assert.equal(summary.p95_ingest_latency_ms, 5);
+  assert.equal(summary.p99_ingest_latency_ms, 5);
+
+  const dash = tracker.getUnifiedRuntimeDashboard("blocked_missing_java21");
+  assert.equal(dash.verificationTier, "blocked_missing_java21");
+  assert.equal(dash.databus.connection, "connected");
+  assert.equal(dash.safety.mutationGateEnabled, false);
+  assert.equal(dash.safety.transactionReady, false);
+  assert.equal(dash.safety.axExecutorEnabled, false);
+});
+
+test("J-17: loader runtime monitor enforces runtime_verified gate", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    fabricBound: true,
+    neoforgeBound: true,
+    forgeBound: true,
+    playerSyncCount: 2,
+    monsterSyncCount: 3,
+    attackConfirmedCount: 1,
+    duplicateAttacksIgnored: 1,
+    forgeIsolationRejections: 1,
+    recoveryResyncCount: 1,
+    soakWallSecs: 10, // < 1800s -> must NOT claim runtime_verified yet
+  });
+
+  const beforeSoak = tracker.getUnifiedRuntimeDashboard("runtime_verified");
+  assert.equal(beforeSoak.verificationTier, "process_verified");
+  assert.equal(beforeSoak.loaderMonitor.crossJvmLoopReady, true);
+  assert.equal(beforeSoak.loaderMonitor.runtimeVerifiedEligible, false);
+
+  tracker.recordLoaderTelemetry({ soakWallSecs: 1800 });
+  const afterSoak = tracker.getUnifiedRuntimeDashboard("runtime_verified");
+  assert.equal(afterSoak.verificationTier, "runtime_verified");
+  assert.equal(afterSoak.loaderMonitor.runtimeVerifiedEligible, true);
+});
+
+test("K-17: world runtime monitor tracks dimension switch, death, respawn, unload, and mirror block", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    fabricBound: true,
+    neoforgeBound: true,
+    forgeBound: true,
+    playerSyncCount: 1,
+    monsterSyncCount: 2,
+    attackConfirmedCount: 2,
+    duplicateAttacksIgnored: 1,
+    forgeIsolationRejections: 1,
+    recoveryResyncCount: 1,
+    worldLoaded: true,
+    dimension: "minecraft:the_nether",
+    worldEpoch: 2,
+    worldTicks: 20,
+    dimensionSwitches: 1,
+    entityDeathRemovals: 1,
+    playerRespawns: 1,
+    worldUnloads: 1,
+    mirrorSimBlockedCount: 1,
+    soakWallSecs: 5,
+  });
+
+  const monitor = tracker.getLoaderRuntimeMonitor();
+  assert.equal(monitor.agentRuntimeVerified, true);
+  assert.equal(monitor.worldRuntimeVerified, true);
+  assert.equal(monitor.gameplayRuntimeVerified, true);
+  assert.equal(monitor.soakVerified, false);
+});
+
+test("L-10: enforces frozen Stage L stability thresholds before runtime_verified", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    fabricBound: true,
+    neoforgeBound: true,
+    forgeBound: true,
+    playerSyncCount: 5,
+    monsterSyncCount: 10,
+    attackConfirmedCount: 4,
+    duplicateAttacksIgnored: 1,
+    forgeIsolationRejections: 1,
+    recoveryResyncCount: 1,
+    soakWallSecs: 1800,
+    rssSlopeKbPerMin: 2048, // exceeds frozen 1024 KiB/min threshold
+    heapGrowthKb: 1024,
+    maxGcPauseMs: 12,
+    overlayIpcP95Us: 8000,
+    overlayIpcP99Us: 15000,
+    threadDelta: 0,
+    fdDelta: 1,
+    mirrorAuthMismatchCount: 0,
+    worldUnloadOverlayCleared: true,
+  });
+
+  const failed = tracker.getUnifiedRuntimeDashboard("runtime_verified");
+  assert.equal(failed.verificationTier, "process_verified");
+  assert.equal(failed.loaderMonitor.soakVerified, false);
+
+  tracker.recordLoaderTelemetry({ rssSlopeKbPerMin: 120 });
+  const passed = tracker.getUnifiedRuntimeDashboard("runtime_verified");
+  assert.equal(passed.verificationTier, "runtime_verified");
+  assert.equal(passed.loaderMonitor.soakVerified, true);
+});

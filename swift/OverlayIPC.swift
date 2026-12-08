@@ -5,6 +5,8 @@ enum OverlayIPCError: Error {
     case invalidRequest
     case unsupportedVersion
     case unauthorized
+    case sessionMismatch
+    case replayDetected
     case invalidCommand
     case invalidArguments
 }
@@ -14,12 +16,15 @@ final class OverlayIPC {
 
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private let sessionID: String
+    private var lastRequestSeq: UInt64 = 0
 
-    init() {
+    init(sessionID: String = ProcessInfo.processInfo.environment["JVM_COMBINER_OVERLAY_SESSION"] ?? UUID().uuidString) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         self.encoder = encoder
         self.decoder = JSONDecoder()
+        self.sessionID = sessionID
     }
 
     func handle(
@@ -66,6 +71,17 @@ final class OverlayIPC {
                 throw OverlayIPCError.unauthorized
             }
 
+            if let reqSession = request.sessionID, reqSession != self.sessionID {
+                throw OverlayIPCError.sessionMismatch
+            }
+
+            if let reqSeq = request.requestSeq {
+                guard reqSeq > self.lastRequestSeq else {
+                    throw OverlayIPCError.replayDetected
+                }
+                self.lastRequestSeq = reqSeq
+            }
+
             let command = try makeCommand(request)
 
             let snapshot = try manager.apply(command)
@@ -76,7 +92,9 @@ final class OverlayIPC {
                     requestID: request.requestID,
                     success: true,
                     error: nil,
-                    window: snapshot
+                    window: snapshot,
+                    sessionID: self.sessionID,
+                    windowCount: manager.windowCount
                 )
             )
 
@@ -87,7 +105,9 @@ final class OverlayIPC {
                     requestID: requestID,
                     success: false,
                     error: errorCode(error),
-                    window: nil
+                    window: nil,
+                    sessionID: self.sessionID,
+                    windowCount: manager.windowCount
                 )
             )
         }
@@ -184,6 +204,12 @@ final class OverlayIPC {
 
             return .getState(id: id)
 
+        case "heartbeat":
+            return .heartbeat
+
+        case "cleanup_all":
+            return .cleanupAll
+
         default:
             throw OverlayIPCError.invalidCommand
         }
@@ -215,6 +241,10 @@ final class OverlayIPC {
             return "unsupported_version"
         case OverlayIPCError.unauthorized:
             return "unauthorized"
+        case OverlayIPCError.sessionMismatch:
+            return "session_mismatch"
+        case OverlayIPCError.replayDetected:
+            return "replay_detected"
         case OverlayIPCError.invalidCommand:
             return "invalid_command"
         case OverlayIPCError.invalidArguments:

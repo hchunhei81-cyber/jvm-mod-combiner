@@ -2237,6 +2237,26 @@ pub struct DualWindowAxPermit {
 }
 
 impl DualWindowAxPermit {
+    pub fn fabric_window_id(&self) -> u32 {
+        self.fabric_identity.window_id
+    }
+
+    pub fn fabric_pid(&self) -> u32 {
+        self.fabric_identity.pid
+    }
+
+    pub fn neoforge_window_id(&self) -> u32 {
+        self.neoforge_identity.window_id
+    }
+
+    pub fn neoforge_pid(&self) -> u32 {
+        self.neoforge_identity.pid
+    }
+
+    pub fn is_consumed(&self) -> bool {
+        self.consumed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn issue(
         plan: &crate::window_transaction_adapter::DualWindowTransactionPlan,
         current_displays: &[crate::display_geometry::DisplayGeometry],

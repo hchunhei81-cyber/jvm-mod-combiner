@@ -2722,6 +2722,715 @@ impl DualWindowTransactionExecutor for DualWindowMemorySimulator {
     }
 }
 
+// --- Stage B-8: System-Level Safety Verification & Fault Recovery Design ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JvmProcessLiveness {
+    Running,
+    Exited { exit_code: Option<i32> },
+    Crashed { signal: Option<i32> },
+    Unresponsive,
+    IdentityUnconfirmed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JvmLifecycleSnapshot {
+    pub role: DualWindowRole,
+    pub pid: u32,
+    pub peer_identity: Option<PeerIdentity>,
+    pub start_time: Option<ProcessStartTime>,
+    pub liveness: JvmProcessLiveness,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JvmLifecycleOutcome {
+    Healthy,
+    Aborted {
+        role: DualWindowRole,
+        liveness: JvmProcessLiveness,
+        allow_recovery_to_role: bool,
+        allow_advance_other_window: bool,
+        reason: &'static str,
+    },
+}
+
+pub fn evaluate_dual_jvm_lifecycle(
+    fabric_expected: &VerifiedWindowIdentity,
+    neoforge_expected: &VerifiedWindowIdentity,
+    fabric_live: &JvmLifecycleSnapshot,
+    neoforge_live: &JvmLifecycleSnapshot,
+) -> JvmLifecycleOutcome {
+    for (expected, live) in [
+        (fabric_expected, fabric_live),
+        (neoforge_expected, neoforge_live),
+    ] {
+        let identity_ok = live.pid == expected.pid
+            && live.peer_identity.as_ref() == Some(&expected.peer_identity)
+            && live.start_time.as_ref() == Some(&expected.start_time);
+        if !identity_ok {
+            return JvmLifecycleOutcome::Aborted {
+                role: expected.role,
+                liveness: JvmProcessLiveness::IdentityUnconfirmed,
+                allow_recovery_to_role: false,
+                allow_advance_other_window: false,
+                reason: "process identity unconfirmed or PID reused",
+            };
+        }
+        match live.liveness {
+            JvmProcessLiveness::Running => {}
+            JvmProcessLiveness::Exited { .. } => {
+                return JvmLifecycleOutcome::Aborted {
+                    role: expected.role,
+                    liveness: live.liveness,
+                    allow_recovery_to_role: false,
+                    allow_advance_other_window: false,
+                    reason: "JVM exited; aborting without advancing or restoring exited PID",
+                };
+            }
+            JvmProcessLiveness::Crashed { .. } => {
+                return JvmLifecycleOutcome::Aborted {
+                    role: expected.role,
+                    liveness: live.liveness,
+                    allow_recovery_to_role: false,
+                    allow_advance_other_window: false,
+                    reason: "JVM crashed; aborting without advancing or restoring crashed PID",
+                };
+            }
+            JvmProcessLiveness::Unresponsive => {
+                return JvmLifecycleOutcome::Aborted {
+                    role: expected.role,
+                    liveness: JvmProcessLiveness::Unresponsive,
+                    allow_recovery_to_role: false,
+                    allow_advance_other_window: false,
+                    reason: "JVM unresponsive (distinct from exited); halting forward progress",
+                };
+            }
+            JvmProcessLiveness::IdentityUnconfirmed => {
+                return JvmLifecycleOutcome::Aborted {
+                    role: expected.role,
+                    liveness: JvmProcessLiveness::IdentityUnconfirmed,
+                    allow_recovery_to_role: false,
+                    allow_advance_other_window: false,
+                    reason: "JVM identity unconfirmed; recovery prohibited",
+                };
+            }
+        }
+    }
+    JvmLifecycleOutcome::Healthy
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayFingerprint {
+    pub display_id: u32,
+    pub is_main: bool,
+    pub origin_x_bits: u64,
+    pub origin_y_bits: u64,
+    pub width_bits: u64,
+    pub height_bits: u64,
+    pub pixel_width: usize,
+    pub pixel_height: usize,
+    pub scale_x_bits: u64,
+    pub scale_y_bits: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayTopologyFingerprint {
+    pub display_count: usize,
+    pub main_display_id: Option<u32>,
+    pub displays: Vec<DisplayFingerprint>,
+}
+
+pub fn capture_display_topology_fingerprint(
+    displays: &[DisplayGeometry],
+) -> DisplayTopologyFingerprint {
+    let mut entries: Vec<DisplayFingerprint> = displays
+        .iter()
+        .map(|d| DisplayFingerprint {
+            display_id: d.display_id,
+            is_main: d.is_main,
+            origin_x_bits: d.bounds.x.to_bits(),
+            origin_y_bits: d.bounds.y.to_bits(),
+            width_bits: d.bounds.width.to_bits(),
+            height_bits: d.bounds.height.to_bits(),
+            pixel_width: d.pixel_width,
+            pixel_height: d.pixel_height,
+            scale_x_bits: d.scale_x.to_bits(),
+            scale_y_bits: d.scale_y.to_bits(),
+        })
+        .collect();
+    entries.sort_by_key(|e| e.display_id);
+    let main_display_id = entries.iter().find(|e| e.is_main).map(|e| e.display_id);
+    DisplayTopologyFingerprint {
+        display_count: entries.len(),
+        main_display_id,
+        displays: entries,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayTopologyChange {
+    Unchanged,
+    Invalidated { reason: &'static str },
+}
+
+pub fn compare_display_topology(
+    expected: &DisplayTopologyFingerprint,
+    current: &DisplayTopologyFingerprint,
+) -> DisplayTopologyChange {
+    if expected.display_count != current.display_count {
+        return DisplayTopologyChange::Invalidated {
+            reason: "display count changed (hotplug/unplug)",
+        };
+    }
+    if expected.main_display_id != current.main_display_id {
+        return DisplayTopologyChange::Invalidated {
+            reason: "main display switched",
+        };
+    }
+    if expected.displays.len() != current.displays.len() {
+        return DisplayTopologyChange::Invalidated {
+            reason: "display list length changed",
+        };
+    }
+    for (a, b) in expected.displays.iter().zip(current.displays.iter()) {
+        if a.display_id != b.display_id {
+            return DisplayTopologyChange::Invalidated {
+                reason: "display ID set changed",
+            };
+        }
+        if a.origin_x_bits != b.origin_x_bits || a.origin_y_bits != b.origin_y_bits {
+            return DisplayTopologyChange::Invalidated {
+                reason: "display coordinate origin changed",
+            };
+        }
+        if a.width_bits != b.width_bits
+            || a.height_bits != b.height_bits
+            || a.pixel_width != b.pixel_width
+            || a.pixel_height != b.pixel_height
+        {
+            return DisplayTopologyChange::Invalidated {
+                reason: "display logical bounds or resolution changed",
+            };
+        }
+        if a.scale_x_bits != b.scale_x_bits || a.scale_y_bits != b.scale_y_bits {
+            return DisplayTopologyChange::Invalidated {
+                reason: "display scale_x/scale_y changed",
+            };
+        }
+    }
+    DisplayTopologyChange::Unchanged
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WindowServerGeometryAssessment {
+    GeometryStable {
+        bounds: WindowBounds,
+        samples: usize,
+        elapsed_ms: u64,
+    },
+    GeometryDrifted {
+        observed: WindowBounds,
+        expected: WindowBounds,
+        samples: usize,
+    },
+    GeometryIndeterminate {
+        reason: &'static str,
+        samples: usize,
+        elapsed_ms: u64,
+    },
+}
+
+/// Assesses WindowServer geometry via bounded multi-sample polling and full identity
+/// verification (never a single CGWindowListCopyWindowInfo read).
+pub fn assess_window_server_geometry<D, Discover, ProcessCheck, Now, Sleep>(
+    snapshot: &WindowSnapshot,
+    expected_bounds: &WindowBounds,
+    settle_config: WindowSettleConfig,
+    discover: Discover,
+    check_process: ProcessCheck,
+    now_fn: Now,
+    sleep_fn: Sleep,
+) -> WindowServerGeometryAssessment
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    Now: FnMut() -> std::time::Instant,
+    Sleep: FnMut(std::time::Duration),
+{
+    match wait_for_window_geometry_settle_with_clock(
+        snapshot,
+        expected_bounds,
+        settle_config,
+        discover,
+        check_process,
+        now_fn,
+        sleep_fn,
+    ) {
+        Ok(report) => WindowServerGeometryAssessment::GeometryStable {
+            bounds: report.window.bounds,
+            samples: report.samples,
+            elapsed_ms: report.elapsed_ms,
+        },
+        Err(WindowSettleError::UnexpectedSettledGeometry(diag)) => {
+            if let Some(observed) = diag.actual {
+                WindowServerGeometryAssessment::GeometryDrifted {
+                    observed,
+                    expected: diag.expected,
+                    samples: diag.samples,
+                }
+            } else {
+                WindowServerGeometryAssessment::GeometryIndeterminate {
+                    reason: "settled geometry missing actual bounds",
+                    samples: diag.samples,
+                    elapsed_ms: diag.elapsed_ms,
+                }
+            }
+        }
+        Err(WindowSettleError::WindowServerSettleTimeout(diag)) => {
+            if let Some(observed) = diag.actual {
+                WindowServerGeometryAssessment::GeometryDrifted {
+                    observed,
+                    expected: diag.expected,
+                    samples: diag.samples,
+                }
+            } else {
+                WindowServerGeometryAssessment::GeometryIndeterminate {
+                    reason: "WindowServer settle timeout",
+                    samples: diag.samples,
+                    elapsed_ms: diag.elapsed_ms,
+                }
+            }
+        }
+        Err(WindowSettleError::WindowServerGeometryUnstable(diag)) => {
+            WindowServerGeometryAssessment::GeometryIndeterminate {
+                reason: "WindowServer geometry unstable; blind retry prohibited",
+                samples: diag.samples,
+                elapsed_ms: diag.elapsed_ms,
+            }
+        }
+        Err(WindowSettleError::WindowDisappeared(diag)) => {
+            WindowServerGeometryAssessment::GeometryIndeterminate {
+                reason: "window disappeared during WindowServer assessment",
+                samples: diag.samples,
+                elapsed_ms: diag.elapsed_ms,
+            }
+        }
+        Err(WindowSettleError::WindowIdentityChanged { diagnostic, .. }) => {
+            WindowServerGeometryAssessment::GeometryIndeterminate {
+                reason: "window identity changed during WindowServer assessment",
+                samples: diagnostic.samples,
+                elapsed_ms: diagnostic.elapsed_ms,
+            }
+        }
+        Err(WindowSettleError::AmbiguousWindow {
+            elapsed_ms,
+            samples,
+            ..
+        }) => WindowServerGeometryAssessment::GeometryIndeterminate {
+            reason: "ambiguous window ID",
+            samples,
+            elapsed_ms,
+        },
+        Err(WindowSettleError::Discovery(_)) | Err(WindowSettleError::InvalidConfig) => {
+            WindowServerGeometryAssessment::GeometryIndeterminate {
+                reason: "discovery or config error during assessment",
+                samples: 0,
+                elapsed_ms: 0,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndeterminateAxOutcome {
+    AxTimeout {
+        role: DualWindowRole,
+        intended_target: WindowBounds,
+        elapsed_ms: u64,
+    },
+    OutcomeUnknown {
+        role: DualWindowRole,
+        intended_target: WindowBounds,
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IndeterminateRecoveryDecision {
+    ConfirmedAtOriginalNoRestore {
+        role: DualWindowRole,
+        observed: WindowBounds,
+    },
+    SafeRollbackCandidate {
+        role: DualWindowRole,
+        observed: WindowBounds,
+    },
+    AbortRequireRepreflight {
+        role: DualWindowRole,
+        reason: &'static str,
+        allow_ax_retry: bool,
+        allow_blind_restore: bool,
+    },
+}
+
+/// Resolves an `IndeterminateAxOutcome` strictly from fresh read-only evidence.
+/// Never retries AX writes, never restores without identity, never treats unknown
+/// geometry as original, and never reports unknown outcomes as success.
+pub fn resolve_indeterminate_ax_outcome<D, Discover, ProcessCheck, Now, Sleep>(
+    outcome: &IndeterminateAxOutcome,
+    identity: &VerifiedWindowIdentity,
+    original_bounds: &WindowBounds,
+    expected_topology: &DisplayTopologyFingerprint,
+    current_displays: &[DisplayGeometry],
+    live_jvm: &JvmLifecycleSnapshot,
+    settle_config: WindowSettleConfig,
+    discover: Discover,
+    check_process: ProcessCheck,
+    now_fn: Now,
+    sleep_fn: Sleep,
+) -> IndeterminateRecoveryDecision
+where
+    Discover: FnMut() -> Result<Vec<DiscoveredWindow>, D>,
+    ProcessCheck: FnMut(u32) -> (Option<PeerIdentity>, Option<ProcessStartTime>),
+    Now: FnMut() -> std::time::Instant,
+    Sleep: FnMut(std::time::Duration),
+{
+    let role = match outcome {
+        IndeterminateAxOutcome::AxTimeout { role, .. }
+        | IndeterminateAxOutcome::OutcomeUnknown { role, .. } => *role,
+    };
+
+    let current_topology = capture_display_topology_fingerprint(current_displays);
+    if let DisplayTopologyChange::Invalidated { reason } =
+        compare_display_topology(expected_topology, &current_topology)
+    {
+        return IndeterminateRecoveryDecision::AbortRequireRepreflight {
+            role,
+            reason,
+            allow_ax_retry: false,
+            allow_blind_restore: false,
+        };
+    }
+
+    let jvm_ok = live_jvm.pid == identity.pid
+        && live_jvm.peer_identity.as_ref() == Some(&identity.peer_identity)
+        && live_jvm.start_time.as_ref() == Some(&identity.start_time)
+        && matches!(live_jvm.liveness, JvmProcessLiveness::Running);
+    if !jvm_ok {
+        return IndeterminateRecoveryDecision::AbortRequireRepreflight {
+            role,
+            reason: "JVM exited, crashed, unresponsive, or identity unconfirmed",
+            allow_ax_retry: false,
+            allow_blind_restore: false,
+        };
+    }
+
+    let synthetic = DiscoveredWindow {
+        window_id: identity.window_id,
+        pid: identity.pid,
+        owner_name: identity.owner_name.clone(),
+        title: Some(identity.title.clone()),
+        bounds: original_bounds.clone(),
+    };
+    let target_bounds = match outcome {
+        IndeterminateAxOutcome::AxTimeout {
+            intended_target, ..
+        }
+        | IndeterminateAxOutcome::OutcomeUnknown {
+            intended_target, ..
+        } => intended_target.clone(),
+    };
+    let Ok(snap) = WindowSnapshot::new(&synthetic, target_bounds.clone()).map(|s| {
+        s.with_peer_identity(identity.peer_identity.clone())
+            .with_start_time(identity.start_time.clone())
+    }) else {
+        return IndeterminateRecoveryDecision::AbortRequireRepreflight {
+            role,
+            reason: "invalid bounds for read-only evidence snapshot",
+            allow_ax_retry: false,
+            allow_blind_restore: false,
+        };
+    };
+
+    match assess_window_server_geometry(
+        &snap,
+        &target_bounds,
+        settle_config,
+        discover,
+        check_process,
+        now_fn,
+        sleep_fn,
+    ) {
+        WindowServerGeometryAssessment::GeometryStable { bounds, .. } => {
+            if bounds_within_tolerance(&bounds, original_bounds, settle_config.tolerance) {
+                IndeterminateRecoveryDecision::ConfirmedAtOriginalNoRestore {
+                    role,
+                    observed: bounds,
+                }
+            } else {
+                IndeterminateRecoveryDecision::SafeRollbackCandidate {
+                    role,
+                    observed: bounds,
+                }
+            }
+        }
+        WindowServerGeometryAssessment::GeometryDrifted { observed, .. } => {
+            if bounds_within_tolerance(&observed, original_bounds, settle_config.tolerance) {
+                IndeterminateRecoveryDecision::ConfirmedAtOriginalNoRestore { role, observed }
+            } else {
+                IndeterminateRecoveryDecision::SafeRollbackCandidate { role, observed }
+            }
+        }
+        WindowServerGeometryAssessment::GeometryIndeterminate { reason, .. } => {
+            IndeterminateRecoveryDecision::AbortRequireRepreflight {
+                role,
+                reason,
+                allow_ax_retry: false,
+                allow_blind_restore: false,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayStatus {
+    Active,
+    ExitedUnexpectedly,
+    CleanupFailed { reason: &'static str },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KernelStatus {
+    Healthy,
+    AbnormalExit { reason: &'static str },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SystemConsistencyState {
+    ConsistentWithRustState,
+    DivergedFromRustState {
+        role: DualWindowRole,
+        rust_expected: WindowBounds,
+        os_observed: WindowBounds,
+    },
+    OverlayExited {
+        overlay_cleaned_up: bool,
+    },
+    RustKernelExited,
+    MinecraftJvmExited {
+        role: DualWindowRole,
+        liveness: JvmProcessLiveness,
+    },
+    RecoveryOutcomeUnknown {
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SystemRecoveryReport {
+    pub consistency: SystemConsistencyState,
+    pub final_tx_state: DualWindowTransactionState,
+    pub overlay_cleanup_attempted: bool,
+    pub overlay_cleaned_up: bool,
+    pub minecraft_windows_restored: bool,
+    pub requires_repreflight: bool,
+    pub transaction_ready: bool,
+    pub prohibited_actions_blocked: Vec<&'static str>,
+}
+
+/// Evaluates system-level Rust / OS / Overlay / Kernel consistency and produces a
+/// fail-closed recovery report. Overlay cleanup and Minecraft window restoration
+/// are tracked strictly separately.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_system_recovery(
+    plan: &DualWindowTransactionPlan,
+    rust_expected_frames: &DualWindowFrames,
+    os_observed_frames: Option<&DualWindowFrames>,
+    fabric_jvm: &JvmLifecycleSnapshot,
+    neoforge_jvm: &JvmLifecycleSnapshot,
+    expected_topology: &DisplayTopologyFingerprint,
+    current_displays: &[DisplayGeometry],
+    overlay_status: &OverlayStatus,
+    kernel_status: &KernelStatus,
+    indeterminate_outcome: Option<&IndeterminateAxOutcome>,
+    cleanup_overlay: impl FnOnce() -> Result<(), &'static str>,
+) -> SystemRecoveryReport {
+    let mut blocked = vec![
+        "real_ax_mutation_disabled",
+        "blind_ax_retry_prohibited",
+        "overlay_exit_not_window_restored",
+    ];
+
+    let mut overlay_cleanup_attempted = false;
+    let mut overlay_cleaned_up = matches!(overlay_status, OverlayStatus::Active);
+    if !matches!(overlay_status, OverlayStatus::Active) {
+        overlay_cleanup_attempted = true;
+        overlay_cleaned_up = cleanup_overlay().is_ok();
+    }
+
+    if let KernelStatus::AbnormalExit { .. } = kernel_status {
+        blocked.push("kernel_exit_fail_closed");
+        return SystemRecoveryReport {
+            consistency: SystemConsistencyState::RustKernelExited,
+            final_tx_state: DualWindowTransactionState::Aborted,
+            overlay_cleanup_attempted,
+            overlay_cleaned_up,
+            minecraft_windows_restored: false,
+            requires_repreflight: true,
+            transaction_ready: false,
+            prohibited_actions_blocked: blocked,
+        };
+    }
+
+    if let JvmLifecycleOutcome::Aborted { role, liveness, .. } = evaluate_dual_jvm_lifecycle(
+        &plan.fabric_identity,
+        &plan.neoforge_identity,
+        fabric_jvm,
+        neoforge_jvm,
+    ) {
+        blocked.push("jvm_unhealthy_no_advance_no_blind_restore");
+        return SystemRecoveryReport {
+            consistency: SystemConsistencyState::MinecraftJvmExited { role, liveness },
+            final_tx_state: DualWindowTransactionState::Aborted,
+            overlay_cleanup_attempted,
+            overlay_cleaned_up,
+            minecraft_windows_restored: false,
+            requires_repreflight: true,
+            transaction_ready: false,
+            prohibited_actions_blocked: blocked,
+        };
+    }
+
+    let current_topology = capture_display_topology_fingerprint(current_displays);
+    if let DisplayTopologyChange::Invalidated { reason } =
+        compare_display_topology(expected_topology, &current_topology)
+    {
+        blocked.push("display_topology_invalidated_plan");
+        return SystemRecoveryReport {
+            consistency: SystemConsistencyState::RecoveryOutcomeUnknown { reason },
+            final_tx_state: DualWindowTransactionState::Aborted,
+            overlay_cleanup_attempted,
+            overlay_cleaned_up,
+            minecraft_windows_restored: false,
+            requires_repreflight: true,
+            transaction_ready: false,
+            prohibited_actions_blocked: blocked,
+        };
+    }
+
+    if let Some(outcome) = indeterminate_outcome {
+        let reason = match outcome {
+            IndeterminateAxOutcome::AxTimeout { .. } => "AX operation timed out; outcome unknown",
+            IndeterminateAxOutcome::OutcomeUnknown { reason, .. } => reason,
+        };
+        return SystemRecoveryReport {
+            consistency: SystemConsistencyState::RecoveryOutcomeUnknown { reason },
+            final_tx_state: DualWindowTransactionState::RollbackIncomplete,
+            overlay_cleanup_attempted,
+            overlay_cleaned_up,
+            minecraft_windows_restored: false,
+            requires_repreflight: true,
+            transaction_ready: false,
+            prohibited_actions_blocked: blocked,
+        };
+    }
+
+    let Some(os_frames) = os_observed_frames else {
+        return SystemRecoveryReport {
+            consistency: SystemConsistencyState::RecoveryOutcomeUnknown {
+                reason: "OS geometry unavailable",
+            },
+            final_tx_state: DualWindowTransactionState::RollbackIncomplete,
+            overlay_cleanup_attempted,
+            overlay_cleaned_up,
+            minecraft_windows_restored: false,
+            requires_repreflight: true,
+            transaction_ready: false,
+            prohibited_actions_blocked: blocked,
+        };
+    };
+
+    if !bounds_within_tolerance(
+        &os_frames.fabric,
+        &rust_expected_frames.fabric,
+        GEOMETRY_TOLERANCE,
+    ) {
+        return SystemRecoveryReport {
+            consistency: SystemConsistencyState::DivergedFromRustState {
+                role: DualWindowRole::FabricAuthoritative,
+                rust_expected: rust_expected_frames.fabric.clone(),
+                os_observed: os_frames.fabric.clone(),
+            },
+            final_tx_state: DualWindowTransactionState::RollbackIncomplete,
+            overlay_cleanup_attempted,
+            overlay_cleaned_up,
+            minecraft_windows_restored: false,
+            requires_repreflight: true,
+            transaction_ready: false,
+            prohibited_actions_blocked: blocked,
+        };
+    }
+
+    if !bounds_within_tolerance(
+        &os_frames.neoforge,
+        &rust_expected_frames.neoforge,
+        GEOMETRY_TOLERANCE,
+    ) {
+        return SystemRecoveryReport {
+            consistency: SystemConsistencyState::DivergedFromRustState {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                rust_expected: rust_expected_frames.neoforge.clone(),
+                os_observed: os_frames.neoforge.clone(),
+            },
+            final_tx_state: DualWindowTransactionState::RollbackIncomplete,
+            overlay_cleanup_attempted,
+            overlay_cleaned_up,
+            minecraft_windows_restored: false,
+            requires_repreflight: true,
+            transaction_ready: false,
+            prohibited_actions_blocked: blocked,
+        };
+    }
+
+    if !matches!(overlay_status, OverlayStatus::Active) {
+        return SystemRecoveryReport {
+            consistency: SystemConsistencyState::OverlayExited { overlay_cleaned_up },
+            final_tx_state: DualWindowTransactionState::Aborted,
+            overlay_cleanup_attempted,
+            overlay_cleaned_up,
+            minecraft_windows_restored: false,
+            requires_repreflight: true,
+            transaction_ready: false,
+            prohibited_actions_blocked: blocked,
+        };
+    }
+
+    let at_original = bounds_within_tolerance(
+        &os_frames.fabric,
+        &plan.original_frames.fabric,
+        GEOMETRY_TOLERANCE,
+    ) && bounds_within_tolerance(
+        &os_frames.neoforge,
+        &plan.original_frames.neoforge,
+        GEOMETRY_TOLERANCE,
+    );
+
+    SystemRecoveryReport {
+        consistency: SystemConsistencyState::ConsistentWithRustState,
+        final_tx_state: if at_original {
+            DualWindowTransactionState::RolledBack
+        } else {
+            DualWindowTransactionState::Planned
+        },
+        overlay_cleanup_attempted,
+        overlay_cleaned_up,
+        minecraft_windows_restored: at_original,
+        requires_repreflight: false,
+        transaction_ready: false,
+        prohibited_actions_blocked: blocked,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum DualWindowFault {
     None,
@@ -5832,5 +6541,711 @@ mod execution_tests {
             1,
             "DualWindowPlanSeal must have a single issuer"
         );
+    }
+
+    // --- Stage B-8: System-Level Safety & Fault Recovery Tests ---
+
+    fn b8_live_jvms(plan: &DualWindowTransactionPlan) -> (JvmLifecycleSnapshot, JvmLifecycleSnapshot) {
+        (
+            JvmLifecycleSnapshot {
+                role: DualWindowRole::FabricAuthoritative,
+                pid: plan.fabric_identity.pid,
+                peer_identity: Some(plan.fabric_identity.peer_identity.clone()),
+                start_time: Some(plan.fabric_identity.start_time.clone()),
+                liveness: JvmProcessLiveness::Running,
+            },
+            JvmLifecycleSnapshot {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                pid: plan.neoforge_identity.pid,
+                peer_identity: Some(plan.neoforge_identity.peer_identity.clone()),
+                start_time: Some(plan.neoforge_identity.start_time.clone()),
+                liveness: JvmProcessLiveness::Running,
+            },
+        )
+    }
+
+    #[test]
+    fn b8_fabric_jvm_crash_aborts_without_advancing_or_restoring() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (mut f_jvm, n_jvm) = b8_live_jvms(&plan);
+        f_jvm.liveness = JvmProcessLiveness::Crashed { signal: Some(11) };
+
+        let out = evaluate_dual_jvm_lifecycle(
+            &plan.fabric_identity,
+            &plan.neoforge_identity,
+            &f_jvm,
+            &n_jvm,
+        );
+        assert!(matches!(
+            out,
+            JvmLifecycleOutcome::Aborted {
+                role: DualWindowRole::FabricAuthoritative,
+                liveness: JvmProcessLiveness::Crashed { signal: Some(11) },
+                allow_recovery_to_role: false,
+                allow_advance_other_window: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn b8_neoforge_jvm_crash_aborts_without_advancing_or_restoring() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, mut n_jvm) = b8_live_jvms(&plan);
+        n_jvm.liveness = JvmProcessLiveness::Crashed { signal: Some(6) };
+
+        let out = evaluate_dual_jvm_lifecycle(
+            &plan.fabric_identity,
+            &plan.neoforge_identity,
+            &f_jvm,
+            &n_jvm,
+        );
+        assert!(matches!(
+            out,
+            JvmLifecycleOutcome::Aborted {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                liveness: JvmProcessLiveness::Crashed { signal: Some(6) },
+                allow_recovery_to_role: false,
+                allow_advance_other_window: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn b8_fabric_jvm_exited_aborts_and_blocks_recovery() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (mut f_jvm, n_jvm) = b8_live_jvms(&plan);
+        f_jvm.liveness = JvmProcessLiveness::Exited { exit_code: Some(1) };
+
+        let out = evaluate_dual_jvm_lifecycle(
+            &plan.fabric_identity,
+            &plan.neoforge_identity,
+            &f_jvm,
+            &n_jvm,
+        );
+        assert!(matches!(
+            out,
+            JvmLifecycleOutcome::Aborted {
+                role: DualWindowRole::FabricAuthoritative,
+                liveness: JvmProcessLiveness::Exited { exit_code: Some(1) },
+                allow_recovery_to_role: false,
+                allow_advance_other_window: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn b8_jvm_pid_reuse_detected_as_identity_unconfirmed() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (mut f_jvm, n_jvm) = b8_live_jvms(&plan);
+        f_jvm.peer_identity.as_mut().unwrap().pid_version += 1;
+
+        let out = evaluate_dual_jvm_lifecycle(
+            &plan.fabric_identity,
+            &plan.neoforge_identity,
+            &f_jvm,
+            &n_jvm,
+        );
+        assert!(matches!(
+            out,
+            JvmLifecycleOutcome::Aborted {
+                role: DualWindowRole::FabricAuthoritative,
+                liveness: JvmProcessLiveness::IdentityUnconfirmed,
+                allow_recovery_to_role: false,
+                allow_advance_other_window: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn b8_jvm_unresponsive_is_distinct_from_exited() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, mut n_jvm) = b8_live_jvms(&plan);
+        n_jvm.liveness = JvmProcessLiveness::Unresponsive;
+
+        let out = evaluate_dual_jvm_lifecycle(
+            &plan.fabric_identity,
+            &plan.neoforge_identity,
+            &f_jvm,
+            &n_jvm,
+        );
+        match out {
+            JvmLifecycleOutcome::Aborted {
+                liveness,
+                allow_advance_other_window,
+                allow_recovery_to_role,
+                ..
+            } => {
+                assert_eq!(liveness, JvmProcessLiveness::Unresponsive);
+                assert_ne!(liveness, JvmProcessLiveness::Exited { exit_code: None });
+                assert!(!allow_advance_other_window);
+                assert!(!allow_recovery_to_role);
+            }
+            JvmLifecycleOutcome::Healthy => panic!("unresponsive JVM must abort"),
+        }
+    }
+
+    #[test]
+    fn b8_window_server_lag_settles_to_geometry_stable() {
+        let snap = test_snapshot_with_full_identity();
+        let w_orig = window(1);
+        let mut w_target = window(1);
+        w_target.bounds = snap.target_bounds.clone();
+        let seq = [w_orig, w_target.clone(), w_target];
+        let idx = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let res = assess_window_server_geometry(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || {
+                let mut i = idx.borrow_mut();
+                let item = seq[*i].clone();
+                *i += 1;
+                Ok::<_, &'static str>(vec![item])
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+        assert!(matches!(
+            res,
+            WindowServerGeometryAssessment::GeometryStable { samples: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn b8_window_disappeared_yields_geometry_indeterminate() {
+        let snap = test_snapshot_with_full_identity();
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let res = assess_window_server_geometry(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(Vec::<DiscoveredWindow>::new()),
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+        assert!(matches!(
+            res,
+            WindowServerGeometryAssessment::GeometryIndeterminate { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_window_geometry_drifted_assessed_as_geometry_drifted() {
+        let snap = test_snapshot_with_full_identity();
+        let mut w_drifted = window(1);
+        w_drifted.bounds = bounds(410.0, 410.0, 700.0, 900.0);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let res = assess_window_server_geometry(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![w_drifted.clone()]),
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+        assert!(matches!(
+            res,
+            WindowServerGeometryAssessment::GeometryDrifted { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_window_geometry_oscillating_yields_geometry_indeterminate() {
+        let snap = test_snapshot_with_full_identity();
+        let mut w_a = window(1);
+        w_a.bounds = bounds(10.0, 464.0, 700.0, 900.0);
+        let mut w_b = window(1);
+        w_b.bounds = bounds(320.0, 464.0, 700.0, 900.0);
+        let toggle = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let res = assess_window_server_geometry(
+            &snap,
+            &snap.target_bounds,
+            WindowSettleConfig::default(),
+            || {
+                let mut t = toggle.borrow_mut();
+                *t += 1;
+                Ok::<_, &'static str>(vec![if *t % 2 == 0 {
+                    w_a.clone()
+                } else {
+                    w_b.clone()
+                }])
+            },
+            |pid| (Some(test_identity(pid, 7)), Some(test_start_time(1_700_000_000))),
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+        assert!(matches!(
+            res,
+            WindowServerGeometryAssessment::GeometryIndeterminate { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_display_main_switch_invalidates_topology() {
+        let base = dual_displays();
+        let fp1 = capture_display_topology_fingerprint(&base);
+        let mut switched = base;
+        switched[0].is_main = false;
+        let fp2 = capture_display_topology_fingerprint(&switched);
+        assert!(matches!(
+            compare_display_topology(&fp1, &fp2),
+            DisplayTopologyChange::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_display_unplugged_invalidates_topology() {
+        let fp1 = capture_display_topology_fingerprint(&dual_displays());
+        let fp2 = capture_display_topology_fingerprint(&[]);
+        assert!(matches!(
+            compare_display_topology(&fp1, &fp2),
+            DisplayTopologyChange::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_display_hotplug_added_invalidates_topology() {
+        let mut displays = dual_displays();
+        let fp1 = capture_display_topology_fingerprint(&displays);
+        let mut second = displays[0].clone();
+        second.display_id = 2;
+        second.is_main = false;
+        second.bounds.x = 1470.0;
+        displays.push(second);
+        let fp2 = capture_display_topology_fingerprint(&displays);
+        assert!(matches!(
+            compare_display_topology(&fp1, &fp2),
+            DisplayTopologyChange::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_display_resolution_change_invalidates_topology() {
+        let mut displays = dual_displays();
+        let fp1 = capture_display_topology_fingerprint(&displays);
+        displays[0].pixel_width = 3840;
+        let fp2 = capture_display_topology_fingerprint(&displays);
+        assert!(matches!(
+            compare_display_topology(&fp1, &fp2),
+            DisplayTopologyChange::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_display_scale_change_invalidates_topology() {
+        let mut displays = dual_displays();
+        let fp1 = capture_display_topology_fingerprint(&displays);
+        displays[0].scale_x = 1.0;
+        let fp2 = capture_display_topology_fingerprint(&displays);
+        assert!(matches!(
+            compare_display_topology(&fp1, &fp2),
+            DisplayTopologyChange::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_display_origin_change_invalidates_topology() {
+        let mut displays = dual_displays();
+        let fp1 = capture_display_topology_fingerprint(&displays);
+        displays[0].bounds.x = -1470.0;
+        let fp2 = capture_display_topology_fingerprint(&displays);
+        assert!(matches!(
+            compare_display_topology(&fp1, &fp2),
+            DisplayTopologyChange::Invalidated { .. }
+        ));
+    }
+
+    #[test]
+    fn b8_ax_timeout_indeterminate_never_retries_blindly() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, _) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let outcome = IndeterminateAxOutcome::AxTimeout {
+            role: DualWindowRole::FabricAuthoritative,
+            intended_target: plan.target_frames.fabric.clone(),
+            elapsed_ms: 500,
+        };
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        // Window disappeared after AX timeout -> must abort, prohibit retry & blind restore.
+        let decision = resolve_indeterminate_ax_outcome(
+            &outcome,
+            &plan.fabric_identity,
+            &plan.original_frames.fabric,
+            &fp,
+            &dual_displays(),
+            &f_jvm,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(Vec::<DiscoveredWindow>::new()),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+        assert!(matches!(
+            decision,
+            IndeterminateRecoveryDecision::AbortRequireRepreflight {
+                role: DualWindowRole::FabricAuthoritative,
+                allow_ax_retry: false,
+                allow_blind_restore: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn b8_ax_outcome_unknown_with_oscillation_aborts_and_requires_repreflight() {
+        let (_, plan, mut windows, _) = build_valid_b5_plan();
+        let (f_jvm, _) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let outcome = IndeterminateAxOutcome::OutcomeUnknown {
+            role: DualWindowRole::FabricAuthoritative,
+            intended_target: plan.target_frames.fabric.clone(),
+            reason: "IPC channel dropped mid-AX",
+        };
+        let toggle = RefCell::new(0usize);
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let decision = resolve_indeterminate_ax_outcome(
+            &outcome,
+            &plan.fabric_identity,
+            &plan.original_frames.fabric,
+            &fp,
+            &dual_displays(),
+            &f_jvm,
+            WindowSettleConfig::default(),
+            || {
+                let mut t = toggle.borrow_mut();
+                *t += 1;
+                let mut w = windows[0].clone();
+                w.bounds.x = if *t % 2 == 0 { 10.0 } else { 300.0 };
+                Ok::<_, &'static str>(vec![w])
+            },
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+        assert!(matches!(
+            decision,
+            IndeterminateRecoveryDecision::AbortRequireRepreflight {
+                allow_ax_retry: false,
+                allow_blind_restore: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn b8_ax_outcome_unknown_confirmed_at_original_skips_restore() {
+        let (_, plan, windows, _) = build_valid_b5_plan();
+        let (f_jvm, _) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let outcome = IndeterminateAxOutcome::OutcomeUnknown {
+            role: DualWindowRole::FabricAuthoritative,
+            intended_target: plan.target_frames.fabric.clone(),
+            reason: "timeout before commit",
+        };
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let decision = resolve_indeterminate_ax_outcome(
+            &outcome,
+            &plan.fabric_identity,
+            &plan.original_frames.fabric,
+            &fp,
+            &dual_displays(),
+            &f_jvm,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![windows[0].clone()]),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+        assert!(matches!(
+            decision,
+            IndeterminateRecoveryDecision::ConfirmedAtOriginalNoRestore {
+                role: DualWindowRole::FabricAuthoritative,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn b8_ax_outcome_unknown_settled_at_target_becomes_safe_rollback_candidate() {
+        let (_, plan, mut windows, _) = build_valid_b5_plan();
+        windows[0].bounds = plan.target_frames.fabric.clone();
+        let (f_jvm, _) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let outcome = IndeterminateAxOutcome::AxTimeout {
+            role: DualWindowRole::FabricAuthoritative,
+            intended_target: plan.target_frames.fabric.clone(),
+            elapsed_ms: 500,
+        };
+        let base = std::time::Instant::now();
+        let elapsed = std::cell::Cell::new(std::time::Duration::ZERO);
+
+        let decision = resolve_indeterminate_ax_outcome(
+            &outcome,
+            &plan.fabric_identity,
+            &plan.original_frames.fabric,
+            &fp,
+            &dual_displays(),
+            &f_jvm,
+            WindowSettleConfig::default(),
+            || Ok::<_, &'static str>(vec![windows[0].clone()]),
+            dual_process_check,
+            || base + elapsed.get(),
+            |d| elapsed.set(elapsed.get() + d),
+        );
+        assert!(matches!(
+            decision,
+            IndeterminateRecoveryDecision::SafeRollbackCandidate {
+                role: DualWindowRole::FabricAuthoritative,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn b8_fabric_succeeded_neoforge_unknown_fails_closed() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, n_jvm) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let outcome = IndeterminateAxOutcome::OutcomeUnknown {
+            role: DualWindowRole::NeoForgeVisualDelegate,
+            intended_target: plan.target_frames.neoforge.clone(),
+            reason: "NeoForge AX outcome unknown after Fabric succeeded",
+        };
+        let report = evaluate_system_recovery(
+            &plan,
+            &plan.original_frames,
+            Some(&plan.target_frames),
+            &f_jvm,
+            &n_jvm,
+            &fp,
+            &dual_displays(),
+            &OverlayStatus::Active,
+            &KernelStatus::Healthy,
+            Some(&outcome),
+            || Ok(()),
+        );
+        assert_eq!(
+            report.final_tx_state,
+            DualWindowTransactionState::RollbackIncomplete
+        );
+        assert!(!report.minecraft_windows_restored);
+        assert!(report.requires_repreflight);
+        assert!(!report.transaction_ready);
+    }
+
+    #[test]
+    fn b8_rust_kernel_abnormal_exit_fails_closed() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, n_jvm) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let report = evaluate_system_recovery(
+            &plan,
+            &plan.original_frames,
+            Some(&plan.original_frames),
+            &f_jvm,
+            &n_jvm,
+            &fp,
+            &dual_displays(),
+            &OverlayStatus::Active,
+            &KernelStatus::AbnormalExit {
+                reason: "kernel panic",
+            },
+            None,
+            || Ok(()),
+        );
+        assert_eq!(report.consistency, SystemConsistencyState::RustKernelExited);
+        assert_eq!(report.final_tx_state, DualWindowTransactionState::Aborted);
+        assert!(!report.minecraft_windows_restored);
+        assert!(!report.transaction_ready);
+    }
+
+    #[test]
+    fn b8_swift_overlay_exited_cleans_up_without_claiming_windows_restored() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, n_jvm) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let report = evaluate_system_recovery(
+            &plan,
+            &plan.original_frames,
+            Some(&plan.original_frames),
+            &f_jvm,
+            &n_jvm,
+            &fp,
+            &dual_displays(),
+            &OverlayStatus::ExitedUnexpectedly,
+            &KernelStatus::Healthy,
+            None,
+            || Ok(()),
+        );
+        assert_eq!(
+            report.consistency,
+            SystemConsistencyState::OverlayExited {
+                overlay_cleaned_up: true,
+            }
+        );
+        assert!(report.overlay_cleanup_attempted);
+        assert!(report.overlay_cleaned_up);
+        assert!(!report.minecraft_windows_restored);
+        assert_eq!(report.final_tx_state, DualWindowTransactionState::Aborted);
+        assert!(report.requires_repreflight);
+        assert!(!report.transaction_ready);
+    }
+
+    #[test]
+    fn b8_overlay_cleanup_failure_reported_without_claiming_windows_restored() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, n_jvm) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let report = evaluate_system_recovery(
+            &plan,
+            &plan.original_frames,
+            Some(&plan.original_frames),
+            &f_jvm,
+            &n_jvm,
+            &fp,
+            &dual_displays(),
+            &OverlayStatus::CleanupFailed {
+                reason: "UDS socket stuck",
+            },
+            &KernelStatus::Healthy,
+            None,
+            || Err("cleanup_failed"),
+        );
+        assert_eq!(
+            report.consistency,
+            SystemConsistencyState::OverlayExited {
+                overlay_cleaned_up: false,
+            }
+        );
+        assert!(report.overlay_cleanup_attempted);
+        assert!(!report.overlay_cleaned_up);
+        assert!(!report.minecraft_windows_restored);
+        assert!(!report.transaction_ready);
+    }
+
+    #[test]
+    fn b8_os_fabric_geometry_diverged_from_rust_state_fails_closed() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, n_jvm) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let mut os_frames = plan.original_frames.clone();
+        os_frames.fabric.x += 40.0;
+
+        let report = evaluate_system_recovery(
+            &plan,
+            &plan.original_frames,
+            Some(&os_frames),
+            &f_jvm,
+            &n_jvm,
+            &fp,
+            &dual_displays(),
+            &OverlayStatus::Active,
+            &KernelStatus::Healthy,
+            None,
+            || Ok(()),
+        );
+        assert!(matches!(
+            report.consistency,
+            SystemConsistencyState::DivergedFromRustState {
+                role: DualWindowRole::FabricAuthoritative,
+                ..
+            }
+        ));
+        assert_eq!(
+            report.final_tx_state,
+            DualWindowTransactionState::RollbackIncomplete
+        );
+        assert!(!report.minecraft_windows_restored);
+        assert!(!report.transaction_ready);
+    }
+
+    #[test]
+    fn b8_os_neoforge_geometry_diverged_from_rust_state_fails_closed() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, n_jvm) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let mut os_frames = plan.original_frames.clone();
+        os_frames.neoforge.y += 40.0;
+
+        let report = evaluate_system_recovery(
+            &plan,
+            &plan.original_frames,
+            Some(&os_frames),
+            &f_jvm,
+            &n_jvm,
+            &fp,
+            &dual_displays(),
+            &OverlayStatus::Active,
+            &KernelStatus::Healthy,
+            None,
+            || Ok(()),
+        );
+        assert!(matches!(
+            report.consistency,
+            SystemConsistencyState::DivergedFromRustState {
+                role: DualWindowRole::NeoForgeVisualDelegate,
+                ..
+            }
+        ));
+        assert_eq!(
+            report.final_tx_state,
+            DualWindowTransactionState::RollbackIncomplete
+        );
+        assert!(!report.minecraft_windows_restored);
+        assert!(!report.transaction_ready);
+    }
+
+    #[test]
+    fn b8_consistent_original_state_reports_rolled_back_and_transaction_ready_false() {
+        let (_, plan, _, _) = build_valid_b5_plan();
+        let (f_jvm, n_jvm) = b8_live_jvms(&plan);
+        let fp = capture_display_topology_fingerprint(&dual_displays());
+        let report = evaluate_system_recovery(
+            &plan,
+            &plan.original_frames,
+            Some(&plan.original_frames),
+            &f_jvm,
+            &n_jvm,
+            &fp,
+            &dual_displays(),
+            &OverlayStatus::Active,
+            &KernelStatus::Healthy,
+            None,
+            || Ok(()),
+        );
+        assert_eq!(
+            report.consistency,
+            SystemConsistencyState::ConsistentWithRustState
+        );
+        assert_eq!(
+            report.final_tx_state,
+            DualWindowTransactionState::RolledBack
+        );
+        assert!(report.minecraft_windows_restored);
+        assert!(!report.requires_repreflight);
+        assert!(!report.transaction_ready);
     }
 }

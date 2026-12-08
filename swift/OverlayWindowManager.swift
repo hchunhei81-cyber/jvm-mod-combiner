@@ -127,6 +127,23 @@ final class OverlayWindowManager {
             }
 
             return window.snapshot
+
+        case .heartbeat:
+            for (id, host) in nativeHosts {
+                if var window = windows[id] {
+                    host.syncInto(&window)
+                    windows[id] = window
+                }
+            }
+            return nil
+
+        case .cleanupAll:
+            for host in nativeHosts.values {
+                host.close()
+            }
+            nativeHosts.removeAll()
+            windows.removeAll()
+            return nil
         }
     }
 

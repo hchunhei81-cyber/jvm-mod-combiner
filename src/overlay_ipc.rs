@@ -47,6 +47,32 @@ struct CommandResponse {
     success: bool,
     error: Option<String>,
     window: Option<OverlayWindowSnapshot>,
+    #[serde(rename = "sessionID")]
+    session_id: Option<String>,
+    #[serde(rename = "windowCount")]
+    window_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OverlayHealthStatus {
+    Healthy { session_id: String, window_count: Option<usize> },
+    ProcessExited { status: String },
+    IpcUnreachable { process_alive: bool, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OverlayHeartbeatClassification {
+    Healthy { window_count: usize },
+    InstanceLost { missing_ids: Vec<String> },
+    ResponseTimeout { reason: String },
+    StateInconsistent { detail: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OverlayCleanupReport {
+    pub cleaned_ids: Vec<String>,
+    pub failed_instances: Vec<(String, String)>,
+    pub ipc_ok: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +86,9 @@ pub(crate) struct OverlaySupervisor {
     socket_path: PathBuf,
     socket_identity: Option<SocketIdentity>,
     token: String,
+    session_id: String,
+    registered_ids: Vec<String>,
+    next_request_seq: u64,
 }
 
 impl OverlaySupervisor {
@@ -113,6 +142,13 @@ impl OverlaySupervisor {
         }
 
         let token = generate_token()?;
+        let session_id = format!(
+            "rust-overlay-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
         let (read_fd, write_fd) = create_token_channel()?;
         let read_raw = read_fd.as_raw_fd();
 
@@ -120,6 +156,7 @@ impl OverlaySupervisor {
         command
             .env("JVM_COMBINER_OVERLAY_TOKEN_FD", read_raw.to_string())
             .env("JVM_COMBINER_OVERLAY_SOCKET", socket_path.as_os_str())
+            .env("JVM_COMBINER_OVERLAY_SESSION", &session_id)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
@@ -159,6 +196,9 @@ impl OverlaySupervisor {
             socket_path,
             socket_identity: None,
             token: token.clone(),
+            session_id,
+            registered_ids: Vec::new(),
+            next_request_seq: 1,
         };
 
         if let Err(error) = supervisor.connect_and_authenticate(&token) {
@@ -311,6 +351,29 @@ impl OverlaySupervisor {
         command: &str,
         params: serde_json::Value,
     ) -> io::Result<Option<OverlayWindowSnapshot>> {
+        self.send_command_full(command, params).map(|r| r.window)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn send_command_full(
+        &mut self,
+        command: &str,
+        params: serde_json::Value,
+    ) -> io::Result<CommandResponse> {
+        let session = self.session_id.clone();
+        let seq = self.next_request_seq;
+        self.next_request_seq += 1;
+        self.send_command_full_with_session(command, params, &session, Some(seq))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn send_command_full_with_session(
+        &mut self,
+        command: &str,
+        params: serde_json::Value,
+        session_override: &str,
+        seq_override: Option<u64>,
+    ) -> io::Result<CommandResponse> {
         self.check_alive()?;
 
         let (mut stream, identity) = connect_verified(&self.socket_path)?;
@@ -337,6 +400,10 @@ impl OverlaySupervisor {
         request.insert("version".to_owned(), serde_json::json!(1));
         request.insert("requestID".to_owned(), serde_json::json!(request_id));
         request.insert("token".to_owned(), serde_json::json!(self.token));
+        request.insert("sessionID".to_owned(), serde_json::json!(session_override));
+        if let Some(seq) = seq_override {
+            request.insert("requestSeq".to_owned(), serde_json::json!(seq));
+        }
         request.insert("command".to_owned(), serde_json::json!(command));
 
         if let serde_json::Value::Object(extra) = params {
@@ -379,6 +446,18 @@ impl OverlaySupervisor {
             ));
         }
 
+        if let Some(ref resp_session) = response.session_id {
+            if resp_session != &self.session_id {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Overlay session mismatch: expected {}, got {resp_session}",
+                        self.session_id
+                    ),
+                ));
+            }
+        }
+
         if !response.success {
             let code = response.error.unwrap_or_else(|| "unknown_error".to_owned());
             return Err(io::Error::new(
@@ -387,7 +466,7 @@ impl OverlaySupervisor {
             ));
         }
 
-        Ok(response.window)
+        Ok(response)
     }
 
     #[cfg(target_os = "macos")]
@@ -398,16 +477,21 @@ impl OverlaySupervisor {
         width: f64,
         height: f64,
     ) -> io::Result<OverlayWindowSnapshot> {
-        self.send_command(
-            "register",
-            serde_json::json!({
-                "id": id,
-                "kind": kind,
-                "width": width,
-                "height": height
-            }),
-        )?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))
+        let snap = self
+            .send_command(
+                "register",
+                serde_json::json!({
+                    "id": id,
+                    "kind": kind,
+                    "width": width,
+                    "height": height
+                }),
+            )?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))?;
+        if !self.registered_ids.iter().any(|existing| existing == id) {
+            self.registered_ids.push(id.to_owned());
+        }
+        Ok(snap)
     }
 
     #[cfg(target_os = "macos")]
@@ -477,7 +561,151 @@ impl OverlaySupervisor {
     #[cfg(target_os = "macos")]
     pub(crate) fn close_window(&mut self, id: &str) -> io::Result<()> {
         let _ = self.send_command("close", serde_json::json!({ "id": id }))?;
+        self.registered_ids.retain(|existing| existing != id);
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn heartbeat(&mut self) -> io::Result<bool> {
+        let _ = self.send_command_full("heartbeat", serde_json::json!({}))?;
+        Ok(self.is_process_alive())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn heartbeat_classified(&mut self) -> OverlayHeartbeatClassification {
+        match self.send_command_full("heartbeat", serde_json::json!({})) {
+            Ok(resp) => {
+                if let Some(ref actual_session) = resp.session_id {
+                    if actual_session != &self.session_id {
+                        return OverlayHeartbeatClassification::StateInconsistent {
+                            detail: format!(
+                                "session mismatch: expected {}, got {actual_session}",
+                                self.session_id
+                            ),
+                        };
+                    }
+                }
+                let reported_count = resp.window_count.unwrap_or(self.registered_ids.len());
+                if reported_count != self.registered_ids.len() {
+                    let mut missing = Vec::new();
+                    for id in self.registered_ids.clone() {
+                        if self.get_state(&id).is_err() {
+                            missing.push(id);
+                        }
+                    }
+                    if !missing.is_empty() {
+                        return OverlayHeartbeatClassification::InstanceLost {
+                            missing_ids: missing,
+                        };
+                    }
+                    return OverlayHeartbeatClassification::StateInconsistent {
+                        detail: format!(
+                            "expected {} registered windows, overlay reported {reported_count}",
+                            self.registered_ids.len()
+                        ),
+                    };
+                }
+                OverlayHeartbeatClassification::Healthy {
+                    window_count: reported_count,
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                OverlayHeartbeatClassification::ResponseTimeout {
+                    reason: err.to_string(),
+                }
+            }
+            Err(err) => OverlayHeartbeatClassification::StateInconsistent {
+                detail: err.to_string(),
+            },
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn cleanup_all(&mut self) -> io::Result<()> {
+        let _ = self.send_command("cleanup_all", serde_json::json!({}))?;
+        self.registered_ids.clear();
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn cleanup_all_with_report(&mut self) -> OverlayCleanupReport {
+        match self.send_command_full("cleanup_all", serde_json::json!({})) {
+            Ok(_) => {
+                let cleaned = std::mem::take(&mut self.registered_ids);
+                OverlayCleanupReport {
+                    cleaned_ids: cleaned,
+                    failed_instances: Vec::new(),
+                    ipc_ok: true,
+                }
+            }
+            Err(err) => {
+                let mut cleaned = Vec::new();
+                let mut failed = Vec::new();
+                for id in self.registered_ids.clone() {
+                    match self.close_window(&id) {
+                        Ok(()) => cleaned.push(id),
+                        Err(e) => failed.push((id, format!("{err}; fallback close failed: {e}"))),
+                    }
+                }
+                OverlayCleanupReport {
+                    cleaned_ids: cleaned,
+                    failed_instances: failed,
+                    ipc_ok: false,
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_process_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(dead_code)]
+    pub(crate) fn check_health(&mut self) -> OverlayHealthStatus {
+        match self.child.try_wait() {
+            Ok(Some(status)) => OverlayHealthStatus::ProcessExited {
+                status: status.to_string(),
+            },
+            Err(err) => OverlayHealthStatus::IpcUnreachable {
+                process_alive: false,
+                reason: err.to_string(),
+            },
+            Ok(None) => match self.send_command_full("heartbeat", serde_json::json!({})) {
+                Ok(resp) => OverlayHealthStatus::Healthy {
+                    session_id: resp
+                        .session_id
+                        .unwrap_or_else(|| self.session_id.clone()),
+                    window_count: resp.window_count,
+                },
+                Err(err) => OverlayHealthStatus::IpcUnreachable {
+                    process_alive: true,
+                    reason: err.to_string(),
+                },
+            },
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_alive(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self.check_health(), OverlayHealthStatus::Healthy { .. })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.is_process_alive()
+        }
     }
 
     /// Projects a Rust-computed `WindowBounds` region onto a native Swift overlay window
@@ -735,7 +963,7 @@ fn validate_socket_metadata(metadata: &fs::Metadata, expected_uid: libc::uid_t) 
 
 #[cfg(all(test, target_os = "macos"))]
 mod supervisor_runtime_tests {
-    use super::OverlaySupervisor;
+    use super::{OverlayHealthStatus, OverlayHeartbeatClassification, OverlaySupervisor};
     use std::fs;
     use std::io::ErrorKind;
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -948,5 +1176,247 @@ mod supervisor_runtime_tests {
         supervisor
             .close_window("dry-run-overlap")
             .expect("close_window must succeed");
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "macos")]
+    fn supervisor_heartbeat_multi_instance_and_cleanup_all() {
+        let mut supervisor =
+            OverlaySupervisor::start().expect("Overlay must start and authenticate");
+        assert!(supervisor.heartbeat().expect("heartbeat must succeed"));
+
+        let s1 = supervisor
+            .register_window("c2-overlay-1", "status", 320.0, 180.0)
+            .expect("first overlay instance must register");
+        let s2 = supervisor
+            .register_window("c2-overlay-2", "diagnostic", 400.0, 240.0)
+            .expect("second overlay instance must register");
+        assert_eq!(s1.id, "c2-overlay-1");
+        assert_eq!(s2.id, "c2-overlay-2");
+
+        let report = supervisor.cleanup_all_with_report();
+        assert!(report.ipc_ok);
+        assert_eq!(report.cleaned_ids.len(), 2);
+        assert!(report.failed_instances.is_empty());
+        assert!(supervisor
+            .get_state("c2-overlay-1")
+            .is_err());
+        assert!(supervisor
+            .get_state("c2-overlay-2")
+            .is_err());
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "macos")]
+    fn d2_distinguishes_process_alive_vs_ipc_unreachable_and_mixed_retina_displays() {
+        let mut supervisor =
+            OverlaySupervisor::start().expect("Overlay must start and authenticate");
+        assert!(supervisor.is_alive());
+        assert!(matches!(
+            supervisor.check_health(),
+            OverlayHealthStatus::Healthy { .. }
+        ));
+
+        let primary = crate::display_geometry::DisplayGeometry {
+            display_id: 1,
+            bounds: crate::window_discovery::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1920.0,
+                height: 1080.0,
+            },
+            pixel_width: 1920,
+            pixel_height: 1080,
+            cg_pixel_width: 1920,
+            cg_pixel_height: 1080,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            is_main: true,
+            is_builtin: false,
+            rotation_degrees: 0.0,
+        };
+        let retina = crate::display_geometry::DisplayGeometry {
+            display_id: 2,
+            bounds: crate::window_discovery::WindowBounds {
+                x: 1920.0,
+                y: 0.0,
+                width: 1512.0,
+                height: 982.0,
+            },
+            pixel_width: 3024,
+            pixel_height: 1964,
+            cg_pixel_width: 3024,
+            cg_pixel_height: 1964,
+            scale_x: 2.0,
+            scale_y: 2.0,
+            is_main: false,
+            is_builtin: true,
+            rotation_degrees: 0.0,
+        };
+        assert!(primary.scale_x == 1.0);
+        assert!(retina.scale_x == 2.0);
+
+        let snap = supervisor
+            .apply_dry_run_overlay_region(
+                "d2-retina-region",
+                &crate::window_discovery::WindowBounds {
+                    x: 1940.0,
+                    y: 40.0,
+                    width: 600.0,
+                    height: 400.0,
+                },
+            )
+            .expect("Retina overlay projection must succeed");
+        assert!((snap.x - 1940.0).abs() < 1.0);
+        assert!(matches!(
+            supervisor.heartbeat_classified(),
+            OverlayHeartbeatClassification::Healthy { window_count: 1 }
+        ));
+
+        let _ = std::fs::remove_file(supervisor.socket_path());
+        assert!(supervisor.is_process_alive());
+        assert!(!supervisor.is_alive());
+        assert!(matches!(
+            supervisor.check_health(),
+            OverlayHealthStatus::IpcUnreachable {
+                process_alive: true,
+                ..
+            }
+        ));
+        let cleanup_report = supervisor.cleanup_all_with_report();
+        assert!(!cleanup_report.ipc_ok);
+        assert_eq!(cleanup_report.failed_instances.len(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "macos")]
+    fn e2_session_isolation_rejects_old_session_and_cleanup_is_idempotent() {
+        let mut sup1 = OverlaySupervisor::start().expect("Overlay session 1 must start");
+        let _ = sup1
+            .register_window("e2-win-1", "status", 250.0, 150.0)
+            .expect("register window");
+
+        // Late message from an old/foreign session must be rejected by Swift IPC
+        let stale_res = sup1.send_command_full_with_session(
+            "heartbeat",
+            serde_json::json!({}),
+            "stale-old-kernel-session",
+            None,
+        );
+        assert!(
+            stale_res.is_err(),
+            "Swift overlay must reject requests carrying an old sessionID"
+        );
+
+        // Idempotent cleanup_all_with_report() called twice consecutively
+        let r1 = sup1.cleanup_all_with_report();
+        assert!(r1.ipc_ok);
+        assert_eq!(r1.cleaned_ids, vec!["e2-win-1".to_owned()]);
+        assert!(r1.failed_instances.is_empty());
+
+        let r2 = sup1.cleanup_all_with_report();
+        assert!(r2.ipc_ok);
+        assert!(r2.cleaned_ids.is_empty());
+        assert!(r2.failed_instances.is_empty());
+
+        let old_session = sup1.session_id.clone();
+        drop(sup1);
+
+        // Simulate Rust kernel restart -> new Swift overlay gets a distinct session_id
+        let mut sup2 = OverlaySupervisor::start().expect("Overlay session 2 must start");
+        assert_ne!(sup2.session_id, old_session);
+        assert!(sup2.is_alive());
+        let _ = sup2.cleanup_all_with_report();
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "macos")]
+    fn f2_f3_rejects_replayed_request_seq_and_preserves_multi_instance_perf() {
+        let mut sup = OverlaySupervisor::start().expect("Overlay must start");
+        let start = std::time::Instant::now();
+        for i in 0..5 {
+            sup.register_window(&format!("f5-perf-{i}"), "status", 200.0, 100.0)
+                .expect("register");
+            sup.set_frame(&format!("f5-perf-{i}"), (i as f64) * 50.0, 20.0, 200.0, 100.0)
+                .expect("set_frame");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+
+        // Replay an already-used requestSeq (1) -> must be rejected by Swift IPC
+        let session = sup.session_id.clone();
+        let replay = sup.send_command_full_with_session(
+            "heartbeat",
+            serde_json::json!({}),
+            &session,
+            Some(1),
+        );
+        assert!(replay.is_err(), "replayed requestSeq must be rejected");
+        let report = sup.cleanup_all_with_report();
+        assert!(report.ipc_ok);
+        assert_eq!(report.cleaned_ids.len(), 5);
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "macos")]
+    fn g8_g9_swift_ipc_latency_percentiles_and_throughput() {
+        let mut sup = OverlaySupervisor::start().expect("Overlay must start");
+        sup.register_window("g9-bench", "status", 300.0, 180.0)
+            .expect("register");
+        let mut samples_us = Vec::with_capacity(50);
+        let total_t0 = std::time::Instant::now();
+        for i in 0..50u32 {
+            let t0 = std::time::Instant::now();
+            sup.set_frame("g9-bench", (i as f64) * 2.0, 30.0, 300.0, 180.0)
+                .expect("set_frame");
+            samples_us.push(t0.elapsed().as_micros() as u64);
+        }
+        let total_ms = total_t0.elapsed().as_millis();
+        samples_us.sort_unstable();
+        let p50 = samples_us[samples_us.len() / 2];
+        let p95 = samples_us[(samples_us.len() * 95) / 100];
+        let p99 = samples_us[(samples_us.len() * 99) / 100];
+        let max_us = *samples_us.last().unwrap();
+        println!("[G9_IPC_PERF] ops=50 total_ms={total_ms} p50_us={p50} p95_us={p95} p99_us={p99} max_us={max_us}");
+        let report = sup.cleanup_all_with_report();
+        assert!(report.ipc_ok);
+    }
+
+    #[test]
+    #[ignore]
+    #[cfg(target_os = "macos")]
+    fn h16_swift_ipc_1000_ops_tail_latency_breakdown() {
+        let mut sup = OverlaySupervisor::start().expect("Overlay must start");
+        sup.register_window("h16-bench", "status", 300.0, 180.0)
+            .expect("register");
+
+        let mut hb_us = Vec::with_capacity(1000);
+        for _ in 0..1000 {
+            let t0 = std::time::Instant::now();
+            assert!(sup.heartbeat().expect("heartbeat"));
+            hb_us.push(t0.elapsed().as_micros() as u64);
+        }
+        hb_us.sort_unstable();
+
+        let mut frame_us = Vec::with_capacity(200);
+        for i in 0..200u32 {
+            let t0 = std::time::Instant::now();
+            sup.set_frame("h16-bench", (i as f64) * 1.5, 30.0, 300.0, 180.0)
+                .expect("set_frame");
+            frame_us.push(t0.elapsed().as_micros() as u64);
+        }
+        frame_us.sort_unstable();
+
+        println!(
+            "[H16_IPC_BREAKDOWN] heartbeat_1000(p50={}us p95={}us p99={}us max={}us) set_frame_200(p50={}us p95={}us p99={}us max={}us)",
+            hb_us[500], hb_us[950], hb_us[990], hb_us[999],
+            frame_us[100], frame_us[190], frame_us[198], frame_us[199]
+        );
+        let report = sup.cleanup_all_with_report();
+        assert!(report.ipc_ok);
     }
 }

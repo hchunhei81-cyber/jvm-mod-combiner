@@ -36,6 +36,8 @@ fn compile_stage_n_agent_jar(work: &Path, java_bin: &Path) -> PathBuf {
         .arg("java_agent/WorldEntityLifecycle.java")
         .arg("java_agent/VisualRenderBridge.java")
         .arg("java_agent/MechanicalBridge.java")
+        .arg("java_agent/MechanicalCommand.java")
+        .arg("java_agent/PersistentMechanicalLedger.java")
         .status()
         .expect("javac must run");
     assert!(compile.success(), "Stage N Java agent must compile");

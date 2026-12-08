@@ -14,9 +14,247 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use crate::window_orchestrator::lifecycle::LoaderKind;
 
 pub const COMMAND_SCHEMA_VERSION: u32 = 1;
+pub const LEDGER_FORMAT_VERSION: u32 = 1;
 pub const MAX_ID_LEN: usize = 128;
 pub const MAX_TARGET_RPM: u32 = 256;
 pub const REAL_GUI_INPUT_INJECTION_ENABLED: bool = false;
+pub const REAL_CROSS_PROCESS_MECH_EXEC_ENABLED: bool = false;
+pub const AUTH_MODE_LABEL: &str = "fnv1a_test_non_cryptographic";
+pub const HMAC_AUTH_MODE_LABEL: &str = "hmac_sha256_v1";
+
+// ───────────────────────── P2-2-01..08 HMAC-SHA256 ─────────────────────────
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut state: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut buf = Vec::with_capacity(data.len() + 72);
+    buf.extend_from_slice(data);
+    buf.push(0x80);
+    while (buf.len() % 64) != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in buf.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_pad = [0u8; 64];
+    if key.len() > 64 {
+        let hk = sha256(key);
+        k_pad[..32].copy_from_slice(&hk);
+    } else {
+        k_pad[..key.len()].copy_from_slice(key);
+    }
+    let mut i_key_pad = [0x36u8; 64];
+    let mut o_key_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        i_key_pad[i] ^= k_pad[i];
+        o_key_pad[i] ^= k_pad[i];
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    inner.extend_from_slice(&i_key_pad);
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256(&inner);
+
+    let mut outer = Vec::with_capacity(64 + 32);
+    outer.extend_from_slice(&o_key_pad);
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// P2-2-07: Constant-time byte comparison (no early exit on mismatch).
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// P2-2-04: Generates a fresh 256-bit ephemeral session key from `/dev/urandom`.
+pub fn generate_ephemeral_session_key() -> Result<[u8; 32], std::io::Error> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom")?;
+    let mut key = [0u8; 32];
+    f.read_exact(&mut key)?;
+    Ok(key)
+}
+
+/// P2-2-03: Canonical wire encoding shared bit-for-bit with Java `MechanicalCommand.canonicalWireString`.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_wire_string(
+    schema_version: u32,
+    transaction_id: &str,
+    client_loader: &str,
+    session_id: &str,
+    authority_epoch: u64,
+    world_epoch: u64,
+    client_seq: u64,
+    target_structure_id: &str,
+    expected_structure_version: u64,
+    target_entity_id: &str,
+    expected_node_version: u64,
+    kind: &str,
+    arg: &str,
+    issued_at_ms: u64,
+    ttl_ms: u64,
+) -> String {
+    format!(
+        "{schema_version}|{transaction_id}|{client_loader}|{session_id}|{authority_epoch}|{world_epoch}|{client_seq}|{target_structure_id}|{expected_structure_version}|{target_entity_id}|{expected_node_version}|{kind}|{arg}|{issued_at_ms}|{ttl_ms}"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compute_wire_hmac_hex(
+    key: &[u8],
+    schema_version: u32,
+    transaction_id: &str,
+    client_loader: &str,
+    session_id: &str,
+    authority_epoch: u64,
+    world_epoch: u64,
+    client_seq: u64,
+    target_structure_id: &str,
+    expected_structure_version: u64,
+    target_entity_id: &str,
+    expected_node_version: u64,
+    kind: &str,
+    arg: &str,
+    issued_at_ms: u64,
+    ttl_ms: u64,
+) -> String {
+    let canon = canonical_wire_string(
+        schema_version,
+        transaction_id,
+        client_loader,
+        session_id,
+        authority_epoch,
+        world_epoch,
+        client_seq,
+        target_structure_id,
+        expected_structure_version,
+        target_entity_id,
+        expected_node_version,
+        kind,
+        arg,
+        issued_at_ms,
+        ttl_ms,
+    );
+    bytes_to_hex(&hmac_sha256(key, canon.as_bytes()))
+}
+
+/// P2-2-05 / P2-2-06: Key manager binding active key to authority_epoch and revoking old keys.
+#[derive(Debug, Clone)]
+pub struct HmacKeyManager {
+    pub active_session_id: String,
+    pub active_authority_epoch: u64,
+    active_key: [u8; 32],
+    pub revoked_epochs: HashSet<u64>,
+}
+
+impl HmacKeyManager {
+    pub fn new(session_id: impl Into<String>, authority_epoch: u64, key: [u8; 32]) -> Self {
+        Self {
+            active_session_id: session_id.into(),
+            active_authority_epoch: authority_epoch,
+            active_key: key,
+            revoked_epochs: HashSet::new(),
+        }
+    }
+
+    pub fn rotate(&mut self, new_session_id: impl Into<String>, new_key: [u8; 32]) {
+        self.revoked_epochs.insert(self.active_authority_epoch);
+        self.active_authority_epoch += 1;
+        self.active_session_id = new_session_id.into();
+        self.active_key = new_key;
+    }
+
+    pub fn verify_hex(&self, session_id: &str, authority_epoch: u64, msg: &str, mac_hex: &str) -> Result<(), CommandReject> {
+        if self.revoked_epochs.contains(&authority_epoch) || authority_epoch != self.active_authority_epoch {
+            return Err(CommandReject::StaleSession);
+        }
+        if session_id != self.active_session_id || mac_hex.is_empty() {
+            return Err(CommandReject::AuthFailed);
+        }
+        let expected = bytes_to_hex(&hmac_sha256(&self.active_key, msg.as_bytes()));
+        if !constant_time_eq(expected.as_bytes(), mac_hex.as_bytes()) {
+            return Err(CommandReject::AuthFailed);
+        }
+        Ok(())
+    }
+}
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
@@ -26,6 +264,31 @@ fn fnv1a(bytes: &[u8], mut h: u64) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+/// Shared Rust/Java FNV-1a test tag over the canonical wire fields (`AUTH_MODE_LABEL`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_wire_tag(
+    session_key: u64,
+    schema_version: u32,
+    transaction_id: &str,
+    client_loader: &str,
+    session_id: &str,
+    world_epoch: u64,
+    client_seq: u64,
+    target_structure_id: &str,
+    expected_structure_version: u64,
+    target_entity_id: &str,
+    expected_node_version: u64,
+    kind: &str,
+    arg: &str,
+    issued_at_ms: u64,
+    ttl_ms: u64,
+) -> u64 {
+    let canon = format!(
+        "{schema_version}|{transaction_id}|{client_loader}|{session_id}|{world_epoch}|{client_seq}|{target_structure_id}|{expected_structure_version}|{target_entity_id}|{expected_node_version}|{kind}|{arg}|{issued_at_ms}|{ttl_ms}"
+    );
+    fnv1a(canon.as_bytes(), fnv1a(&session_key.to_le_bytes(), FNV_OFFSET))
 }
 
 // ───────────────────────── P-1 / P-5 command schema ─────────────────────────
@@ -816,6 +1079,95 @@ impl StagePCertificationReadiness {
     }
 }
 
+/// P2-20: Independent multi-tier verification boundaries (never cross-inferred).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StageP21CertificationReadiness {
+    pub protocol_verified: bool,
+    pub java_agent_integration_verified: bool,
+    pub three_jvm_e2e_verified: bool,
+    pub crash_recovery_verified: bool,
+    pub thirty_minutes_soak_verified: bool,
+    pub two_hours_soak_verified: bool,
+    pub eight_hours_soak_verified: bool,
+    pub hmac_auth_upgraded: bool,
+}
+
+impl StageP21CertificationReadiness {
+    pub fn p2_1_verified(&self, mutation_gate: bool, transaction_ready: bool, ax_executor: bool) -> bool {
+        !mutation_gate
+            && !transaction_ready
+            && !ax_executor
+            && !REAL_GUI_INPUT_INJECTION_ENABLED
+            && !REAL_CROSS_PROCESS_MECH_EXEC_ENABLED
+            && self.protocol_verified
+            && self.java_agent_integration_verified
+            && self.three_jvm_e2e_verified
+            && self.crash_recovery_verified
+    }
+
+    pub fn real_cross_process_exec_allowed(&self) -> bool {
+        REAL_CROSS_PROCESS_MECH_EXEC_ENABLED && self.hmac_auth_upgraded
+    }
+}
+
+/// P2-2-20: Stage P2-2 Independent Certification Gate (HMAC-SHA256 + WAL Checkpoint/Compaction).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StageP22CertificationReadiness {
+    pub protocol_verified: bool,
+    pub hmac_auth_verified: bool,
+    pub wal_checkpoint_compaction_verified: bool,
+    pub three_jvm_e2e_verified: bool,
+    pub crash_recovery_verified: bool,
+    pub thirty_minutes_soak_verified: bool,
+    pub two_hours_soak_verified: bool,
+    pub eight_hours_soak_verified: bool,
+}
+
+impl StageP22CertificationReadiness {
+    pub fn p2_2_verified(&self, mutation_gate: bool, transaction_ready: bool, ax_executor: bool) -> bool {
+        !mutation_gate
+            && !transaction_ready
+            && !ax_executor
+            && !REAL_GUI_INPUT_INJECTION_ENABLED
+            && self.protocol_verified
+            && self.hmac_auth_verified
+            && self.wal_checkpoint_compaction_verified
+            && self.three_jvm_e2e_verified
+            && self.crash_recovery_verified
+    }
+}
+
+/// P2-3-41..50: Stage P2-3 Independent Certification Gate (Mechanical Runtime Durability & Distributed Recovery).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StageP23CertificationReadiness {
+    pub wal_crash_window_verified: bool,
+    pub hmac_lifecycle_verified: bool,
+    pub distributed_databus_recovery_verified: bool,
+    pub mechanical_identity_consistency_verified: bool,
+    pub overlay_tui_durability_verified: bool,
+    pub three_jvm_e2e_verified: bool,
+    pub thirty_minutes_soak_verified: bool,
+    pub two_hours_soak_verified: bool,
+    pub eight_hours_soak_verified: bool,
+    pub real_create_drivetrain_calibrated: bool,
+}
+
+impl StageP23CertificationReadiness {
+    pub fn p2_3_verified(&self, mutation_gate: bool, transaction_ready: bool, ax_executor: bool) -> bool {
+        !mutation_gate
+            && !transaction_ready
+            && !ax_executor
+            && !REAL_GUI_INPUT_INJECTION_ENABLED
+            && !REAL_CROSS_PROCESS_MECH_EXEC_ENABLED
+            && self.wal_crash_window_verified
+            && self.hmac_lifecycle_verified
+            && self.distributed_databus_recovery_verified
+            && self.mechanical_identity_consistency_verified
+            && self.overlay_tui_durability_verified
+            && self.three_jvm_e2e_verified
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,5 +1478,51 @@ mod tests {
         let mut partial = ready;
         partial.chaos_verified = false;
         assert!(!partial.automation_ready(false, false, false));
+    }
+
+    #[test]
+    fn p2_2_hmac_sha256_rfc4231_constant_time_and_key_rotation() {
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac = bytes_to_hex(&hmac_sha256(b"Jefe", b"what do ya want for nothing?"));
+        assert_eq!(mac, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+        assert!(constant_time_eq(mac.as_bytes(), mac.as_bytes()));
+        assert!(!constant_time_eq(mac.as_bytes(), b"5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3844"));
+
+        let k1 = generate_ephemeral_session_key().unwrap();
+        let k2 = generate_ephemeral_session_key().unwrap();
+        assert_ne!(k1, k2);
+
+        let mut km = HmacKeyManager::new("sess-1", 1, k1);
+        let m1 = bytes_to_hex(&hmac_sha256(&k1, b"cmd-payload"));
+        assert!(km.verify_hex("sess-1", 1, "cmd-payload", &m1).is_ok());
+        assert_eq!(km.verify_hex("sess-1", 1, "cmd-payload", ""), Err(CommandReject::AuthFailed));
+
+        km.rotate("sess-2", k2);
+        assert_eq!(km.verify_hex("sess-1", 1, "cmd-payload", &m1), Err(CommandReject::StaleSession));
+        assert_eq!(km.verify_hex("sess-2", 2, "cmd-payload", &m1), Err(CommandReject::AuthFailed));
+        let m2 = bytes_to_hex(&hmac_sha256(&k2, b"cmd-payload"));
+        assert!(km.verify_hex("sess-2", 2, "cmd-payload", &m2).is_ok());
+    }
+
+    #[test]
+    fn p2_3_certification_gate_and_revoked_key_rejection() {
+        let mut ready = StageP23CertificationReadiness {
+            wal_crash_window_verified: true,
+            hmac_lifecycle_verified: true,
+            distributed_databus_recovery_verified: true,
+            mechanical_identity_consistency_verified: true,
+            overlay_tui_durability_verified: true,
+            three_jvm_e2e_verified: true,
+            thirty_minutes_soak_verified: true,
+            two_hours_soak_verified: false,
+            eight_hours_soak_verified: false,
+            real_create_drivetrain_calibrated: false,
+        };
+        assert!(ready.p2_3_verified(false, false, false));
+        assert!(!ready.p2_3_verified(true, false, false));
+        assert!(!ready.p2_3_verified(false, true, false));
+        assert!(!ready.p2_3_verified(false, false, true));
+        ready.wal_crash_window_verified = false;
+        assert!(!ready.p2_3_verified(false, false, false));
     }
 }

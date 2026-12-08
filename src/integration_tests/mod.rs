@@ -17,3 +17,6 @@ pub mod stage_m_certification;
 pub mod stage_n_visual_runtime;
 pub mod stage_n1_graphical_client;
 pub mod stage_o_mechanical_runtime;
+pub mod stage_p2_1_ledger_recovery;
+pub mod stage_p2_2_hmac_wal_e2e;
+pub mod stage_p2_3_durability_recovery;

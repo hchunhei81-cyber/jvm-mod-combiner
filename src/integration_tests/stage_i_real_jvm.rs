@@ -174,6 +174,8 @@ fn i3_i7_real_jvm_agent_premain_uds_handshake_process_verified() {
         .arg("java_agent/WorldEntityLifecycle.java")
         .arg("java_agent/VisualRenderBridge.java")
         .arg("java_agent/MechanicalBridge.java")
+        .arg("java_agent/MechanicalCommand.java")
+        .arg("java_agent/PersistentMechanicalLedger.java")
         .status()
         .expect("javac must run");
     assert!(compile.success(), "CombinerBusAgent.java must compile");

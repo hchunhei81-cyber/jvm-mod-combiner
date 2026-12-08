@@ -372,3 +372,59 @@ test("P-18: automation readiness requires all evidence and blocks real GUI injec
     false,
   );
 });
+
+test("P2-19: TUI exposes ledger watermark, authority epoch, indeterminate count, and recovery", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    ledgerWatermark: 3,
+    ledgerAuthorityEpoch: 2,
+    ledgerIndeterminateCount: 1,
+    ledgerCrashRecoveryVerified: true,
+    ledgerAuthMode: "fnv1a_test_non_cryptographic",
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.ledgerWatermark, 3);
+  assert.equal(dash.mechanicalAutomation.ledgerAuthorityEpoch, 2);
+  assert.equal(dash.mechanicalAutomation.ledgerIndeterminateCount, 1);
+  assert.equal(dash.mechanicalAutomation.crashRecoveryVerified, true);
+  assert.equal(dash.mechanicalAutomation.authMode, "fnv1a_test_non_cryptographic");
+});
+
+test("P2-2-19: TUI tracks HMAC status, key rotation, checkpoint compaction, and symlink safety", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    ledgerAuthMode: "hmac_sha256_v1",
+    hmacAuthVerified: true,
+    keyRotationCount: 1,
+    checkpointCount: 1,
+    walCompactionCount: 1,
+    symlinkSafetyVerified: true,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.authMode, "hmac_sha256_v1");
+  assert.equal(dash.mechanicalAutomation.hmacAuthVerified, true);
+  assert.equal(dash.mechanicalAutomation.keyRotationCount, 1);
+  assert.equal(dash.mechanicalAutomation.checkpointCount, 1);
+  assert.equal(dash.mechanicalAutomation.walCompactionCount, 1);
+  assert.equal(dash.mechanicalAutomation.symlinkSafetyVerified, true);
+});
+
+test("P2-3-43: TUI tracks crash-window recovery, stale-epoch rejections, and ENOSPC fail-closed", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    durabilityVerified: true,
+    crashWindowRecoveryVerified: true,
+    staleEpochRejections: 2,
+    enospcFailClosedVerified: true,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.durabilityVerified, true);
+  assert.equal(dash.mechanicalAutomation.crashWindowRecoveryVerified, true);
+  assert.equal(dash.mechanicalAutomation.staleEpochRejections, 2);
+  assert.equal(dash.mechanicalAutomation.enospcFailClosedVerified, true);
+  assert.equal(dash.loaderMonitor.twoHourSoakVerified, false);
+  assert.equal(dash.loaderMonitor.eightHourSoakVerified, false);
+});

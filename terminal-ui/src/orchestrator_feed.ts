@@ -93,6 +93,20 @@ export interface LoaderRuntimeTelemetry {
   automationReplayed?: number;
   automationEvictedLateRejections?: number;
   automationIndeterminateTimeouts?: number;
+  ledgerWatermark?: number;
+  ledgerAuthorityEpoch?: number;
+  ledgerIndeterminateCount?: number;
+  ledgerCrashRecoveryVerified?: boolean;
+  ledgerAuthMode?: string;
+  hmacAuthVerified?: boolean;
+  keyRotationCount?: number;
+  checkpointCount?: number;
+  walCompactionCount?: number;
+  symlinkSafetyVerified?: boolean;
+  durabilityVerified?: boolean;
+  crashWindowRecoveryVerified?: boolean;
+  staleEpochRejections?: number;
+  enospcFailClosedVerified?: boolean;
 }
 
 export interface OrchestratorFeedState {
@@ -639,6 +653,20 @@ export class OrchestratorEventTracker {
         replayed: monitor.automationReplayed ?? 0,
         evictedLateRejections: monitor.automationEvictedLateRejections ?? 0,
         indeterminateTimeouts: monitor.automationIndeterminateTimeouts ?? 0,
+        ledgerWatermark: monitor.ledgerWatermark ?? 0,
+        ledgerAuthorityEpoch: monitor.ledgerAuthorityEpoch ?? 0,
+        ledgerIndeterminateCount: monitor.ledgerIndeterminateCount ?? 0,
+        crashRecoveryVerified: Boolean(monitor.ledgerCrashRecoveryVerified),
+        authMode: monitor.ledgerAuthMode ?? "fnv1a_test_non_cryptographic",
+        hmacAuthVerified: Boolean(monitor.hmacAuthVerified),
+        keyRotationCount: monitor.keyRotationCount ?? 0,
+        checkpointCount: monitor.checkpointCount ?? 0,
+        walCompactionCount: monitor.walCompactionCount ?? 0,
+        symlinkSafetyVerified: Boolean(monitor.symlinkSafetyVerified),
+        durabilityVerified: Boolean(monitor.durabilityVerified),
+        crashWindowRecoveryVerified: Boolean(monitor.crashWindowRecoveryVerified),
+        staleEpochRejections: monitor.staleEpochRejections ?? 0,
+        enospcFailClosedVerified: Boolean(monitor.enospcFailClosedVerified),
       },
       databus: {
         connection: this.state.connection,

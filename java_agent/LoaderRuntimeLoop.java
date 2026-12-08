@@ -106,6 +106,12 @@ public final class LoaderRuntimeLoop {
     // Stage O cross-loader Create mechanical bridge
     private final MechanicalBridge mechanicalBridge = new MechanicalBridge();
 
+    // Stage P2-1 / P2-2 persistent WAL + watermark mechanical ledger (Fabric authority)
+    private PersistentMechanicalLedger p2Ledger;
+    private long p2SessionKey = 0xfeedL;
+    private byte[] p2HmacKeyBytes = null;
+    private long neoforgeKnownAuthorityEpoch = 0L;
+
     public LoaderRuntimeLoop(
         String loader,
         String sessionId,
@@ -650,6 +656,165 @@ public final class LoaderRuntimeLoop {
                     sendLine(writer, String.format(
                         "{\"kind\":\"mech_state_sync\",\"loader\":\"forge\",\"session_id\":\"%s\",\"entity_id\":\"forge-illegal-press\",\"block_id\":\"create:mechanical_press\",\"state_version\":99}",
                         sessionId
+                    ));
+                }
+            }
+            case "cmd_p2_open_ledger" -> {
+                if ("fabric".equals(loader)) {
+                    String dir = msg.getOrDefault("ledger_dir", "/tmp/p2_ledger");
+                    int cap = parseInt(msg.get("capacity"), 4);
+                    long defWorld = parseLong(msg.get("world_epoch"), 1L);
+                    boolean bump = "true".equalsIgnoreCase(msg.getOrDefault("bump_authority_epoch", "false"));
+                    String crashStage = msg.getOrDefault("inject_crash_stage", "");
+                    p2SessionKey = parseLong(msg.get("session_key"), 0xfeedL);
+                    try {
+                        p2Ledger = PersistentMechanicalLedger.openAndRecover(Path.of(dir), cap, defWorld, bump, crashStage);
+                        sendLine(writer, String.format(
+                            "{\"kind\":\"p2_ledger_ready\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"indeterminate_count\":%d,\"neoforge_watermark\":%d,\"auth_mode\":\"%s\"}",
+                            sessionId, p2Ledger.getAuthorityEpoch(), p2Ledger.getIndeterminateCount(), p2Ledger.getWatermark("neoforge"), MechanicalCommand.AUTH_MODE_LABEL
+                        ));
+                    } catch (PersistentMechanicalLedger.LedgerCorruptionException e) {
+                        p2Ledger = null;
+                        sendLine(writer, String.format(
+                            "{\"kind\":\"p2_ledger_corrupted\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"error\":\"%s\"}",
+                            sessionId, e.getMessage().replace("\"", "'")
+                        ));
+                    } catch (IOException ioe) {
+                        p2Ledger = null;
+                        sendLine(writer, String.format(
+                            "{\"kind\":\"p2_ledger_recovery_io_error\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"error\":\"%s\"}",
+                            sessionId, ioe.getMessage().replace("\"", "'")
+                        ));
+                    }
+                }
+            }
+            case "cmd_p2_register_node" -> {
+                if ("fabric".equals(loader) && p2Ledger != null) {
+                    PersistentMechanicalLedger.NodeState ns = new PersistentMechanicalLedger.NodeState(
+                        msg.getOrDefault("structure_id", "contraption-p2"),
+                        parseLong(msg.get("structure_version"), 1L),
+                        msg.getOrDefault("entity_id", "press-1"),
+                        parseLong(msg.get("node_version"), 1L),
+                        parseInt(msg.get("progress_pct"), 0),
+                        parseInt(msg.get("rpm"), 32),
+                        !"false".equalsIgnoreCase(msg.getOrDefault("powered", "true")),
+                        msg.getOrDefault("recipe_id", "minecraft:iron_ingot"),
+                        parseInt(msg.get("capacity_su"), 1024),
+                        parseInt(msg.get("impact_per_rpm"), 4)
+                    );
+                    p2Ledger.registerNode(ns);
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"p2_node_registered\",\"loader\":\"fabric\",\"entity_id\":\"%s\",\"node_version\":%d}",
+                        ns.entityId, ns.nodeVersion
+                    ));
+                }
+            }
+            case "cmd_p2_exec" -> {
+                if ("fabric".equals(loader)) {
+                    if (p2Ledger == null) {
+                        sendLine(writer, "{\"kind\":\"p2_exec_result\",\"status\":\"LedgerUnavailableCorrupted\",\"replayed\":false}");
+                    } else {
+                        MechanicalCommand cmd = MechanicalCommand.fromMap(msg);
+                        long nowMs = parseLong(msg.get("now_ms"), 1000L);
+                        String crashStage = msg.getOrDefault("inject_crash_stage", "");
+                        PersistentMechanicalLedger.ExecResponse resp = p2Ledger.execute(cmd, sessionId, p2SessionKey, nowMs, crashStage);
+                        int eff = p2Ledger.getEffectCount(cmd.transactionId);
+                        sendLine(writer, String.format(
+                            "{\"kind\":\"p2_exec_result\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"transaction_id\":\"%s\",\"status\":\"%s\",\"replayed\":%s,\"structure_version\":%d,\"node_version\":%d,\"progress_pct\":%d,\"rpm\":%d,\"watermark\":%d,\"authority_epoch\":%d,\"effect_count\":%d,\"auth_mode\":\"%s\"}",
+                            sessionId, cmd.transactionId, resp.status, resp.replayed, resp.structureVersion, resp.nodeVersion,
+                            resp.progressPct, resp.rpm, resp.watermark, resp.authorityEpoch, eff, MechanicalCommand.AUTH_MODE_LABEL
+                        ));
+                    }
+                }
+            }
+            case "cmd_p2_query" -> {
+                if ("fabric".equals(loader) && p2Ledger != null) {
+                    String cl = msg.getOrDefault("client_loader", "neoforge");
+                    long seq = parseLong(msg.get("client_seq"), 0L);
+                    PersistentMechanicalLedger.ExecResponse resp = p2Ledger.query(cl, seq);
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"p2_query_result\",\"loader\":\"fabric\",\"client_loader\":\"%s\",\"client_seq\":%d,\"status\":\"%s\",\"replayed\":%s,\"node_version\":%d,\"progress_pct\":%d,\"watermark\":%d,\"authority_epoch\":%d}",
+                        cl, seq, resp.status, resp.replayed, resp.nodeVersion, resp.progressPct, resp.watermark, resp.authorityEpoch
+                    ));
+                }
+            }
+            case "cmd_p2_set_hmac_key" -> {
+                if ("fabric".equals(loader)) {
+                    byte[] decoded = MechanicalCommand.hexToBytes(msg.getOrDefault("hmac_key_hex", ""));
+                    this.p2HmacKeyBytes = decoded;
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"p2_hmac_key_installed\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"key_bytes\":%d,\"auth_mode\":\"%s\"}",
+                        sessionId, decoded != null ? decoded.length : 0, MechanicalCommand.HMAC_AUTH_MODE_LABEL
+                    ));
+                }
+            }
+            case "cmd_p2_exec_hmac" -> {
+                if ("fabric".equals(loader)) {
+                    if (p2Ledger == null) {
+                        sendLine(writer, "{\"kind\":\"p2_exec_result\",\"status\":\"LedgerUnavailableCorrupted\",\"replayed\":false}");
+                    } else {
+                        MechanicalCommand cmd = MechanicalCommand.fromMap(msg);
+                        long nowMs = parseLong(msg.get("now_ms"), 1000L);
+                        String crashStage = msg.getOrDefault("inject_crash_stage", "");
+                        try {
+                            PersistentMechanicalLedger.ExecResponse resp = p2Ledger.executeWithHmac(cmd, sessionId, p2HmacKeyBytes, nowMs, crashStage);
+                            int eff = p2Ledger.getEffectCount(cmd.transactionId);
+                            sendLine(writer, String.format(
+                                "{\"kind\":\"p2_exec_result\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"transaction_id\":\"%s\",\"status\":\"%s\",\"replayed\":%s,\"structure_version\":%d,\"node_version\":%d,\"progress_pct\":%d,\"rpm\":%d,\"watermark\":%d,\"authority_epoch\":%d,\"effect_count\":%d,\"auth_mode\":\"%s\"}",
+                                sessionId, cmd.transactionId, resp.status, resp.replayed, resp.structureVersion, resp.nodeVersion,
+                                resp.progressPct, resp.rpm, resp.watermark, resp.authorityEpoch, eff, MechanicalCommand.HMAC_AUTH_MODE_LABEL
+                            ));
+                        } catch (IOException ioe) {
+                            sendLine(writer, String.format(
+                                "{\"kind\":\"p2_exec_io_error\",\"loader\":\"fabric\",\"transaction_id\":\"%s\",\"error\":\"%s\"}",
+                                cmd.transactionId, ioe.getMessage().replace("\"", "'")
+                            ));
+                        }
+                    }
+                }
+            }
+            case "cmd_p2_checkpoint_compact" -> {
+                if ("fabric".equals(loader) && p2Ledger != null) {
+                    String crashStage = msg.getOrDefault("inject_crash_stage", "");
+                    try {
+                        p2Ledger.createCheckpointAndCompact(crashStage);
+                        sendLine(writer, String.format(
+                            "{\"kind\":\"p2_checkpoint_ok\",\"loader\":\"fabric\",\"checkpoint_count\":%d,\"wal_compaction_count\":%d,\"neoforge_watermark\":%d,\"authority_epoch\":%d}",
+                            p2Ledger.getCheckpointCount(), p2Ledger.getWalCompactionCount(), p2Ledger.getWatermark("neoforge"), p2Ledger.getAuthorityEpoch()
+                        ));
+                    } catch (IOException ioe) {
+                        sendLine(writer, String.format(
+                            "{\"kind\":\"p2_checkpoint_io_error\",\"loader\":\"fabric\",\"error\":\"%s\"}",
+                            ioe.getMessage().replace("\"", "'")
+                        ));
+                    }
+                }
+            }
+            case "cmd_p2_neoforge_mirror_epoch" -> {
+                if ("neoforge".equals(loader)) {
+                    long incomingEpoch = parseLong(msg.get("authority_epoch"), 0L);
+                    long nodeVersion = parseLong(msg.get("node_version"), 0L);
+                    if (incomingEpoch < neoforgeKnownAuthorityEpoch) {
+                        sendLine(writer, String.format(
+                            "{\"kind\":\"p2_neoforge_stale_epoch_rejected\",\"loader\":\"neoforge\",\"incoming_epoch\":%d,\"known_epoch\":%d,\"node_version\":%d}",
+                            incomingEpoch, neoforgeKnownAuthorityEpoch, nodeVersion
+                        ));
+                    } else {
+                        neoforgeKnownAuthorityEpoch = incomingEpoch;
+                        sendLine(writer, String.format(
+                            "{\"kind\":\"p2_neoforge_epoch_accepted\",\"loader\":\"neoforge\",\"known_epoch\":%d,\"node_version\":%d}",
+                            neoforgeKnownAuthorityEpoch, nodeVersion
+                        ));
+                    }
+                }
+            }
+            case "cmd_p2_set_disk_full" -> {
+                if ("fabric".equals(loader) && p2Ledger != null) {
+                    boolean full = "true".equalsIgnoreCase(msg.getOrDefault("enabled", "false"));
+                    p2Ledger.setSimulateDiskFull(full);
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"p2_disk_full_mode\",\"loader\":\"fabric\",\"enabled\":%s}",
+                        full
                     ));
                 }
             }

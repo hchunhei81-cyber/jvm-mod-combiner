@@ -66,7 +66,19 @@ extension OverlayWindow {
 
 @MainActor
 final class OverlayNativeCanvasView: NSView {
-    var labelText: String
+    private static let labelFont: NSFont =
+        NSFont(name: "Menlo-Bold", size: 11)
+        ?? NSFont.userFixedPitchFont(ofSize: 11)
+        ?? NSFont.systemFont(ofSize: 11)
+
+    var labelText: String {
+        didSet {
+            if oldValue != labelText {
+                cachedLabel = nil
+            }
+        }
+    }
+    private var cachedLabel: (text: String, attr: NSAttributedString, size: NSSize)?
 
     init(frame: NSRect, labelText: String) {
         self.labelText = labelText
@@ -80,7 +92,24 @@ final class OverlayNativeCanvasView: NSView {
 
     override var isOpaque: Bool { false }
 
+    private func resolveCachedLabel() -> (attr: NSAttributedString, size: NSSize) {
+        if let cached = cachedLabel, cached.text == labelText {
+            return (cached.attr, cached.size)
+        }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: Self.labelFont,
+            .foregroundColor: NSColor.white,
+        ]
+        let attr = NSAttributedString(string: labelText, attributes: attrs)
+        let size = attr.size()
+        cachedLabel = (labelText, attr, size)
+        return (attr, size)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
+        guard NSGraphicsContext.current != nil, bounds.width > 4, bounds.height > 4 else {
+            return
+        }
         NSColor.clear.setFill()
         dirtyRect.fill()
 
@@ -92,12 +121,8 @@ final class OverlayNativeCanvasView: NSView {
         border.lineWidth = 2.0
         border.stroke()
 
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: NSColor.white,
-        ]
-        let label = NSAttributedString(string: labelText, attributes: attrs)
-        let size = label.size()
+        guard !labelText.isEmpty else { return }
+        let (label, size) = resolveCachedLabel()
         let pillRect = NSRect(
             x: 10,
             y: max(8, bounds.height - size.height - 16),

@@ -74,6 +74,25 @@ export interface LoaderRuntimeTelemetry {
   activeGuiScreenId?: string;
   renderQueueDrops?: number;
   reconciliationCount?: number;
+  mechanicalModDiscoveryVerified?: boolean;
+  mechanicalAuthorityVerified?: boolean;
+  mechanicalIdempotentVerified?: boolean;
+  mechanicalGuiInputBoundaryVerified?: boolean;
+  mechanicalWorldConsistencyVerified?: boolean;
+  mechanicalRecoveryVerified?: boolean;
+  mechanicalDuplicateSuppressions?: number;
+  mechanicalRejectedInputs?: number;
+  automationCommandSchemaVerified?: boolean;
+  automationExactlyOnceVerified?: boolean;
+  automationAuthorityExecutorVerified?: boolean;
+  automationStructureIdentityVerified?: boolean;
+  automationGuiAuthorizationVerified?: boolean;
+  automationChaosVerified?: boolean;
+  automationAuditChainValid?: boolean;
+  automationRealGuiInjectionEnabled?: boolean;
+  automationReplayed?: number;
+  automationEvictedLateRejections?: number;
+  automationIndeterminateTimeouts?: number;
 }
 
 export interface OrchestratorFeedState {
@@ -558,6 +577,29 @@ export class OrchestratorEventTracker {
       Boolean(monitor.guiIntegrationVerified) &&
       Boolean(monitor.visualRecoveryVerified) &&
       Boolean(monitor.realGraphicalClientEvidence);
+    const crossLoaderMechanicalVerified =
+      !snap?.mutationGateEnabled &&
+      !snap?.transactionReady &&
+      !snap?.axExecutorEnabled &&
+      Boolean(monitor.mechanicalModDiscoveryVerified) &&
+      Boolean(monitor.mechanicalAuthorityVerified) &&
+      Boolean(monitor.mechanicalIdempotentVerified) &&
+      Boolean(monitor.mechanicalGuiInputBoundaryVerified) &&
+      Boolean(monitor.mechanicalWorldConsistencyVerified) &&
+      Boolean(monitor.mechanicalRecoveryVerified);
+    // P-18: protocol-level automation readiness; real GUI injection must stay disabled.
+    const mechanicalAutomationReady =
+      !snap?.mutationGateEnabled &&
+      !snap?.transactionReady &&
+      !snap?.axExecutorEnabled &&
+      !monitor.automationRealGuiInjectionEnabled &&
+      Boolean(monitor.automationCommandSchemaVerified) &&
+      Boolean(monitor.automationExactlyOnceVerified) &&
+      Boolean(monitor.automationAuthorityExecutorVerified) &&
+      Boolean(monitor.automationStructureIdentityVerified) &&
+      Boolean(monitor.automationGuiAuthorizationVerified) &&
+      Boolean(monitor.automationChaosVerified) &&
+      Boolean(monitor.automationAuditChainValid);
     return {
       verificationTier: effectiveTier,
       loaderMonitor: monitor,
@@ -572,6 +614,31 @@ export class OrchestratorEventTracker {
         activeGuiScreenId: monitor.activeGuiScreenId ?? "none",
         renderQueueDrops: monitor.renderQueueDrops ?? 0,
         reconciliationCount: monitor.reconciliationCount ?? 0,
+      },
+      mechanicalRuntime: {
+        modDiscoveryVerified: Boolean(monitor.mechanicalModDiscoveryVerified),
+        createStateAuthorityVerified: Boolean(monitor.mechanicalAuthorityVerified),
+        idempotentInteractionVerified: Boolean(monitor.mechanicalIdempotentVerified),
+        guiInputBoundaryVerified: Boolean(monitor.mechanicalGuiInputBoundaryVerified),
+        worldGuiConsistencyVerified: Boolean(monitor.mechanicalWorldConsistencyVerified),
+        recoveryVerified: Boolean(monitor.mechanicalRecoveryVerified),
+        crossLoaderMechanicalVerified,
+        duplicateSuppressions: monitor.mechanicalDuplicateSuppressions ?? 0,
+        rejectedInputs: monitor.mechanicalRejectedInputs ?? 0,
+      },
+      mechanicalAutomation: {
+        commandSchemaVerified: Boolean(monitor.automationCommandSchemaVerified),
+        exactlyOnceVerified: Boolean(monitor.automationExactlyOnceVerified),
+        authorityExecutorVerified: Boolean(monitor.automationAuthorityExecutorVerified),
+        structureIdentityVerified: Boolean(monitor.automationStructureIdentityVerified),
+        guiAuthorizationVerified: Boolean(monitor.automationGuiAuthorizationVerified),
+        chaosVerified: Boolean(monitor.automationChaosVerified),
+        auditChainValid: Boolean(monitor.automationAuditChainValid),
+        realGuiInjectionEnabled: Boolean(monitor.automationRealGuiInjectionEnabled),
+        mechanicalAutomationReady,
+        replayed: monitor.automationReplayed ?? 0,
+        evictedLateRejections: monitor.automationEvictedLateRejections ?? 0,
+        indeterminateTimeouts: monitor.automationIndeterminateTimeouts ?? 0,
       },
       databus: {
         connection: this.state.connection,

@@ -138,7 +138,7 @@ impl AgentRuntimeSpec {
     fn build_jvm_args(&self, mode: Option<&str>) -> Vec<String> {
         let loader_str = self.loader.as_str();
         let mode_suffix = mode.map(|m| format!(",mode={m}")).unwrap_or_default();
-        vec![
+        let mut args = vec![
             format!(
                 "-javaagent:{}=loader={},bus={},session={}{}",
                 self.agent_jar.display(),
@@ -151,7 +151,14 @@ impl AgentRuntimeSpec {
             format!("-Djvm.combiner.modsDir={}", self.read_only_mods_dir.display()),
             format!("-Djvm.combiner.gameDir={}", self.isolated_game_dir.display()),
             "-Djvm.combiner.modsReadOnly=true".to_owned(),
-        ]
+        ];
+        if mode == Some("loop") {
+            args.push("-Xms64m".to_owned());
+            args.push("-Xmx256m".to_owned());
+            args.push("-XX:+UseG1GC".to_owned());
+            args.push("-XX:MaxGCPauseMillis=50".to_owned());
+        }
+        args
     }
 }
 

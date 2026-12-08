@@ -2,7 +2,7 @@ use crate::window_discovery::{DiscoveredWindow, WindowBounds};
 use crate::window_peer::{PeerIdentity, ProcessStartTime};
 use crate::window_transaction_adapter::JvmProcessLiveness;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LoaderKind {
     Fabric,
     Forge,

@@ -37,6 +37,8 @@ fn compile_stage_m_agent_jar(work: &Path, java_bin: &Path) -> PathBuf {
         .arg("java_agent/LoaderRuntimeLoop.java")
         .arg("java_agent/MinecraftWorldBridge.java")
         .arg("java_agent/WorldEntityLifecycle.java")
+        .arg("java_agent/VisualRenderBridge.java")
+        .arg("java_agent/MechanicalBridge.java")
         .status()
         .expect("javac must run");
     assert!(compile.success(), "Stage M Java agent must compile");
@@ -483,8 +485,7 @@ fn m1_m19_three_jvm_swift_overlay_extended_certification_soak() {
     };
 
     let mut cert = StageMCertificationState::default();
-    cert.record_soak_run(tier, &report, ols_slope, &thresholds, false, false)
-        .expect("Stage M certification gates must pass");
+    let cert_res = cert.record_soak_run(tier, &report, ols_slope, &thresholds, false, false);
 
     let report_path = std::env::var("JVM_COMBINER_STAGE_M_REPORT_PATH")
         .unwrap_or_else(|_| format!("/tmp/stage_m_certification_{tier_label}.json"));
@@ -539,6 +540,7 @@ fn m1_m19_three_jvm_swift_overlay_extended_certification_soak() {
         "two_hours_soak_verified": cert.two_hours_soak_verified,
         "eight_hours_soak_verified": cert.eight_hours_soak_verified,
         "runtime_verified": cert.runtime_verified(false, false),
+        "threshold_failures": cert_res.as_ref().err(),
     });
     std::fs::write(&report_path, serde_json::to_string_pretty(&json_report).unwrap()).unwrap();
 
@@ -549,5 +551,6 @@ fn m1_m19_three_jvm_swift_overlay_extended_certification_soak() {
         report.databus_p99_us,
         report.overlay_ipc_p99_us,
     );
+    cert_res.expect("Stage M certification gates must pass");
     let _ = std::fs::remove_dir_all(&work);
 }

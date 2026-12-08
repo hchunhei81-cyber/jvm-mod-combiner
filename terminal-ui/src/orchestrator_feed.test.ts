@@ -318,3 +318,57 @@ test("N-18/N-20: visual runtime monitor blocks certification without real graphi
   const realClient = tracker.getUnifiedRuntimeDashboard("protocol_verified");
   assert.equal(realClient.visualRuntime.visualRuntimeVerified, true);
 });
+
+test("O-18: mechanical runtime monitor gates crossLoaderMechanicalVerified", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    mechanicalModDiscoveryVerified: true,
+    mechanicalAuthorityVerified: true,
+    mechanicalIdempotentVerified: true,
+    mechanicalGuiInputBoundaryVerified: false,
+    mechanicalWorldConsistencyVerified: true,
+    mechanicalRecoveryVerified: true,
+    mechanicalDuplicateSuppressions: 1,
+    mechanicalRejectedInputs: 2,
+  });
+
+  const partial = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(partial.mechanicalRuntime.crossLoaderMechanicalVerified, false);
+  assert.equal(partial.mechanicalRuntime.duplicateSuppressions, 1);
+
+  tracker.recordLoaderTelemetry({ mechanicalGuiInputBoundaryVerified: true });
+  const full = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(full.mechanicalRuntime.crossLoaderMechanicalVerified, true);
+  assert.equal(full.mechanicalRuntime.rejectedInputs, 2);
+});
+
+test("P-18: automation readiness requires all evidence and blocks real GUI injection", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    automationCommandSchemaVerified: true,
+    automationExactlyOnceVerified: true,
+    automationAuthorityExecutorVerified: true,
+    automationStructureIdentityVerified: true,
+    automationGuiAuthorizationVerified: true,
+    automationChaosVerified: false,
+    automationAuditChainValid: true,
+    automationEvictedLateRejections: 3,
+  });
+  const partial = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(partial.mechanicalAutomation.mechanicalAutomationReady, false);
+  assert.equal(partial.mechanicalAutomation.evictedLateRejections, 3);
+
+  tracker.recordLoaderTelemetry({ automationChaosVerified: true });
+  assert.equal(
+    tracker.getUnifiedRuntimeDashboard("protocol_verified").mechanicalAutomation.mechanicalAutomationReady,
+    true,
+  );
+
+  tracker.recordLoaderTelemetry({ automationRealGuiInjectionEnabled: true });
+  assert.equal(
+    tracker.getUnifiedRuntimeDashboard("protocol_verified").mechanicalAutomation.mechanicalAutomationReady,
+    false,
+  );
+});

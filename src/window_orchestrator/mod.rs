@@ -3,6 +3,8 @@ pub mod data_bus_reliability;
 pub mod events;
 pub mod jvm_runtime;
 pub mod lifecycle;
+pub mod mechanical_automation;
+pub mod mechanical_runtime;
 pub mod monster_sync;
 pub mod recovery;
 pub mod snapshot;

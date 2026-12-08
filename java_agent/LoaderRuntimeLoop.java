@@ -15,8 +15,9 @@ import java.nio.channels.Channels;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,17 +74,37 @@ public final class LoaderRuntimeLoop {
 
     // Fabric authoritative state
     private final Map<String, AuthoritativeMonster> authMonsters = new ConcurrentHashMap<>();
-    private final Set<String> processedAttackRequests = new HashSet<>();
+    private final Set<String> processedAttackRequests = Collections.synchronizedSet(
+        Collections.newSetFromMap(new LinkedHashMap<>(4096, 0.75f, false) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                return size() > 4096;
+            }
+        })
+    );
 
     // NeoForge mirror state
     private final Map<String, MirrorMonster> mirrorMonsters = new ConcurrentHashMap<>();
     private final Map<String, String> lastPlayerMirror = new ConcurrentHashMap<>();
-    private final Map<String, String> attackOutcomes = new ConcurrentHashMap<>();
+    private final Map<String, String> attackOutcomes = Collections.synchronizedMap(
+        new LinkedHashMap<>(4096, 0.75f, false) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                return size() > 4096;
+            }
+        }
+    );
     private long mirrorLastAckedSeq = 0;
 
     // Stage K world lifecycle & mirror non-authority
     private final MinecraftWorldBridge worldBridge;
     private final WorldEntityLifecycle worldLifecycle = new WorldEntityLifecycle();
+
+    // Stage N render-thread isolated visual bridge
+    private final VisualRenderBridge visualBridge = new VisualRenderBridge();
+
+    // Stage O cross-loader Create mechanical bridge
+    private final MechanicalBridge mechanicalBridge = new MechanicalBridge();
 
     public LoaderRuntimeLoop(
         String loader,
@@ -302,10 +323,12 @@ public final class LoaderRuntimeLoop {
                 if ("neoforge".equals(loader)) {
                     long epoch = worldBridge.unloadWorld();
                     int cleared = worldLifecycle.clearAllMirrors();
+                    int purgedVisual = visualBridge.clearOnWorldSwitch();
+                    int purgedMech = mechanicalBridge.clearMirrors();
                     mirrorMonsters.clear();
                     sendLine(writer, String.format(
-                        "{\"kind\":\"world_unload_ack\",\"loader\":\"neoforge\",\"session_id\":\"%s\",\"world_epoch\":%d,\"cleared_mirrors\":%d,\"mirror_count\":%d,\"world_loaded\":%s}",
-                        sessionId, epoch, cleared, worldLifecycle.mirrorCount(), worldBridge.isWorldLoaded()
+                        "{\"kind\":\"world_unload_ack\",\"loader\":\"neoforge\",\"session_id\":\"%s\",\"world_epoch\":%d,\"cleared_mirrors\":%d,\"purged_visual\":%d,\"purged_mech\":%d,\"mirror_count\":%d,\"world_loaded\":%s}",
+                        sessionId, epoch, cleared, purgedVisual, purgedMech, worldLifecycle.mirrorCount(), worldBridge.isWorldLoaded()
                     ));
                 }
             }
@@ -320,6 +343,111 @@ public final class LoaderRuntimeLoop {
                         sessionId, entityId, allowed, worldLifecycle.getMirrorSimulationBlocked(), hp
                     ));
                 }
+            }
+            case "cmd_visual_pose" -> {
+                if ("fabric".equals(loader)) {
+                    String entityId = msg.getOrDefault("entity_id", "mob-n1");
+                    long ver = parseLong(msg.get("entity_version"), seqGen.getAndIncrement());
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"visual_pose\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"entity_id\":\"%s\",\"entity_version\":%d,\"x\":%s,\"y\":%s,\"z\":%s,\"yaw\":%s,\"pitch\":%s}",
+                        sessionId,
+                        entityId,
+                        ver,
+                        msg.getOrDefault("x", "0.0"),
+                        msg.getOrDefault("y", "64.0"),
+                        msg.getOrDefault("z", "0.0"),
+                        msg.getOrDefault("yaw", "0.0"),
+                        msg.getOrDefault("pitch", "0.0")
+                    ));
+                }
+            }
+            case "visual_pose" -> {
+                if ("neoforge".equals(loader)) {
+                    visualBridge.enqueueFromIpc(new VisualRenderBridge.RenderCommand(
+                        "visual_pose",
+                        msg.getOrDefault("entity_id", ""),
+                        parseDouble(msg.get("x"), 0.0),
+                        parseDouble(msg.get("y"), 64.0),
+                        parseDouble(msg.get("z"), 0.0),
+                        (float) parseDouble(msg.get("yaw"), 0.0),
+                        (float) parseDouble(msg.get("pitch"), 0.0),
+                        parseLong(msg.get("entity_version"), 0L),
+                        "",
+                        false
+                    ));
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"visual_pose_enqueued\",\"loader\":\"neoforge\",\"session_id\":\"%s\",\"entity_id\":\"%s\"}",
+                        sessionId, msg.getOrDefault("entity_id", "")
+                    ));
+                }
+            }
+            case "cmd_open_mechanical_gui" -> {
+                if ("neoforge".equals(loader)) {
+                    String screenId = msg.getOrDefault("screen_id", "create:mechanical_press");
+                    boolean guiOpen = !"false".equalsIgnoreCase(msg.getOrDefault("gui_open", "true"));
+                    visualBridge.enqueueFromIpc(new VisualRenderBridge.RenderCommand(
+                        "mechanical_gui", "", 0, 0, 0, 0f, 0f, 0L, screenId, guiOpen
+                    ));
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"mechanical_gui_state\",\"loader\":\"neoforge\",\"session_id\":\"%s\",\"screen_id\":\"%s\",\"gui_open\":%s,\"read_only_to_fabric_world\":true}",
+                        sessionId, screenId, guiOpen
+                    ));
+                }
+            }
+            case "cmd_drain_render_queue" -> {
+                int processed = visualBridge.drainOffIpcThread();
+                sendLine(writer, String.format(
+                    "{\"kind\":\"render_queue_drained\",\"loader\":\"%s\",\"session_id\":\"%s\",\"processed\":%d,\"visual_mirrors\":%d,\"drift_reconciliations\":%d,\"dropped_backpressure\":%d,\"queue_depth\":%d,\"world_switch_purges\":%d,\"ipc_isolated\":%s,\"drain_thread\":\"%s\",\"gui_open\":%s,\"active_gui_screen_id\":\"%s\"}",
+                    loader,
+                    sessionId,
+                    processed,
+                    visualBridge.visualMirrorCount(),
+                    visualBridge.getDriftReconciliations(),
+                    visualBridge.getDroppedBackpressure(),
+                    visualBridge.queueDepth(),
+                    visualBridge.getWorldSwitchPurges(),
+                    visualBridge.isIpcThreadIsolated(),
+                    visualBridge.getLastDrainThread(),
+                    visualBridge.isMechanicalGuiOpen(),
+                    visualBridge.getActiveGuiScreenId()
+                ));
+            }
+            case "cmd_saturate_render_queue" -> {
+                int count = (int) parseLong(msg.get("count"), 2200L);
+                for (int i = 0; i < count; i++) {
+                    visualBridge.enqueueFromIpc(new VisualRenderBridge.RenderCommand(
+                        "visual_pose",
+                        "sat-" + (i % 16),
+                        i * 0.1,
+                        64.0,
+                        0.0,
+                        0f,
+                        0f,
+                        i + 1L,
+                        "",
+                        false
+                    ));
+                }
+                sendLine(writer, String.format(
+                    "{\"kind\":\"render_queue_saturated\",\"loader\":\"%s\",\"session_id\":\"%s\",\"enqueued\":%d,\"queue_depth\":%d,\"dropped_backpressure\":%d}",
+                    loader,
+                    sessionId,
+                    count,
+                    visualBridge.queueDepth(),
+                    visualBridge.getDroppedBackpressure()
+                ));
+            }
+            case "cmd_clear_visual_world" -> {
+                int cleared = visualBridge.clearOnWorldSwitch();
+                sendLine(writer, String.format(
+                    "{\"kind\":\"visual_world_cleared\",\"loader\":\"%s\",\"session_id\":\"%s\",\"cleared\":%d,\"queue_depth\":%d,\"visual_mirrors\":%d,\"world_switch_purges\":%d}",
+                    loader,
+                    sessionId,
+                    cleared,
+                    visualBridge.queueDepth(),
+                    visualBridge.visualMirrorCount(),
+                    visualBridge.getWorldSwitchPurges()
+                ));
             }
             case "cmd_ping" -> {
                 sendLine(writer, String.format(
@@ -433,6 +561,97 @@ public final class LoaderRuntimeLoop {
                     "{\"kind\":\"rejection_observed\",\"loader\":\"%s\",\"reason\":\"%s\"}",
                     loader, msg.getOrDefault("reason", "unknown")
                 ));
+            }
+            case "cmd_mech_upsert" -> {
+                if ("fabric".equals(loader)) {
+                    String entityId = msg.getOrDefault("entity_id", "press-1");
+                    String blockId = msg.getOrDefault("block_id", "create:mechanical_press");
+                    double rpm = parseDouble(msg.get("rpm"), 32.0);
+                    double angle = parseDouble(msg.get("angle_deg"), 0.0);
+                    int su = parseInt(msg.get("stress_units"), 256);
+                    int cap = parseInt(msg.get("stress_capacity"), 512);
+                    double progress = parseDouble(msg.get("progress"), 0.0);
+                    boolean powered = !"false".equalsIgnoreCase(msg.getOrDefault("powered", "true"));
+                    String recipe = msg.getOrDefault("recipe_id", "minecraft:iron_ingot");
+                    long ver = parseLong(msg.get("state_version"), 1L);
+                    MechanicalBridge.MechanicalState st = mechanicalBridge.upsertAuthoritative(
+                        entityId, blockId, rpm, angle, su, cap, progress, powered, recipe, worldBridge.getWorldEpoch(), ver
+                    );
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"mech_state_sync\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"entity_id\":\"%s\",\"block_id\":\"%s\",\"rpm\":%.2f,\"angle_deg\":%.2f,\"stress_units\":%d,\"stress_capacity\":%d,\"progress\":%.2f,\"powered\":%s,\"recipe_id\":\"%s\",\"world_epoch\":%d,\"state_version\":%d}",
+                        sessionId, st.entityId, st.blockId, st.rpm, st.angleDeg, st.stressUnits, st.stressCapacity, st.progress, st.powered, st.recipeId, st.worldEpoch, st.stateVersion
+                    ));
+                }
+            }
+            case "mech_state_sync" -> {
+                if ("neoforge".equals(loader)) {
+                    String entityId = msg.getOrDefault("entity_id", "");
+                    MechanicalBridge.MechanicalState mirror = new MechanicalBridge.MechanicalState(
+                        entityId,
+                        msg.getOrDefault("block_id", "create:mechanical_press"),
+                        parseDouble(msg.get("rpm"), 0.0),
+                        parseDouble(msg.get("angle_deg"), 0.0),
+                        parseInt(msg.get("stress_units"), 0),
+                        parseInt(msg.get("stress_capacity"), 0),
+                        parseDouble(msg.get("progress"), 0.0),
+                        !"false".equalsIgnoreCase(msg.getOrDefault("powered", "true")),
+                        msg.getOrDefault("recipe_id", ""),
+                        parseLong(msg.get("world_epoch"), 1L),
+                        parseLong(msg.get("state_version"), 1L)
+                    );
+                    mechanicalBridge.applyMirror(mirror);
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"mech_mirror_ack\",\"loader\":\"neoforge\",\"session_id\":\"%s\",\"entity_id\":\"%s\",\"mirror_count\":%d,\"state_version\":%d}",
+                        sessionId, entityId, mechanicalBridge.mirrorCount(), mirror.stateVersion
+                    ));
+                }
+            }
+            case "cmd_mech_interact" -> {
+                if ("neoforge".equals(loader)) {
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"mech_interact_request\",\"loader\":\"neoforge\",\"session_id\":\"%s\",\"request_id\":\"%s\",\"target_entity_id\":\"%s\",\"action\":\"%s\",\"expected_state_version\":%s}",
+                        sessionId,
+                        msg.getOrDefault("request_id", "mech-req-1"),
+                        msg.getOrDefault("target_entity_id", "press-1"),
+                        msg.getOrDefault("action", "trigger_press"),
+                        msg.getOrDefault("expected_state_version", "1")
+                    ));
+                }
+            }
+            case "mech_interact_request" -> {
+                if ("fabric".equals(loader)) {
+                    String reqId = msg.getOrDefault("request_id", "");
+                    String sourceLoader = msg.getOrDefault("loader", "unknown");
+                    String targetId = msg.getOrDefault("target_entity_id", "");
+                    String action = msg.getOrDefault("action", "trigger_press");
+                    long expectedVer = parseLong(msg.get("expected_state_version"), 0L);
+                    MechanicalBridge.InteractionResult res = mechanicalBridge.settleInteraction(
+                        reqId, sourceLoader, targetId, action, expectedVer
+                    );
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"mech_interact_confirm\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"request_id\":\"%s\",\"target_entity_id\":\"%s\",\"status\":\"%s\",\"new_state_version\":%d,\"progress\":%.2f}",
+                        sessionId, reqId, targetId, res.status, res.newStateVersion, res.progress
+                    ));
+                }
+            }
+            case "mech_interact_confirm" -> {
+                if ("neoforge".equals(loader)) {
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"mech_interact_ack\",\"loader\":\"neoforge\",\"session_id\":\"%s\",\"request_id\":\"%s\",\"status\":\"%s\",\"new_state_version\":%s}",
+                        sessionId,
+                        msg.getOrDefault("request_id", ""),
+                        msg.getOrDefault("status", ""),
+                        msg.getOrDefault("new_state_version", "0")
+                    ));
+                }
+            }
+            case "cmd_forge_mech_probe" -> {
+                if ("forge".equals(loader)) {
+                    sendLine(writer, String.format(
+                        "{\"kind\":\"mech_state_sync\",\"loader\":\"forge\",\"session_id\":\"%s\",\"entity_id\":\"forge-illegal-press\",\"block_id\":\"create:mechanical_press\",\"state_version\":99}",
+                        sessionId
+                    ));
+                }
             }
             default -> {
                 // Ignore unrecognized control messages safely
@@ -558,6 +777,17 @@ public final class LoaderRuntimeLoop {
         }
         try {
             return Long.parseLong(s);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    private static double parseDouble(String s, double fallback) {
+        if (s == null || s.isEmpty()) {
+            return fallback;
+        }
+        try {
+            return Double.parseDouble(s);
         } catch (NumberFormatException e) {
             return fallback;
         }

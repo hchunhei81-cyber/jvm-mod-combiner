@@ -41,6 +41,21 @@ public final class CombinerBusAgent {
             // Persistent UDS event loop will be started by main() / runtime thread
             return;
         }
+        if ("graphical".equals(activeMode)) {
+            Thread loopThread = new Thread(() -> {
+                try {
+                    LoaderLifecycleBridge.BindingResult binding = activeBinding != null
+                        ? activeBinding
+                        : LoaderLifecycleBridge.detectAndBind(activeLoader, activeSessionId);
+                    new LoaderRuntimeLoop(activeLoader, activeSessionId, Path.of(activeBusSocket), binding).run();
+                } catch (IOException e) {
+                    System.err.println("[CombinerBusAgent] Graphical UDS loop ended for " + activeLoader + ": " + e.getMessage());
+                }
+            }, "CombinerBusAgent-Loop");
+            loopThread.setDaemon(true);
+            loopThread.start();
+            return;
+        }
         try {
             sendHandshake(Path.of(activeBusSocket), activeLoader, activeSessionId);
         } catch (IOException e) {

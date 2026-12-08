@@ -313,6 +313,92 @@ impl StageNCertificationReadiness {
     }
 }
 
+/// Real macOS CGWindow PNG capture evidence for Stage N+1 (`N+1-06`, `N+1-16`, `N+1-17`, `N+1-20`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCaptureEvidence {
+    pub label: String,
+    pub window_id: u32,
+    pub pid: u32,
+    pub png_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub file_bytes: usize,
+    pub idat_bytes: usize,
+    pub non_blank_verified: bool,
+}
+
+/// Validates a captured PNG file's signature, IHDR dimensions, and IDAT payload entropy.
+pub fn verify_png_capture(
+    label: &str,
+    window_id: u32,
+    pid: u32,
+    png_path: &std::path::Path,
+) -> Result<WindowCaptureEvidence, String> {
+    let bytes = std::fs::read(png_path)
+        .map_err(|err| format!("failed to read PNG {}: {err}", png_path.display()))?;
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 33 || &bytes[..8] != PNG_SIG {
+        return Err(format!("invalid PNG header in {}", png_path.display()));
+    }
+    if &bytes[12..16] != b"IHDR" {
+        return Err(format!("missing IHDR chunk in {}", png_path.display()));
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width < 64 || height < 48 {
+        return Err(format!(
+            "captured window {} too small ({width}x{height})",
+            png_path.display()
+        ));
+    }
+
+    let mut offset = 8usize;
+    let mut idat_bytes = 0usize;
+    let mut distinct_bytes = [false; 256];
+    while offset + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        let data_start = offset + 8;
+        let data_end = data_start.saturating_add(len);
+        if data_end + 4 > bytes.len() {
+            break;
+        }
+        if chunk_type == b"IDAT" {
+            idat_bytes += len;
+            for &b in &bytes[data_start..data_end] {
+                distinct_bytes[b as usize] = true;
+            }
+        }
+        offset = data_end + 4;
+    }
+
+    let distinct_count = distinct_bytes.iter().filter(|&&seen| seen).count();
+    let non_blank_verified = idat_bytes >= 512 && distinct_count >= 32;
+    if !non_blank_verified {
+        return Err(format!(
+            "captured PNG {} appears blank/uniform (idat_bytes={idat_bytes}, distinct={distinct_count})",
+            png_path.display()
+        ));
+    }
+
+    Ok(WindowCaptureEvidence {
+        label: label.to_owned(),
+        window_id,
+        pid,
+        png_path: png_path.display().to_string(),
+        width,
+        height,
+        file_bytes: bytes.len(),
+        idat_bytes,
+        non_blank_verified,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

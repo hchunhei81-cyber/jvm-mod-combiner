@@ -32,6 +32,17 @@ public final class ServerAdapterIntegrationTest {
     }
 
     public static final class FakeIntegratedServer implements Executor {
+        public boolean running = true;
+        public boolean stopping;
+
+        public boolean isRunning() {
+            return running;
+        }
+
+        public boolean isStopping() {
+            return stopping;
+        }
+
         @Override
         public void execute(Runnable task) {
             task.run();
@@ -54,6 +65,8 @@ public final class ServerAdapterIntegrationTest {
             implements MappingResolver {
         boolean classMappingChecked;
         boolean methodMappingChecked;
+        boolean runningMappingChecked;
+        boolean stoppingMappingChecked;
 
         @Override
         public String mapClassName(String namespace, String className) {
@@ -70,11 +83,25 @@ public final class ServerAdapterIntegrationTest {
                 String owner,
                 String name,
                 String descriptor) {
-            methodMappingChecked =
+            methodMappingChecked |=
                     "intermediary".equals(namespace)
                     && "net.minecraft.class_310".equals(owner)
                     && "method_1576".equals(name)
                     && "()Lnet/minecraft/class_1132;".equals(descriptor);
+
+            if ("intermediary".equals(namespace)
+                    && "net.minecraft.class_1132".equals(owner)
+                    && "()Z".equals(descriptor)) {
+                if ("method_3806".equals(name)) {
+                    runningMappingChecked = true;
+                    return "isRunning";
+                }
+                if ("method_16043".equals(name)) {
+                    stoppingMappingChecked = true;
+                    return "isStopping";
+                }
+            }
+
             return "getIntegratedServer";
         }
     }
@@ -112,6 +139,10 @@ public final class ServerAdapterIntegrationTest {
                 "Fabric class mapping uses intermediary namespace");
         check(resolver.methodMappingChecked,
                 "Fabric method mapping uses exact intermediary descriptor");
+        check(resolver.runningMappingChecked,
+                "Fabric maps MinecraftServer isRunning intermediary method");
+        check(resolver.stoppingMappingChecked,
+                "Fabric maps MinecraftServer isStopping intermediary method");
 
         AtomicInteger ran = new AtomicInteger();
         check(registry.submit(first, ran::incrementAndGet)
@@ -122,6 +153,39 @@ public final class ServerAdapterIntegrationTest {
         check(FabricServerAdapter.refresh(registry, loader, client) == first,
                 "Fabric refresh reuses same live binding");
 
+        firstServer.running = false;
+        check(FabricServerAdapter.refresh(registry, loader, client) == null,
+                "Fabric refuses server whose running flag is false");
+        check(!first.isValid(),
+                "Fabric running=false invalidates existing binding");
+        check(registry.current() == null,
+                "Fabric running=false leaves registry unbound");
+
+        firstServer.running = true;
+        ServerAdapterRegistry.Binding restarted =
+                FabricServerAdapter.refresh(registry, loader, client);
+        check(restarted != null && restarted.server() == firstServer,
+                "Fabric can bind a live server after lifecycle recovery");
+
+        firstServer.stopping = true;
+        check(FabricServerAdapter.refresh(registry, loader, client) == null,
+                "Fabric refuses server whose stopping flag is true");
+        check(!restarted.isValid(),
+                "Fabric stopping=true invalidates existing binding");
+        check(registry.current() == null,
+                "Fabric stopping=true leaves registry unbound");
+
+        firstServer.stopping = false;
+        ServerAdapterRegistry.Binding activeAgain =
+                FabricServerAdapter.refresh(registry, loader, client);
+        check(activeAgain != null && activeAgain.server() == firstServer,
+                "Fabric rebinds after stopping flag clears");
+
+        firstServer.stopping = true;
+        check(!registry.isUsable(activeAgain),
+                "Fabric lifecycle probe rejects server stopping after binding");
+        firstServer.stopping = false;
+
         FakeIntegratedServer secondServer = new FakeIntegratedServer();
         client.server = secondServer;
 
@@ -130,7 +194,7 @@ public final class ServerAdapterIntegrationTest {
 
         check(second != null && second.server() == secondServer,
                 "Fabric replacement server is rebound");
-        check(!first.isValid(),
+        check(!activeAgain.isValid(),
                 "Fabric old binding invalidated after replacement");
 
         client.server = null;

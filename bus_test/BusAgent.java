@@ -297,6 +297,110 @@ public class BusAgent {
     static String myName;
     static Instrumentation inst;
 
+    // Agent-wide lifecycle. Stop is one-way and idempotent.
+    static final java.util.concurrent.atomic.AtomicBoolean agentStarted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    static final java.util.concurrent.atomic.AtomicBoolean agentStopping =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    static final java.util.concurrent.atomic.AtomicReference<Thread> dataBusThread =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    static final java.util.concurrent.atomic.AtomicReference<Thread> monitorThread =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    static final java.util.concurrent.atomic.AtomicReference<SocketChannel> activeBusChannel =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    static boolean registerBusChannel(SocketChannel channel) throws java.io.IOException {
+        if (agentStopping.get()) {
+            return false;
+        }
+        if (!activeBusChannel.compareAndSet(null, channel)) {
+            throw new java.io.IOException("A DataBus channel is already registered");
+        }
+        // Close the registration-vs-stop race.
+        if (agentStopping.get()) {
+            if (activeBusChannel.compareAndSet(channel, null)) {
+                channel.close();
+            }
+            return false;
+        }
+        return true;
+    }
+
+    static boolean awaitWorkerTermination(Thread worker, long timeoutMs) {
+        if (worker == null) {
+            return true;
+        }
+        if (worker == Thread.currentThread()) {
+            return false;
+        }
+        try {
+            worker.join(timeoutMs);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+        return !worker.isAlive();
+    }
+
+    static void stopAgent(String reason) {
+        if (!agentStopping.compareAndSet(false, true)) {
+            return;
+        }
+
+        // Invalidate every queued DataBus generation before waking workers.
+        synchronized (BusAgent.class) {
+            dataBusConnected = false;
+            dataBusGeneration++;
+            lastFabricReceiveAt = 0L;
+            nfReconnectCleanupPending = true;
+            nfEntityReconnectCleanupPending = true;
+            out = null;
+        }
+
+        nfProbePending.set(false);
+        fabricSamplePending.set(false);
+
+        try {
+            serverAdapters.invalidate();
+        } catch (Throwable error) {
+            System.err.println("[BusAgent][STOP] adapter invalidation failed: " + error);
+        }
+
+        // Closing a SocketChannel from another thread unblocks a blocking read.
+        SocketChannel channel = activeBusChannel.getAndSet(null);
+        if (channel != null) {
+            try {
+                channel.close();
+            } catch (java.io.IOException error) {
+                logDebug("[BusAgent][STOP] socket close: " + error);
+            }
+        }
+
+        Thread bus = dataBusThread.get();
+        if (bus != null) {
+            bus.interrupt();
+        }
+
+        Thread monitor = monitorThread.get();
+        if (monitor != null) {
+            monitor.interrupt();
+        }
+
+        System.out.println("[BusAgent:" + myName + "][STOP_REQUESTED] " + reason);
+
+        boolean busStopped = awaitWorkerTermination(bus, 1500L);
+        boolean monitorStopped = awaitWorkerTermination(monitor, 1500L);
+
+        if (busStopped && monitorStopped) {
+            System.out.println("[BusAgent:" + myName + "][STOPPED] " + reason);
+        } else {
+            System.err.println(
+                    "[BusAgent:" + myName + "][STOP_TIMEOUT] " + reason
+                            + " busStopped=" + busStopped
+                            + " monitorStopped=" + monitorStopped);
+        }
+    }
+
     // Fabric
     static Object fabricMcInstance = null;
     static Field fabricPlayerField = null;
@@ -678,8 +782,8 @@ public class BusAgent {
     static volatile long dataBusGeneration = 0L;
     static volatile long lastFabricReceiveAt = 0L;
     static final long FABRIC_TIMEOUT_MS = 3000L;
-    static final java.util.concurrent.atomic.AtomicBoolean nfRemovalPending = new java.util.concurrent.atomic.AtomicBoolean(
-            false);
+    static final PlayerMirrorCleanupCoordinator playerCleanupCoordinator =
+            new PlayerMirrorCleanupCoordinator();
 
     // Monster cleanup is deliberately independent of player cleanup.
     static volatile boolean nfEntityReconnectCleanupPending = false;
@@ -719,28 +823,52 @@ public class BusAgent {
             return;
         }
 
-        Thread busThread = new Thread(
-                BusAgent::runBus,
-                "BusAgent-DataBus");
-        busThread.setDaemon(true);
-        busThread.start();
+        if (!agentStarted.compareAndSet(false, true)) {
+            System.err.println("[BusAgent][ERROR] Duplicate premain ignored");
+            return;
+        }
 
-        if (myName.equals("fabric")) {
-            Thread monitor = new Thread(
-                    BusAgent::monitorFabricPlayer,
-                    "BusAgent-Fabric-Monitor");
-            monitor.setDaemon(true);
-            monitor.start();
-        } else if (myName.equals("neoforge")) {
-            Thread monitor = new Thread(
-                    BusAgent::monitorNeoForgePlayer,
-                    "BusAgent-NeoForge-Monitor");
-            monitor.setDaemon(true);
-            monitor.start();
-        } else if (myName.equals("forge")) {
-            System.out.println(
-                    "[BusAgent:forge] Registration-only mode; " +
-                            "no Forge player adapter is active.");
+        try {
+            Runtime.getRuntime().addShutdownHook(
+                    new Thread(
+                            () -> stopAgent("jvm-shutdown"),
+                            "BusAgent-Shutdown"));
+        } catch (IllegalStateException shutdownAlreadyStarted) {
+            stopAgent("jvm-shutdown-already-started");
+            return;
+        }
+
+        synchronized (BusAgent.class) {
+            if (agentStopping.get()) {
+                return;
+            }
+
+            Thread busThread = new Thread(
+                    BusAgent::runBus,
+                    "BusAgent-DataBus");
+            busThread.setDaemon(true);
+            dataBusThread.set(busThread);
+            busThread.start();
+
+            if (myName.equals("fabric")) {
+                Thread monitor = new Thread(
+                        BusAgent::monitorFabricPlayer,
+                        "BusAgent-Fabric-Monitor");
+                monitor.setDaemon(true);
+                monitorThread.set(monitor);
+                monitor.start();
+            } else if (myName.equals("neoforge")) {
+                Thread monitor = new Thread(
+                        BusAgent::monitorNeoForgePlayer,
+                        "BusAgent-NeoForge-Monitor");
+                monitor.setDaemon(true);
+                monitorThread.set(monitor);
+                monitor.start();
+            } else if (myName.equals("forge")) {
+                System.out.println(
+                        "[BusAgent:forge] Registration-only mode; " +
+                                "no Forge player adapter is active.");
+            }
         }
     }
 
@@ -766,13 +894,19 @@ public class BusAgent {
             return;
         }
 
-        while (!Thread.currentThread().isInterrupted()) {
+        while (!agentStopping.get() &&
+                !Thread.currentThread().isInterrupted()) {
             try (SocketChannel channel = SocketChannel.open(
                     java.net.StandardProtocolFamily.UNIX)) {
-                channel.connect(
-                        java.net.UnixDomainSocketAddress.of(socketPath));
+                if (!registerBusChannel(channel)) {
+                    return;
+                }
 
-                try (
+                try {
+                    channel.connect(
+                            java.net.UnixDomainSocketAddress.of(socketPath));
+
+                    try (
                         java.io.InputStream input = Channels.newInputStream(channel);
                         PrintWriter writer = new PrintWriter(
                                 new OutputStreamWriter(
@@ -783,6 +917,12 @@ public class BusAgent {
                     final long connectionGeneration;
 
                     synchronized (BusAgent.class) {
+                        // Stop may race with connect(); never publish a new
+                        // writer or connected generation after shutdown begins.
+                        if (agentStopping.get()) {
+                            return;
+                        }
+
                         out = writer;
                         if (myName.equals("neoforge")) {
                             dataBusGeneration++;
@@ -853,14 +993,22 @@ public class BusAgent {
                             handleNeoForgeEntityRemove(message);
                         }
                     }
-                } finally {
-                    synchronized (BusAgent.class) {
-                        out = null;
+                    } finally {
+                        synchronized (BusAgent.class) {
+                            out = null;
+                        }
+                        markDataBusDisconnected("stream-ended");
                     }
-                    markDataBusDisconnected("stream-ended");
+                } finally {
+                    activeBusChannel.compareAndSet(channel, null);
                 }
 
             } catch (Exception error) {
+                if (agentStopping.get() ||
+                        Thread.currentThread().isInterrupted()) {
+                    return;
+                }
+
                 synchronized (BusAgent.class) {
                     out = null;
                 }
@@ -904,7 +1052,8 @@ public class BusAgent {
     static void monitorFabricPlayer() {
         System.out.println("[BusAgent:fabric] monitor thread started");
 
-        while (!Thread.currentThread().isInterrupted()) {
+        while (!agentStopping.get() &&
+                !Thread.currentThread().isInterrupted()) {
             try {
                 if (fabricMcInstance == null) {
                     bindFabricLoaderMethods();
@@ -968,6 +1117,11 @@ public class BusAgent {
                                 fabricMcInstance,
                                 (Runnable) () -> {
                                     try {
+                                        // A task queued before shutdown must not
+                                        // begin sampling after shutdown starts.
+                                        if (agentStopping.get()) {
+                                            return;
+                                        }
                                         sampleFabricPlayer();
                                     } catch (Throwable e) {
                                         if (!fabricSampleErrorPrinted) {
@@ -980,7 +1134,9 @@ public class BusAgent {
 
                                     // M1: sample hostile mobs independently of player sampling.
                                     try {
-                                        MonsterSync.sample(fabricMcInstance);
+                                        if (!agentStopping.get()) {
+                                            MonsterSync.sample(fabricMcInstance);
+                                        }
                                     } catch (Throwable mobError) {
                                         System.err.println(
                                                 "[BusAgent:fabric][ERROR] MonsterSync invocation failed: " +
@@ -1075,7 +1231,7 @@ public class BusAgent {
         synchronized (BusAgent.class) {
             PrintWriter writer = out;
 
-            if (writer == null) {
+            if (agentStopping.get() || writer == null) {
                 return false;
             }
 
@@ -1113,7 +1269,7 @@ public class BusAgent {
         synchronized (BusAgent.class) {
             PrintWriter writer = out;
 
-            if (writer == null || !dataBusConnected) {
+            if (agentStopping.get() || writer == null || !dataBusConnected) {
                 return false;
             }
 
@@ -1162,7 +1318,7 @@ public class BusAgent {
             // Recheck the writer after acquiring the lock.
             writer = out;
 
-            if (writer == null) {
+            if (agentStopping.get() || writer == null) {
                 return;
             }
 
@@ -1207,7 +1363,8 @@ public class BusAgent {
         System.out.println(
                 "[BusAgent:neoforge][MONITOR] thread started");
 
-        while (!Thread.currentThread().isInterrupted()) {
+        while (!agentStopping.get() &&
+                !Thread.currentThread().isInterrupted()) {
             try {
                 initNeoForgeMinecraft();
 
@@ -1244,6 +1401,12 @@ public class BusAgent {
                         try {
                             nfExecuteMethod.invoke(mc, (Runnable) () -> {
                                 try {
+                                    // Do not inspect Minecraft state from a
+                                    // probe that was queued before shutdown.
+                                    if (agentStopping.get()) {
+                                        return;
+                                    }
+
                                     Object level = nfLevelField.get(mc);
 
                                     Object player = nfPlayerField.get(mc);
@@ -1406,7 +1569,7 @@ public class BusAgent {
 
             final long syncGeneration;
             synchronized (BusAgent.class) {
-                if (!dataBusConnected) {
+                if (!dataBusConnected || nfReconnectCleanupPending) {
                     return;
                 }
                 syncGeneration = dataBusGeneration;
@@ -1417,7 +1580,8 @@ public class BusAgent {
                 try {
                     synchronized (BusAgent.class) {
                         if (!dataBusConnected ||
-                                dataBusGeneration != syncGeneration) {
+                                dataBusGeneration != syncGeneration ||
+                                nfReconnectCleanupPending) {
                             return;
                         }
                     }
@@ -1429,7 +1593,11 @@ public class BusAgent {
                     NeoForgePlayerBindings bindings = getNeoForgePlayerBindings(loader);
 
                     if (remotePlayer != null && remotePlayerLevel != level) {
-                        removeRemotePlayerNow("world-changed");
+                        boolean removed = removeRemotePlayerNow("world-changed");
+                        if (!PlayerMirrorCleanupCoordinator
+                                .mayApplyAfterWorldChangeRemoval(removed)) {
+                            return;
+                        }
                     }
 
                     if (remotePlayer == null) {
@@ -1944,6 +2112,10 @@ public class BusAgent {
             long generation,
             int condition) {
 
+        if (agentStopping.get()) {
+            return;
+        }
+
         Object mc = nfMcInstance;
 
         if (mc == null || nfMcClass == null) {
@@ -1961,6 +2133,10 @@ public class BusAgent {
                     mc,
                     (Runnable) () -> {
                         try {
+                            if (agentStopping.get()) {
+                                return;
+                            }
+
                             synchronized (BusAgent.class) {
                                 if (!entityCleanupCoordinator.isEligible(
                                         dataBusGeneration,
@@ -2122,74 +2298,83 @@ public class BusAgent {
     }
 
     // Must only be called on the NeoForge Minecraft game thread.
-    static void removeRemotePlayerNow(String reason) {
+    static boolean removeRemotePlayerNow(String reason) {
         Object player = remotePlayer;
 
         if (player == null) {
             remotePlayerLevel = null;
-            return;
+            return true;
+        }
+
+        Throwable removalError = null;
+
+        // Request removal, but do not equate a successful reflective call
+        // with a successfully removed Minecraft entity.
+        try {
+            player.getClass().getMethod("discard").invoke(player);
+        } catch (Throwable discardError) {
+            removalError = discardError;
         }
 
         boolean removed = false;
-        Throwable removalError = null;
 
+        // The entity's lifecycle state is the confirmation signal.
         try {
-            player.getClass().getMethod("discard").invoke(player);
-            removed = true;
-        } catch (Throwable discardError) {
-            removalError = discardError;
+            removed = Boolean.TRUE.equals(
+                    player.getClass().getMethod("isRemoved").invoke(player));
+        } catch (Throwable verifyError) {
+            removalError = verifyError;
+        }
 
+        // If discard did not produce a confirmed removed state, try the
+        // explicit RemovalReason path and verify again.
+        if (!removed) {
             try {
                 ClassLoader loader = player.getClass().getClassLoader();
-
                 Class<?> reasonClass = Class.forName(
                         "net.minecraft.world.entity.Entity$RemovalReason",
                         true,
                         loader);
-
-                Object discarded = enumConstant(
-                        reasonClass,
-                        "DISCARDED");
+                Object discarded = enumConstant(reasonClass, "DISCARDED");
 
                 player.getClass()
                         .getMethod("remove", reasonClass)
                         .invoke(player, discarded);
-
-                removed = true;
-
             } catch (Throwable fallbackError) {
                 removalError = fallbackError;
+            }
 
-                try {
-                    removed = Boolean.TRUE.equals(
-                            player.getClass()
-                                    .getMethod("isRemoved")
-                                    .invoke(player));
-                } catch (Throwable ignored) {
-                    // Keep the reference so a later lifecycle check can retry.
-                }
+            try {
+                removed = Boolean.TRUE.equals(
+                        player.getClass().getMethod("isRemoved").invoke(player));
+            } catch (Throwable verifyError) {
+                removalError = verifyError;
             }
         }
 
-        if (removed) {
-            if (remotePlayer == player) {
-                remotePlayer = null;
-                remotePlayerLevel = null;
-            }
-
-            System.out.println(
-                    "[BusAgent:neoforge][LIFECYCLE] "
-                            + "Mirror removed reason=" + reason);
-        } else {
+        if (!removed) {
             System.err.println(
                     "[BusAgent:neoforge][LIFECYCLE][ERROR] "
-                            + "Mirror removal failed; reference retained. reason="
+                            + "Mirror removal unconfirmed; reference retained. reason="
                             + reason + " error=" + removalError);
+            return false;
         }
+
+        if (remotePlayer == player) {
+            remotePlayer = null;
+            remotePlayerLevel = null;
+        }
+
+        System.out.println(
+                "[BusAgent:neoforge][LIFECYCLE] "
+                        + "Mirror removal confirmed reason=" + reason);
+
+        // A different mirror reference must never be cleared by this task.
+        return remotePlayer == null;
     }
 
     static void markDataBusDisconnected(String reason) {
-        if (!"neoforge".equals(myName)) {
+        if (agentStopping.get() || !"neoforge".equals(myName)) {
             return;
         }
 
@@ -2242,17 +2427,8 @@ public class BusAgent {
         }
 
         if (connected && reconnectCleanup) {
-            if (remotePlayer == null) {
-                synchronized (BusAgent.class) {
-                    if (dataBusGeneration == generation &&
-                            dataBusConnected &&
-                            remotePlayer == null) {
-                        nfReconnectCleanupPending = false;
-                    }
-                }
-                return;
-            }
-
+            // The client thread exclusively confirms cleanup and releases
+            // the reconnect barrier, even when the mirror reference is null.
             scheduleRemotePlayerRemoval(
                     "bus-reconnected",
                     generation,
@@ -2294,14 +2470,22 @@ public class BusAgent {
             long generation,
             int condition,
             long expectedReceiveAt) {
-        Object mc = nfMcInstance;
-        Class<?> mcClass = nfMcClass;
-
-        if (mc == null || mcClass == null || remotePlayer == null) {
+        if (agentStopping.get()) {
             return;
         }
 
-        if (!nfRemovalPending.compareAndSet(false, true)) {
+        Object mc = nfMcInstance;
+        Class<?> mcClass = nfMcClass;
+
+        if (!PlayerMirrorCleanupCoordinator.shouldSchedule(
+                mc != null && mcClass != null,
+                remotePlayer != null,
+                condition)) {
+            return;
+        }
+
+        final Object cleanupLease = playerCleanupCoordinator.tryAcquire();
+        if (cleanupLease == null) {
             return;
         }
 
@@ -2310,37 +2494,52 @@ public class BusAgent {
                     mc,
                     (Runnable) () -> {
                         try {
+                            if (agentStopping.get()) {
+                                return;
+                            }
+
+                            // Linearization point: this client-thread task owns
+                            // the cleanup decision after this short state check.
+                            // Later heartbeats enqueue their mirror updates behind
+                            // this task; never hold BusAgent.class during entity
+                            // reflection or removal.
                             synchronized (BusAgent.class) {
-                                if (dataBusGeneration != generation) {
-                                    return;
-                                }
-
-                                if (condition == 0 && dataBusConnected) {
-                                    return;
-                                }
-
-                                if (condition == 1) {
-                                    if (!dataBusConnected ||
-                                            lastFabricReceiveAt != expectedReceiveAt ||
-                                            expectedReceiveAt == 0L ||
-                                            System.currentTimeMillis() - expectedReceiveAt <= FABRIC_TIMEOUT_MS) {
-                                        return;
-                                    }
-
-                                    // Prevent repeated timeout scheduling.
-                                    lastFabricReceiveAt = 0L;
-                                }
-
-                                if (condition == 2 && !dataBusConnected) {
+                                if (!PlayerMirrorCleanupCoordinator.isEligible(
+                                        dataBusGeneration,
+                                        generation,
+                                        dataBusConnected,
+                                        condition,
+                                        lastFabricReceiveAt,
+                                        expectedReceiveAt,
+                                        System.currentTimeMillis(),
+                                        FABRIC_TIMEOUT_MS)) {
                                     return;
                                 }
                             }
 
-                            removeRemotePlayerNow(reason);
+                            boolean removed = removeRemotePlayerNow(reason);
+
+                            if (condition == 1) {
+                                synchronized (BusAgent.class) {
+                                    if (PlayerMirrorCleanupCoordinator.shouldClearHeartbeat(
+                                            removed,
+                                            dataBusGeneration,
+                                            generation,
+                                            dataBusConnected,
+                                            lastFabricReceiveAt,
+                                            expectedReceiveAt)) {
+                                        lastFabricReceiveAt = 0L;
+                                    }
+                                }
+                            }
+
                             if (condition == 2) {
                                 synchronized (BusAgent.class) {
-                                    if (dataBusGeneration == generation &&
-                                            dataBusConnected) {
+                                    if (PlayerMirrorCleanupCoordinator.shouldReleaseReconnectBarrier(
+                                            removed,
+                                            dataBusGeneration,
+                                            generation,
+                                            dataBusConnected)) {
                                         nfReconnectCleanupPending = false;
                                     }
                                 }
@@ -2351,12 +2550,12 @@ public class BusAgent {
                                     "[BusAgent:neoforge][LIFECYCLE][ERROR] "
                                             + "Scheduled cleanup failed: " + e);
                         } finally {
-                            nfRemovalPending.set(false);
+                            playerCleanupCoordinator.release(cleanupLease);
                         }
                     });
 
         } catch (Throwable e) {
-            nfRemovalPending.set(false);
+            playerCleanupCoordinator.release(cleanupLease);
 
             System.err.println(
                     "[BusAgent:neoforge][LIFECYCLE][ERROR] "

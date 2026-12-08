@@ -48,6 +48,7 @@ PRODUCTION_SOURCES=(
     "$SCRIPT_DIR/EntitySync.java"
     "$SCRIPT_DIR/LoaderDetector.java"
     "$SCRIPT_DIR/MonsterCleanupCoordinator.java"
+    "$SCRIPT_DIR/PlayerMirrorCleanupCoordinator.java"
     "$SCRIPT_DIR/MonsterSequenceTracker.java"
     "$SCRIPT_DIR/AttackRequestTracker.java"
     "$SCRIPT_DIR/ServerAdapterRegistry.java"
@@ -68,9 +69,11 @@ TEST_SOURCES=(
     "$SCRIPT_DIR/StrictJsonTest.java"
     "$SCRIPT_DIR/MonsterAckFaultInjectionTest.java"
     "$SCRIPT_DIR/MonsterCleanupLifecycleTest.java"
+    "$SCRIPT_DIR/PlayerMirrorLifecycleTest.java"
     "$SCRIPT_DIR/AttackRequestTrackerTest.java"
     "$SCRIPT_DIR/ServerAdapterRegistryTest.java"
     "$SCRIPT_DIR/ServerAdapterIntegrationTest.java"
+    "$SCRIPT_DIR/AgentShutdownLifecycleTest.java"
     "$SCRIPT_DIR/net/fabricmc/loader/api/MappingResolver.java"
     "$SCRIPT_DIR/net/fabricmc/loader/api/FabricLoader.java"
 )
@@ -93,9 +96,11 @@ java -cp "$CP" MonsterSequenceTrackerTest
 java -cp "$CP" StrictJsonTest
 java -cp "$CP" MonsterAckFaultInjectionTest
 java -cp "$CP" MonsterCleanupLifecycleTest
+java -cp "$CP" PlayerMirrorLifecycleTest
 java -cp "$CP" AttackRequestTrackerTest
 java -cp "$CP" ServerAdapterRegistryTest
 java -cp "$CP" ServerAdapterIntegrationTest
+java -cp "$CP" AgentShutdownLifecycleTest
 
 echo
 echo "===== Package Agent JAR ====="

@@ -15,6 +15,10 @@ public final class FabricServerAdapter {
             "()Lnet/minecraft/class_1132;";
     private static final String INTEGRATED_SERVER =
             "net.minecraft.class_3176";
+    private static final String SERVER_OWNER = "net.minecraft.class_1132";
+    private static final String SERVER_IS_RUNNING = "method_3806";
+    private static final String SERVER_IS_STOPPING = "method_16043";
+    private static final String BOOLEAN_DESCRIPTOR = "()Z";
 
     private FabricServerAdapter() {
     }
@@ -114,11 +118,29 @@ public final class FabricServerAdapter {
                 CLIENT_SERVER_METHOD,
                 CLIENT_SERVER_DESCRIPTOR);
 
+        String isRunningName = (String) invokeMap(
+                mapMethodName,
+                resolver,
+                INTERMEDIARY,
+                SERVER_OWNER,
+                SERVER_IS_RUNNING,
+                BOOLEAN_DESCRIPTOR);
+
+        String isStoppingName = (String) invokeMap(
+                mapMethodName,
+                resolver,
+                INTERMEDIARY,
+                SERVER_OWNER,
+                SERVER_IS_STOPPING,
+                BOOLEAN_DESCRIPTOR);
+
         Class<?> integratedClass = Class.forName(
                 integratedName.replace('/', '.'), false, loader);
 
         Method getServer = minecraftClient.getClass().getMethod(
                 clientMethodName);
+        Method isRunning = integratedClass.getMethod(isRunningName);
+        Method isStopping = integratedClass.getMethod(isStoppingName);
 
         Object server = invoke(getServer, minecraftClient);
 
@@ -133,6 +155,14 @@ public final class FabricServerAdapter {
             throw new IllegalStateException(
                     "MinecraftClient server is not IntegratedServer: "
                             + server.getClass().getName());
+        }
+
+        if (!Boolean.TRUE.equals(invoke(isRunning, server))
+                || Boolean.TRUE.equals(invoke(isStopping, server))) {
+            if (existing != null) {
+                registry.invalidate();
+            }
+            return null;
         }
 
         if (existing != null && existing.server() == server
@@ -151,7 +181,9 @@ public final class FabricServerAdapter {
             }
             Object current = invoke(getServer, minecraftClient);
             return current == server
-                    && integratedClass.isInstance(current);
+                    && integratedClass.isInstance(current)
+                    && Boolean.TRUE.equals(invoke(isRunning, current))
+                    && !Boolean.TRUE.equals(invoke(isStopping, current));
         };
 
         return registry.bind(server, executor, probe);

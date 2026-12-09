@@ -20,3 +20,8 @@ pub mod stage_o_mechanical_runtime;
 pub mod stage_p2_1_ledger_recovery;
 pub mod stage_p2_2_hmac_wal_e2e;
 pub mod stage_p2_3_durability_recovery;
+pub mod stage_p2_4_wal_audit_and_create;
+pub mod stage_p2_5_comprehensive;
+pub mod stage_p2_6_production_readiness;
+pub mod stage_p2_7_wal_lifecycle_and_soak_prep;
+pub mod stage_p2_8_conditional_cert;

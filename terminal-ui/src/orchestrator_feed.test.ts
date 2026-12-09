@@ -428,3 +428,89 @@ test("P2-3-43: TUI tracks crash-window recovery, stale-epoch rejections, and ENO
   assert.equal(dash.loaderMonitor.twoHourSoakVerified, false);
   assert.equal(dash.loaderMonitor.eightHourSoakVerified, false);
 });
+
+test("P2-8: TUI records 8h skipped_by_policy and conditional production certification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    eightHourSoakPolicy: "skipped_by_policy",
+    conditionalProductionCertified: true,
+    realCreateModJarPresent: false,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.eightHourSoakPolicy, "skipped_by_policy");
+  assert.equal(dash.mechanicalAutomation.conditionalProductionCertified, true);
+  assert.equal(dash.mechanicalAutomation.realCreateModJarPresent, false);
+});
+
+test("P2-4-45: TUI tracks WAL conflict guard, FileLock, and Create drivetrain solver status", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    walConflictGuardVerified: true,
+    ledgerFileLockVerified: true,
+    createDrivetrainSolverVerified: true,
+    realCreateModJarPresent: false,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.walConflictGuardVerified, true);
+  assert.equal(dash.mechanicalAutomation.ledgerFileLockVerified, true);
+  assert.equal(dash.mechanicalAutomation.createDrivetrainSolverVerified, true);
+  assert.equal(dash.mechanicalAutomation.realCreateModJarPresent, false);
+});
+
+test("P2-5-45: TUI tracks Create JAR scanner and full WAL payload verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    createJarScannerVerified: true,
+    walFullPayloadVerified: true,
+    realCreateModJarPresent: false,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.createJarScannerVerified, true);
+  assert.equal(dash.mechanicalAutomation.walFullPayloadVerified, true);
+  assert.equal(dash.mechanicalAutomation.realCreateModJarPresent, false);
+});
+
+test("P2-6-45: TUI tracks bounded WAL index, soak validator readiness, and Create version", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    walPayloadIndexBounded: true,
+    soakValidatorReady: true,
+    createVersionDetected: "6.0.4",
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.walPayloadIndexBounded, true);
+  assert.equal(dash.mechanicalAutomation.soakValidatorReady, true);
+  assert.equal(dash.mechanicalAutomation.createVersionDetected, "6.0.4");
+});
+
+test("P2-7-45: TUI tracks WAL index lifecycle consistency while 2h/8h remain pending", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    walIndexLifecycleVerified: true,
+    walPayloadIndexBounded: true,
+    realCreateModJarPresent: false,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.walIndexLifecycleVerified, true);
+  assert.equal(dash.loaderMonitor.twoHourSoakVerified, false);
+  assert.equal(dash.loaderMonitor.eightHourSoakVerified, false);
+});
+
+test("P2-8: TUI records 8h skipped_by_policy and conditional production certification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    eightHourSoakPolicy: "skipped_by_policy",
+    conditionalProductionCertified: true,
+    realCreateModJarPresent: false,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.eightHourSoakPolicy, "skipped_by_policy");
+  assert.equal(dash.mechanicalAutomation.conditionalProductionCertified, true);
+  assert.equal(dash.mechanicalAutomation.realCreateModJarPresent, false);
+});

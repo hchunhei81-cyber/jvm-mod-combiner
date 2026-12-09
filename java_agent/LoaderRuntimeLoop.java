@@ -667,11 +667,15 @@ public final class LoaderRuntimeLoop {
                     boolean bump = "true".equalsIgnoreCase(msg.getOrDefault("bump_authority_epoch", "false"));
                     String crashStage = msg.getOrDefault("inject_crash_stage", "");
                     p2SessionKey = parseLong(msg.get("session_key"), 0xfeedL);
+                    if (p2Ledger != null) {
+                        try { p2Ledger.close(); } catch (IOException ignored) {}
+                        p2Ledger = null;
+                    }
                     try {
                         p2Ledger = PersistentMechanicalLedger.openAndRecover(Path.of(dir), cap, defWorld, bump, crashStage);
                         sendLine(writer, String.format(
-                            "{\"kind\":\"p2_ledger_ready\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"indeterminate_count\":%d,\"neoforge_watermark\":%d,\"auth_mode\":\"%s\"}",
-                            sessionId, p2Ledger.getAuthorityEpoch(), p2Ledger.getIndeterminateCount(), p2Ledger.getWatermark("neoforge"), MechanicalCommand.AUTH_MODE_LABEL
+                            "{\"kind\":\"p2_ledger_ready\",\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"indeterminate_count\":%d,\"neoforge_watermark\":%d,\"raw_payload_index_size\":%d,\"index_consistent\":%s,\"auth_mode\":\"%s\"}",
+                            sessionId, p2Ledger.getAuthorityEpoch(), p2Ledger.getIndeterminateCount(), p2Ledger.getWatermark("neoforge"), p2Ledger.getRawPayloadIndexSize(), p2Ledger.verifyIndexWatermarkConsistency(), MechanicalCommand.AUTH_MODE_LABEL
                         ));
                     } catch (PersistentMechanicalLedger.LedgerCorruptionException e) {
                         p2Ledger = null;
@@ -779,8 +783,8 @@ public final class LoaderRuntimeLoop {
                     try {
                         p2Ledger.createCheckpointAndCompact(crashStage);
                         sendLine(writer, String.format(
-                            "{\"kind\":\"p2_checkpoint_ok\",\"loader\":\"fabric\",\"checkpoint_count\":%d,\"wal_compaction_count\":%d,\"neoforge_watermark\":%d,\"authority_epoch\":%d}",
-                            p2Ledger.getCheckpointCount(), p2Ledger.getWalCompactionCount(), p2Ledger.getWatermark("neoforge"), p2Ledger.getAuthorityEpoch()
+                            "{\"kind\":\"p2_checkpoint_ok\",\"loader\":\"fabric\",\"checkpoint_count\":%d,\"wal_compaction_count\":%d,\"neoforge_watermark\":%d,\"authority_epoch\":%d,\"raw_payload_index_size\":%d,\"index_consistent\":%s}",
+                            p2Ledger.getCheckpointCount(), p2Ledger.getWalCompactionCount(), p2Ledger.getWatermark("neoforge"), p2Ledger.getAuthorityEpoch(), p2Ledger.getRawPayloadIndexSize(), p2Ledger.verifyIndexWatermarkConsistency()
                         ));
                     } catch (IOException ioe) {
                         sendLine(writer, String.format(

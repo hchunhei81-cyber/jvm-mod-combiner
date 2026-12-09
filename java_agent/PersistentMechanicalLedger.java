@@ -3,8 +3,10 @@ package com.jvmcombiner.agent;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
@@ -13,6 +15,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.zip.CRC32;
 
 /**
@@ -26,7 +29,7 @@ import java.util.zip.CRC32;
  * - Corrupted, truncated, or incompatible-version WAL fails closed (`LedgerCorruptionException`).
  * - Authority epoch increments on Fabric recovery; old-session retries are strictly rejected.
  */
-public final class PersistentMechanicalLedger {
+public final class PersistentMechanicalLedger implements AutoCloseable {
     public static final int LEDGER_FORMAT_VERSION = 1;
     public static final String WAL_PREFIX = "V1";
 
@@ -137,9 +140,13 @@ public final class PersistentMechanicalLedger {
     private final Path walPath;
     private final Path ckptPath;
     private final int capacity;
+    private final FileChannel lockChannel;
+    private final FileLock dirLock;
+    private final ReentrantLock opLock = new ReentrantLock(true);
     private long authorityEpoch;
     private long worldEpoch;
     private final Map<String, ClientLedger> perClient = new HashMap<>();
+    private final Map<String, String> rawCommitPayloads = new HashMap<>();
     private final Map<String, NodeState> nodes = new HashMap<>();
     private final Map<String, Integer> effectCounts = new HashMap<>();
     private long indeterminateCount = 0;
@@ -147,12 +154,45 @@ public final class PersistentMechanicalLedger {
     private long walCompactionCount = 0;
     private boolean simulateDiskFull = false;
 
-    private PersistentMechanicalLedger(Path walPath, Path ckptPath, int capacity, long authorityEpoch, long worldEpoch) {
+    private PersistentMechanicalLedger(
+        Path walPath,
+        Path ckptPath,
+        int capacity,
+        long authorityEpoch,
+        long worldEpoch,
+        FileChannel lockChannel,
+        FileLock dirLock
+    ) {
         this.walPath = walPath;
         this.ckptPath = ckptPath;
         this.capacity = Math.max(1, capacity);
         this.authorityEpoch = authorityEpoch;
         this.worldEpoch = worldEpoch;
+        this.lockChannel = lockChannel;
+        this.dirLock = dirLock;
+    }
+
+    @Override
+    public void close() throws IOException {
+        opLock.lock();
+        try {
+            if (dirLock != null && dirLock.isValid()) {
+                dirLock.release();
+            }
+            if (lockChannel != null && lockChannel.isOpen()) {
+                lockChannel.close();
+            }
+        } finally {
+            opLock.unlock();
+        }
+    }
+
+    private static void fsyncDirectory(Path dir) {
+        try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
+            ch.force(true);
+        } catch (IOException ignored) {
+            // Best-effort on filesystems that disallow opening directories via FileChannel
+        }
     }
 
     private static void rejectIfSymlink(Path p) throws LedgerCorruptionException {
@@ -187,37 +227,71 @@ public final class PersistentMechanicalLedger {
     ) throws IOException {
         rejectIfSymlink(ledgerDir);
         Files.createDirectories(ledgerDir);
-        Path wal = ledgerDir.resolve("mechanical_ledger.wal");
-        Path ckpt = ledgerDir.resolve("mechanical_ledger.ckpt");
-        Path tmpWal = ledgerDir.resolve("mechanical_ledger.wal.tmp");
-        Path tmpCkpt = ledgerDir.resolve("mechanical_ledger.ckpt.tmp");
-        rejectIfSymlink(wal);
-        rejectIfSymlink(ckpt);
-        rejectIfSymlink(tmpWal);
-        rejectIfSymlink(tmpCkpt);
-        Files.deleteIfExists(tmpWal);
-        Files.deleteIfExists(tmpCkpt);
-
-        PersistentMechanicalLedger ledger = new PersistentMechanicalLedger(wal, ckpt, capacity, 1L, defaultWorldEpoch);
-
-        if (Files.exists(ckpt)) {
-            ledger.replayRecordFile(ckpt);
+        if (!Files.isDirectory(ledgerDir, LinkOption.NOFOLLOW_LINKS)) {
+            throw new LedgerCorruptionException("Ledger directory is not a regular directory (NOFOLLOW_LINKS): " + ledgerDir);
         }
-
-        if ("during_recovery".equals(injectRecoveryCrashStage)) {
-            throw new IOException("INJECTED_CRASH_DURING_RECOVERY");
+        Path canonicalDir = ledgerDir.toRealPath(LinkOption.NOFOLLOW_LINKS);
+        Path lockFile = canonicalDir.resolve("mechanical_ledger.lock");
+        rejectIfSymlink(lockFile);
+        FileChannel lockCh = FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+        FileLock lock = lockCh.tryLock();
+        if (lock == null) {
+            lockCh.close();
+            throw new LedgerCorruptionException("Ledger directory already locked by active instance: " + canonicalDir);
         }
+        if (!Files.isRegularFile(lockFile, LinkOption.NOFOLLOW_LINKS)) {
+            lock.release();
+            lockCh.close();
+            throw new LedgerCorruptionException("Lock file replaced or non-regular (TOCTOU guard): " + lockFile);
+        }
+        enforceOwnerOnly0600(lockFile);
 
-        if (Files.exists(wal)) {
-            ledger.replayRecordFile(wal);
-            if (bumpAuthorityEpoch) {
-                ledger.authorityEpoch++;
+        PersistentMechanicalLedger ledger = null;
+        try {
+            Path wal = canonicalDir.resolve("mechanical_ledger.wal");
+            Path ckpt = canonicalDir.resolve("mechanical_ledger.ckpt");
+            Path tmpWal = canonicalDir.resolve("mechanical_ledger.wal.tmp");
+            Path tmpCkpt = canonicalDir.resolve("mechanical_ledger.ckpt.tmp");
+            rejectIfSymlink(wal);
+            rejectIfSymlink(ckpt);
+            rejectIfSymlink(tmpWal);
+            rejectIfSymlink(tmpCkpt);
+            if (tmpWal.normalize().startsWith(canonicalDir)) {
+                Files.deleteIfExists(tmpWal);
+            }
+            if (tmpCkpt.normalize().startsWith(canonicalDir)) {
+                Files.deleteIfExists(tmpCkpt);
+            }
+
+            ledger = new PersistentMechanicalLedger(wal, ckpt, capacity, 1L, defaultWorldEpoch, lockCh, lock);
+
+            if (Files.exists(ckpt)) {
+                ledger.replayRecordFile(ckpt);
+            }
+
+            if ("during_recovery".equals(injectRecoveryCrashStage)) {
+                throw new IOException("INJECTED_CRASH_DURING_RECOVERY");
+            }
+
+            if (Files.exists(wal)) {
+                ledger.replayRecordFile(wal);
+                if (bumpAuthorityEpoch) {
+                    ledger.authorityEpoch++;
+                    ledger.appendWal("HDR|" + LEDGER_FORMAT_VERSION + "|" + ledger.authorityEpoch + "|" + ledger.worldEpoch);
+                }
+            } else {
                 ledger.appendWal("HDR|" + LEDGER_FORMAT_VERSION + "|" + ledger.authorityEpoch + "|" + ledger.worldEpoch);
             }
-        } else {
-            ledger.appendWal("HDR|" + LEDGER_FORMAT_VERSION + "|" + ledger.authorityEpoch + "|" + ledger.worldEpoch);
+            return ledger;
+        } catch (Throwable t) {
+            if (ledger != null) {
+                try { ledger.close(); } catch (IOException ignored) {}
+            } else {
+                try { if (lock.isValid()) lock.release(); } catch (IOException ignored) {}
+                try { lockCh.close(); } catch (IOException ignored) {}
+            }
+            throw t;
         }
-        return ledger;
     }
 
     private void replayRecordFile(Path file) throws IOException {
@@ -287,9 +361,23 @@ public final class PersistentMechanicalLedger {
                     int rpm = Integer.parseInt(parts[8]);
                     preparedTx.remove(client + ":" + seq);
                     ClientLedger cl = perClient.computeIfAbsent(client, k -> new ClientLedger());
+                    String commitKey = client + ":" + seq;
                     LedgerOutcome already = cl.outcomes.get(seq);
-                    boolean alreadyRecorded = already != null && already.transactionId.equals(txId) && already.status.equals(status);
-                    if (!alreadyRecorded) {
+                    String prevRaw = rawCommitPayloads.get(commitKey);
+                    if (already != null) {
+                        if ((prevRaw != null && !prevRaw.equals(outer[2]))
+                            || !already.transactionId.equals(txId)
+                            || !already.status.equals(status)
+                            || already.structureVersion != sv
+                            || already.nodeVersion != nv
+                            || already.progressPct != prog
+                            || already.rpm != rpm) {
+                            throw new LedgerCorruptionException(
+                                "WAL payload conflict for " + commitKey + " tx=" + txId
+                            );
+                        }
+                    } else {
+                        rawCommitPayloads.put(commitKey, outer[2]);
                         this.recordBounded(client, seq, new LedgerOutcome(txId, status, sv, nv, prog, rpm));
                         if ("Applied".equals(status)) {
                             this.effectCounts.merge(txId, 1, Integer::sum);
@@ -313,64 +401,74 @@ public final class PersistentMechanicalLedger {
         createCheckpointAndCompact("");
     }
 
-    public synchronized void createCheckpointAndCompact(String injectCrashStage) throws IOException {
-        if (simulateDiskFull) {
-            throw new IOException("Simulated ENOSPC: disk full during checkpoint");
-        }
-        Path tmpCkpt = ckptPath.resolveSibling("mechanical_ledger.ckpt.tmp");
-        rejectIfSymlink(tmpCkpt);
-        StringBuilder sb = new StringBuilder();
-        sb.append(formatWalLine("HDR|" + LEDGER_FORMAT_VERSION + "|" + authorityEpoch + "|" + worldEpoch));
-        for (Map.Entry<String, ClientLedger> e : perClient.entrySet()) {
-            sb.append(formatWalLine("WM|" + e.getKey() + "|" + e.getValue().watermark));
-            for (Map.Entry<Long, LedgerOutcome> o : e.getValue().outcomes.entrySet()) {
-                LedgerOutcome out = o.getValue();
+    public void createCheckpointAndCompact(String injectCrashStage) throws IOException {
+        opLock.lock();
+        try {
+            if (simulateDiskFull) {
+                throw new IOException("Simulated ENOSPC: disk full during checkpoint");
+            }
+            if (dirLock == null || !dirLock.isValid()) {
+                throw new LedgerCorruptionException("Ledger FileLock is no longer valid during checkpoint");
+            }
+            Path tmpCkpt = ckptPath.resolveSibling("mechanical_ledger.ckpt.tmp");
+            rejectIfSymlink(tmpCkpt);
+            StringBuilder sb = new StringBuilder();
+            sb.append(formatWalLine("HDR|" + LEDGER_FORMAT_VERSION + "|" + authorityEpoch + "|" + worldEpoch));
+            for (Map.Entry<String, ClientLedger> e : perClient.entrySet()) {
+                sb.append(formatWalLine("WM|" + e.getKey() + "|" + e.getValue().watermark));
+                for (Map.Entry<Long, LedgerOutcome> o : e.getValue().outcomes.entrySet()) {
+                    LedgerOutcome out = o.getValue();
+                    sb.append(formatWalLine(String.format(
+                        "COMMIT|%s|%d|%s|%s|%d|%d|%d|%d",
+                        e.getKey(), o.getKey(), out.transactionId, out.status,
+                        out.structureVersion, out.nodeVersion, out.progressPct, out.rpm
+                    )));
+                }
+            }
+            for (NodeState ns : nodes.values()) {
                 sb.append(formatWalLine(String.format(
-                    "COMMIT|%s|%d|%s|%s|%d|%d|%d|%d",
-                    e.getKey(), o.getKey(), out.transactionId, out.status,
-                    out.structureVersion, out.nodeVersion, out.progressPct, out.rpm
+                    "STATE|%s|%d|%s|%d|%d|%d|%s|%s|%d|%d",
+                    ns.structureId, ns.structureVersion, ns.entityId, ns.nodeVersion,
+                    ns.progressPct, ns.rpm, ns.powered, ns.recipeId, ns.capacitySu, ns.impactPerRpm
                 )));
             }
-        }
-        for (NodeState ns : nodes.values()) {
-            sb.append(formatWalLine(String.format(
-                "STATE|%s|%d|%s|%d|%d|%d|%s|%s|%d|%d",
-                ns.structureId, ns.structureVersion, ns.entityId, ns.nodeVersion,
-                ns.progressPct, ns.rpm, ns.powered, ns.recipeId, ns.capacitySu, ns.impactPerRpm
-            )));
-        }
-        try (FileChannel ch = FileChannel.open(tmpCkpt, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            ByteBuffer buf = ByteBuffer.wrap(sb.toString().getBytes(StandardCharsets.UTF_8));
-            while (buf.hasRemaining()) {
-                ch.write(buf);
+            try (FileChannel ch = FileChannel.open(tmpCkpt, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                ByteBuffer buf = ByteBuffer.wrap(sb.toString().getBytes(StandardCharsets.UTF_8));
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
+                ch.force(true);
             }
-            ch.force(true);
-        }
-        enforceOwnerOnly0600(tmpCkpt);
-        Files.move(tmpCkpt, ckptPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        checkpointCount++;
+            enforceOwnerOnly0600(tmpCkpt);
+            Files.move(tmpCkpt, ckptPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            fsyncDirectory(ckptPath.getParent());
+            checkpointCount++;
 
-        if ("after_ckpt_replace_before_wal_rotate".equals(injectCrashStage)) {
-            throw new IOException("INJECTED_CRASH_AFTER_CKPT_BEFORE_WAL_ROTATE");
-        }
-
-        // Compact WAL atomically
-        Path tmpWal = walPath.resolveSibling("mechanical_ledger.wal.tmp");
-        rejectIfSymlink(tmpWal);
-        String hdr = formatWalLine("HDR|" + LEDGER_FORMAT_VERSION + "|" + authorityEpoch + "|" + worldEpoch);
-        try (FileChannel ch = FileChannel.open(tmpWal, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
-            ByteBuffer buf = ByteBuffer.wrap(hdr.getBytes(StandardCharsets.UTF_8));
-            while (buf.hasRemaining()) {
-                ch.write(buf);
+            if ("after_ckpt_replace_before_wal_rotate".equals(injectCrashStage)) {
+                throw new IOException("INJECTED_CRASH_AFTER_CKPT_BEFORE_WAL_ROTATE");
             }
-            ch.force(true);
-        }
-        enforceOwnerOnly0600(tmpWal);
-        Files.move(tmpWal, walPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        walCompactionCount++;
 
-        if ("after_wal_rotate".equals(injectCrashStage)) {
-            throw new IOException("INJECTED_CRASH_AFTER_WAL_ROTATE");
+            // Compact WAL atomically
+            Path tmpWal = walPath.resolveSibling("mechanical_ledger.wal.tmp");
+            rejectIfSymlink(tmpWal);
+            String hdr = formatWalLine("HDR|" + LEDGER_FORMAT_VERSION + "|" + authorityEpoch + "|" + worldEpoch);
+            try (FileChannel ch = FileChannel.open(tmpWal, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+                ByteBuffer buf = ByteBuffer.wrap(hdr.getBytes(StandardCharsets.UTF_8));
+                while (buf.hasRemaining()) {
+                    ch.write(buf);
+                }
+                ch.force(true);
+            }
+            enforceOwnerOnly0600(tmpWal);
+            Files.move(tmpWal, walPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            fsyncDirectory(walPath.getParent());
+            walCompactionCount++;
+
+            if ("after_wal_rotate".equals(injectCrashStage)) {
+                throw new IOException("INJECTED_CRASH_AFTER_WAL_ROTATE");
+            }
+        } finally {
+            opLock.unlock();
         }
     }
 
@@ -409,12 +507,17 @@ public final class PersistentMechanicalLedger {
         return execute(cmd, activeSessionId, 0L, nowMs, injectCrashStage, true);
     }
 
-    public synchronized void registerNode(NodeState ns) throws IOException {
-        nodes.put(ns.structureId + "/" + ns.entityId, ns);
-        appendState(ns);
+    public void registerNode(NodeState ns) throws IOException {
+        opLock.lock();
+        try {
+            nodes.put(ns.structureId + "/" + ns.entityId, ns);
+            appendState(ns);
+        } finally {
+            opLock.unlock();
+        }
     }
 
-    public synchronized ExecResponse execute(
+    public ExecResponse execute(
         MechanicalCommand cmd,
         String activeSessionId,
         long sessionKey,
@@ -424,7 +527,23 @@ public final class PersistentMechanicalLedger {
         return execute(cmd, activeSessionId, sessionKey, nowMs, injectCrashStage, false);
     }
 
-    private synchronized ExecResponse execute(
+    private ExecResponse execute(
+        MechanicalCommand cmd,
+        String activeSessionId,
+        long sessionKey,
+        long nowMs,
+        String injectCrashStage,
+        boolean skipFnvTagCheck
+    ) throws IOException {
+        opLock.lock();
+        try {
+            return executeLocked(cmd, activeSessionId, sessionKey, nowMs, injectCrashStage, skipFnvTagCheck);
+        } finally {
+            opLock.unlock();
+        }
+    }
+
+    private ExecResponse executeLocked(
         MechanicalCommand cmd,
         String activeSessionId,
         long sessionKey,
@@ -495,11 +614,13 @@ public final class PersistentMechanicalLedger {
         long predictedSu = (long) nextRpm * ns.impactPerRpm;
         if (predictedSu > ns.capacitySu) {
             LedgerOutcome overload = new LedgerOutcome(cmd.transactionId, "RejectedStressOverload", ns.structureVersion, ns.nodeVersion, ns.progressPct, ns.rpm);
-            recordBounded(cmd.clientLoader, cmd.clientSeq, overload);
-            appendWal(String.format(
+            String overloadCommit = String.format(
                 "COMMIT|%s|%d|%s|%s|%d|%d|%d|%d",
                 cmd.clientLoader, cmd.clientSeq, cmd.transactionId, overload.status, overload.structureVersion, overload.nodeVersion, overload.progressPct, overload.rpm
-            ));
+            );
+            rawCommitPayloads.put(cmd.clientLoader + ":" + cmd.clientSeq, overloadCommit);
+            recordBounded(cmd.clientLoader, cmd.clientSeq, overload);
+            appendWal(overloadCommit);
             return new ExecResponse(overload.status, false, overload.structureVersion, overload.nodeVersion, overload.progressPct, overload.rpm, cl.watermark, authorityEpoch);
         }
 
@@ -519,11 +640,13 @@ public final class PersistentMechanicalLedger {
         // Phase 3: Persist updated node state + COMMIT record
         appendState(ns);
         LedgerOutcome applied = new LedgerOutcome(cmd.transactionId, "Applied", ns.structureVersion, ns.nodeVersion, ns.progressPct, ns.rpm);
-        recordBounded(cmd.clientLoader, cmd.clientSeq, applied);
-        appendWal(String.format(
+        String appliedCommit = String.format(
             "COMMIT|%s|%d|%s|Applied|%d|%d|%d|%d",
             cmd.clientLoader, cmd.clientSeq, cmd.transactionId, applied.structureVersion, applied.nodeVersion, applied.progressPct, applied.rpm
-        ));
+        );
+        rawCommitPayloads.put(cmd.clientLoader + ":" + cmd.clientSeq, appliedCommit);
+        recordBounded(cmd.clientLoader, cmd.clientSeq, applied);
+        appendWal(appliedCommit);
 
         if ("after_commit_before_ack".equals(injectCrashStage)) {
             return new ExecResponse("CrashSimulatedAfterCommitBeforeAck", false, applied.structureVersion, applied.nodeVersion, applied.progressPct, applied.rpm, cl.watermark, authorityEpoch);
@@ -563,6 +686,40 @@ public final class PersistentMechanicalLedger {
         return effectCounts.getOrDefault(txId, 0);
     }
 
+    public int getRawPayloadIndexSize() {
+        opLock.lock();
+        try {
+            return rawCommitPayloads.size();
+        } finally {
+            opLock.unlock();
+        }
+    }
+
+    public boolean verifyIndexWatermarkConsistency() {
+        opLock.lock();
+        try {
+            int totalOutcomes = 0;
+            for (Map.Entry<String, ClientLedger> e : perClient.entrySet()) {
+                ClientLedger cl = e.getValue();
+                if (cl.outcomes.size() > capacity) {
+                    return false;
+                }
+                for (Long seq : cl.outcomes.keySet()) {
+                    if (seq <= cl.watermark) {
+                        return false;
+                    }
+                    if (!rawCommitPayloads.containsKey(e.getKey() + ":" + seq)) {
+                        return false;
+                    }
+                }
+                totalOutcomes += cl.outcomes.size();
+            }
+            return rawCommitPayloads.size() == totalOutcomes;
+        } finally {
+            opLock.unlock();
+        }
+    }
+
     public synchronized NodeState getNode(String structureId, String entityId) {
         return nodes.get(structureId + "/" + entityId);
     }
@@ -577,6 +734,7 @@ public final class PersistentMechanicalLedger {
         while (cl.outcomes.size() > capacity) {
             Long oldest = cl.outcomes.firstKey();
             cl.outcomes.remove(oldest);
+            rawCommitPayloads.remove(clientLoader + ":" + oldest);
             cl.watermark = Math.max(cl.watermark, oldest);
         }
     }

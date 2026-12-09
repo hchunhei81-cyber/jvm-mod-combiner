@@ -107,6 +107,18 @@ export interface LoaderRuntimeTelemetry {
   crashWindowRecoveryVerified?: boolean;
   staleEpochRejections?: number;
   enospcFailClosedVerified?: boolean;
+  walConflictGuardVerified?: boolean;
+  ledgerFileLockVerified?: boolean;
+  createDrivetrainSolverVerified?: boolean;
+  realCreateModJarPresent?: boolean;
+  createJarScannerVerified?: boolean;
+  walFullPayloadVerified?: boolean;
+  walPayloadIndexBounded?: boolean;
+  soakValidatorReady?: boolean;
+  createVersionDetected?: string;
+  walIndexLifecycleVerified?: boolean;
+  eightHourSoakPolicy?: "pending" | "skipped_by_policy" | "verified";
+  conditionalProductionCertified?: boolean;
 }
 
 export interface OrchestratorFeedState {
@@ -667,6 +679,18 @@ export class OrchestratorEventTracker {
         crashWindowRecoveryVerified: Boolean(monitor.crashWindowRecoveryVerified),
         staleEpochRejections: monitor.staleEpochRejections ?? 0,
         enospcFailClosedVerified: Boolean(monitor.enospcFailClosedVerified),
+        walConflictGuardVerified: Boolean(monitor.walConflictGuardVerified),
+        ledgerFileLockVerified: Boolean(monitor.ledgerFileLockVerified),
+        createDrivetrainSolverVerified: Boolean(monitor.createDrivetrainSolverVerified),
+        realCreateModJarPresent: Boolean(monitor.realCreateModJarPresent),
+        createJarScannerVerified: Boolean(monitor.createJarScannerVerified),
+        walFullPayloadVerified: Boolean(monitor.walFullPayloadVerified),
+        walPayloadIndexBounded: Boolean(monitor.walPayloadIndexBounded),
+        soakValidatorReady: Boolean(monitor.soakValidatorReady),
+        createVersionDetected: monitor.createVersionDetected ?? null,
+        walIndexLifecycleVerified: Boolean(monitor.walIndexLifecycleVerified),
+        eightHourSoakPolicy: monitor.eightHourSoakPolicy ?? "pending",
+        conditionalProductionCertified: Boolean(monitor.conditionalProductionCertified),
       },
       databus: {
         connection: this.state.connection,

@@ -119,6 +119,15 @@ export interface LoaderRuntimeTelemetry {
   walIndexLifecycleVerified?: boolean;
   eightHourSoakPolicy?: "pending" | "skipped_by_policy" | "verified";
   conditionalProductionCertified?: boolean;
+  createCompatVerified?: boolean;
+  createRecipeModelVerified?: boolean;
+  mechanicalModelCorrectnessVerified?: boolean;
+  structureLifecycleVerified?: boolean;
+  structureConcurrencyVerified?: boolean;
+  lifecycleAtomicPersistenceVerified?: boolean;
+  fullMirrorConvergenceVerified?: boolean;
+  lockLifecycleVerified?: boolean;
+  longMirrorConvergenceVerified?: boolean;
 }
 
 export interface OrchestratorFeedState {
@@ -691,6 +700,15 @@ export class OrchestratorEventTracker {
         walIndexLifecycleVerified: Boolean(monitor.walIndexLifecycleVerified),
         eightHourSoakPolicy: monitor.eightHourSoakPolicy ?? "pending",
         conditionalProductionCertified: Boolean(monitor.conditionalProductionCertified),
+        createCompatVerified: Boolean(monitor.createCompatVerified),
+        createRecipeModelVerified: Boolean(monitor.createRecipeModelVerified),
+        mechanicalModelCorrectnessVerified: Boolean(monitor.mechanicalModelCorrectnessVerified),
+        structureLifecycleVerified: Boolean(monitor.structureLifecycleVerified),
+        structureConcurrencyVerified: Boolean(monitor.structureConcurrencyVerified),
+        lifecycleAtomicPersistenceVerified: Boolean(monitor.lifecycleAtomicPersistenceVerified),
+        fullMirrorConvergenceVerified: Boolean(monitor.fullMirrorConvergenceVerified),
+        lockLifecycleVerified: Boolean(monitor.lockLifecycleVerified),
+        longMirrorConvergenceVerified: Boolean(monitor.longMirrorConvergenceVerified),
       },
       databus: {
         connection: this.state.connection,

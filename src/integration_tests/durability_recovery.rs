@@ -182,7 +182,7 @@ fn send_hmac_exec(
 
 #[test]
 #[ignore = "requires Temurin JDK 21 and macOS WindowServer for Swift Overlay"]
-fn stage_p2_3_durability_crash_windows_and_distributed_recovery_e2e() {
+fn durability_crash_windows_and_distributed_recovery_e2e() {
     let java_bin = match detect_java21_runtime() {
         JavaRuntimeProbe::Available { java_bin, .. } => java_bin,
         JavaRuntimeProbe::Missing { reason } => panic!("Java 21 required for Stage P2-3: {reason}"),

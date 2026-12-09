@@ -447,7 +447,7 @@ fn spawn_graphical_neoforge(
 
 #[test]
 #[ignore = "requires macOS WindowServer, Temurin JDK 21, Swift Overlay, and Minecraft 1.21.4 assets"]
-fn stage_n1_real_graphical_clients_visual_runtime_certification() {
+fn real_graphical_clients_visual_runtime_certification() {
     let java_bin = match detect_java21_runtime() {
         JavaRuntimeProbe::Available { java_bin, .. } => java_bin,
         other => panic!("Java 21 required for Stage N+1: {other:?}"),

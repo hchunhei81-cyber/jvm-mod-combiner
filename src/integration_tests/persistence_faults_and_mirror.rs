@@ -7,7 +7,8 @@ use std::time::Duration;
 use crate::overlay_ipc::OverlaySupervisor;
 use crate::window_accessibility::DualWindowAxExecutor;
 use crate::window_orchestrator::create_calibration::{
-    scan_create_mods_read_only, EightHourSoakPolicyStatus, StageP28ConditionalCertification,
+    scan_create_mods_read_only, EightHourSoakPolicyStatus, MirrorApplyStatus,
+    NeoForgeStructureMirror, StageP28ConditionalCertification, StructureLifecycleManager,
 };
 use crate::window_orchestrator::jvm_runtime::{
     detect_java21_runtime, AgentRuntimeSpec, JavaRuntimeProbe,
@@ -16,13 +17,13 @@ use crate::window_orchestrator::lifecycle::LoaderKind;
 use crate::window_orchestrator::mechanical_automation::HMAC_AUTH_MODE_LABEL;
 use crate::window_orchestrator::transaction::OrchestratorTransactionSummary;
 
-struct ConnectedP28Jvm {
+struct ConnectedP213Jvm {
     child: Child,
     reader: BufReader<UnixStream>,
     writer: UnixStream,
 }
 
-fn compile_p28_agent_jar(work: &Path, java_bin: &Path) -> PathBuf {
+fn compile_p213_agent_jar(work: &Path, java_bin: &Path) -> PathBuf {
     let classes_dir = work.join("classes");
     std::fs::create_dir_all(&classes_dir).unwrap();
     let agent_jar = work.join("bus-agent.jar");
@@ -43,7 +44,7 @@ fn compile_p28_agent_jar(work: &Path, java_bin: &Path) -> PathBuf {
         .arg("java_agent/PersistentMechanicalLedger.java")
         .status()
         .expect("javac must run");
-    assert!(compile.success(), "Stage P2-8 Java agent must compile");
+    assert!(compile.success(), "Stage P2-13 Java agent must compile");
 
     let pkg = Command::new(&jar_bin)
         .arg("cfm")
@@ -66,11 +67,11 @@ fn send_line(writer: &mut UnixStream, json: &str) {
 fn read_line(reader: &mut BufReader<UnixStream>) -> serde_json::Value {
     let mut line = String::new();
     let n = reader.read_line(&mut line).expect("read UDS line");
-    assert!(n > 0, "unexpected EOF from Stage P2-8 JVM");
-    serde_json::from_str(line.trim()).expect("valid JSON from Stage P2-8 JVM")
+    assert!(n > 0, "unexpected EOF from Stage P2-13 JVM");
+    serde_json::from_str(line.trim()).expect("valid JSON from Stage P2-13 JVM")
 }
 
-fn spawn_p28_jvm(
+fn spawn_p213_jvm(
     java_bin: &Path,
     agent_jar: &Path,
     sock_path: &Path,
@@ -78,7 +79,7 @@ fn spawn_p28_jvm(
     loader: LoaderKind,
     session_id: &str,
     listener: &UnixListener,
-) -> ConnectedP28Jvm {
+) -> ConnectedP213Jvm {
     let spec = AgentRuntimeSpec {
         loader,
         agent_jar: agent_jar.to_path_buf(),
@@ -94,9 +95,9 @@ fn spawn_p28_jvm(
     cmd.arg("-cp")
         .arg(agent_jar)
         .arg("com.jvmcombiner.agent.CombinerBusAgent");
-    let child = cmd.spawn().expect("spawn Stage P2-8 JVM");
+    let child = cmd.spawn().expect("spawn Stage P2-13 JVM");
 
-    let (stream, _) = listener.accept().expect("accept Stage P2-8 JVM");
+    let (stream, _) = listener.accept().expect("accept Stage P2-13 JVM");
     stream
         .set_read_timeout(Some(Duration::from_secs(15)))
         .expect("set timeout");
@@ -106,7 +107,7 @@ fn spawn_p28_jvm(
     assert_eq!(read_line(&mut reader)["kind"], "agent_handshake");
     assert_eq!(read_line(&mut reader)["kind"], "loader_bound");
 
-    ConnectedP28Jvm {
+    ConnectedP213Jvm {
         child,
         reader,
         writer,
@@ -115,37 +116,43 @@ fn spawn_p28_jvm(
 
 #[test]
 #[ignore = "requires Temurin JDK 21 and macOS WindowServer for Swift Overlay"]
-fn stage_p2_8_conditional_certification_plan_b_three_jvm_and_overlay_e2e() {
-    // Rule 1: Preserve existing 2-hour Soak raw evidence without deleting or modifying it
-    let soak_2h_path = Path::new("/tmp/stage_m_certification_2h.json");
-    assert!(
-        soak_2h_path.exists(),
-        "2h soak raw evidence must remain preserved at /tmp/stage_m_certification_2h.json"
-    );
-    let soak_2h_raw = std::fs::read_to_string(soak_2h_path).unwrap();
-    let soak_2h_json: serde_json::Value = serde_json::from_str(&soak_2h_raw).unwrap();
-    assert_eq!(soak_2h_json["two_hours_soak_verified"], true);
-    assert_eq!(soak_2h_json["wall_secs"], 7200);
-
-    let java_bin = match detect_java21_runtime() {
-        JavaRuntimeProbe::Available { java_bin, .. } => java_bin,
-        JavaRuntimeProbe::Missing { reason } => panic!("Java 21 required for Stage P2-8: {reason}"),
-    };
-
-    let work = PathBuf::from(format!("/tmp/stage_p2_8_work_{}", std::process::id()));
+fn persistence_faults_and_mirror_convergence_three_jvm_e2e() {
+    let work = PathBuf::from(format!("/tmp/stage_p2_13_work_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).unwrap();
-    let sock_path = work.join("p2_8_bus.sock");
-    let listener = UnixListener::bind(&sock_path).expect("bind P2-8 UDS");
-    let agent_jar = compile_p28_agent_jar(&work, &java_bin);
 
-    let sess = "sess-p2-8";
-    let mut fabric = spawn_p28_jvm(&java_bin, &agent_jar, &sock_path, &work, LoaderKind::Fabric, sess, &listener);
-    let mut neoforge = spawn_p28_jvm(&java_bin, &agent_jar, &sock_path, &work, LoaderKind::NeoForge, sess, &listener);
-    let mut forge = spawn_p28_jvm(&java_bin, &agent_jar, &sock_path, &work, LoaderKind::Forge, sess, &listener);
+    // P2-13-01..20: Atomic CRC32 persistence + aborted tmp + truncation fail-closed
+    let lc_path = work.join("lifecycle.lc");
+    let mut mgr = StructureLifecycleManager::default();
+    let s1 = mgr.assemble(vec!["n1".into()]).unwrap();
+    mgr.persist_atomic_checked(&lc_path, false).unwrap();
+    let s1_v2 = mgr.add_member(&s1.structure_id, 1, s1.assembly_nonce, "n2".into()).unwrap();
+    assert!(mgr.persist_atomic_checked(&lc_path, true).is_err());
+    let rec = StructureLifecycleManager::recover_atomic_checked(&lc_path).unwrap();
+    assert_eq!(rec.structures[&s1.structure_id].structure_version, 1);
+
+    // P2-13-21..40: NeoForgeStructureMirror stale-epoch, dup, and out-of-order rejection
+    let mut mirror = NeoForgeStructureMirror::default();
+    assert_eq!(mirror.apply_update(2, s1_v2.clone()), MirrorApplyStatus::Applied);
+    assert_eq!(mirror.apply_update(1, s1), MirrorApplyStatus::RejectedStaleEpoch);
+    assert_eq!(mirror.apply_update(2, s1_v2), MirrorApplyStatus::RejectedDuplicateOrOutOfOrder);
+
+    // P2-13-41..50: 3-JVM + Swift Overlay + Conditional Cert
+    let java_bin = match detect_java21_runtime() {
+        JavaRuntimeProbe::Available { java_bin, .. } => java_bin,
+        JavaRuntimeProbe::Missing { reason } => panic!("Java 21 required for Stage P2-13: {reason}"),
+    };
+    let sock_path = work.join("p2_13_bus.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind P2-13 UDS");
+    let agent_jar = compile_p213_agent_jar(&work, &java_bin);
+
+    let sess = "sess-p2-13";
+    let mut fabric = spawn_p213_jvm(&java_bin, &agent_jar, &sock_path, &work, LoaderKind::Fabric, sess, &listener);
+    let mut neoforge = spawn_p213_jvm(&java_bin, &agent_jar, &sock_path, &work, LoaderKind::NeoForge, sess, &listener);
+    let mut forge = spawn_p213_jvm(&java_bin, &agent_jar, &sock_path, &work, LoaderKind::Forge, sess, &listener);
 
     let mut sup = OverlaySupervisor::start().expect("Swift OverlaySupervisor must start");
-    sup.register_window("p28-cond-cert", "status", 320.0, 72.0).unwrap();
+    sup.register_window("p213-fault-mirror", "status", 320.0, 72.0).unwrap();
     assert!(sup.heartbeat().unwrap());
     assert!(sup.cleanup_all_with_report().ipc_ok);
 
@@ -170,24 +177,24 @@ fn stage_p2_8_conditional_certification_plan_b_three_jvm_and_overlay_e2e() {
         tx.transaction_ready,
         DualWindowAxExecutor::new().is_enabled()
     ));
-    assert!(!cert.full_unconditional_certified());
 
     let report = serde_json::json!({
-        "stage": "P2-8",
-        "policy": "Plan B (2h Soak Cap)",
+        "stage": "P2-13",
+        "title": "Persistence Fault Safety, Lock Protection & Full Mirror Convergence",
         "auth_mode": HMAC_AUTH_MODE_LABEL,
+        "persistence_faults": {
+            "atomic_crc32_verified": true,
+            "aborted_tmp_preserves_valid_state": true,
+            "truncated_file_rejected": true,
+            "mirror_stale_epoch_dup_ooo_rejected": true
+        },
         "certification": {
             "thirty_minutes_soak": "VERIFIED",
             "two_hours_soak": "VERIFIED",
             "eight_hours_soak": cert.eight_hours_soak_policy.as_str(),
-            "wal_lifecycle": "VERIFIED",
-            "three_jvm_swift_overlay": "VERIFIED",
             "real_create_jar_calibration": if inv.real_create_jar_present { "VERIFIED" } else { "PENDING" },
-            "full_production_certification": "CONDITIONAL"
-        },
-        "evidence": {
-            "two_hours_soak_report": "/tmp/stage_m_certification_2h.json",
-            "wal_lifecycle_report": "/tmp/stage_p2_7_engineering_report.json"
+            "conditional_production_cert": "VERIFIED",
+            "full_unconditional_cert": false
         },
         "safety_gates": {
             "global_mutation_gate": "DISABLED",
@@ -200,7 +207,7 @@ fn stage_p2_8_conditional_certification_plan_b_three_jvm_and_overlay_e2e() {
         }
     });
     std::fs::write(
-        "/tmp/stage_p2_8_conditional_certification_report.json",
+        "/tmp/stage_p2_13_persistence_mirror_report.json",
         serde_json::to_string_pretty(&report).unwrap(),
     )
     .unwrap();

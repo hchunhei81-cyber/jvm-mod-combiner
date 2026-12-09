@@ -120,7 +120,7 @@ fn spawn_p26_jvm(
 
 #[test]
 #[ignore = "requires Temurin JDK 21 and macOS WindowServer for Swift Overlay"]
-fn stage_p2_6_production_readiness_bounded_wal_create_and_three_jvm_e2e() {
+fn production_readiness_bounded_wal_create_and_three_jvm_e2e() {
     let java_bin = match detect_java21_runtime() {
         JavaRuntimeProbe::Available { java_bin, .. } => java_bin,
         JavaRuntimeProbe::Missing { reason } => panic!("Java 21 required for Stage P2-6: {reason}"),

@@ -468,6 +468,402 @@ impl StageP28ConditionalCertification {
     }
 }
 
+/// P2-11-01..20: Mechanical structure lifecycle, Assembly Nonce, retired node ID guard, merge/split.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedStructure {
+    pub structure_id: String,
+    pub structure_version: u64,
+    pub assembly_nonce: u64,
+    pub members: Vec<String>,
+    pub disassembled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StructureLifecycleError {
+    NotFound(String),
+    AlreadyDisassembled(String),
+    RetiredNodeIdReuse(String),
+    StaleStructureVersionOrNonce { expected_v: u64, actual_v: u64, expected_n: u64, actual_n: u64 },
+}
+
+#[derive(Debug, Default)]
+pub struct StructureLifecycleManager {
+    next_id: u64,
+    next_nonce: u64,
+    pub structures: BTreeMap<String, ManagedStructure>,
+    pub retired_node_ids: std::collections::BTreeSet<String>,
+}
+
+impl StructureLifecycleManager {
+    pub fn assemble(&mut self, members: Vec<String>) -> Result<ManagedStructure, StructureLifecycleError> {
+        for m in &members {
+            if self.retired_node_ids.contains(m) {
+                return Err(StructureLifecycleError::RetiredNodeIdReuse(m.clone()));
+            }
+        }
+        self.next_id += 1;
+        self.next_nonce += 1;
+        let id = format!("struct-{}", self.next_id);
+        let s = ManagedStructure {
+            structure_id: id.clone(),
+            structure_version: 1,
+            assembly_nonce: self.next_nonce,
+            members,
+            disassembled: false,
+        };
+        self.structures.insert(id, s.clone());
+        Ok(s)
+    }
+
+    pub fn add_member(
+        &mut self,
+        structure_id: &str,
+        expected_version: u64,
+        expected_nonce: u64,
+        new_member: String,
+    ) -> Result<ManagedStructure, StructureLifecycleError> {
+        if self.retired_node_ids.contains(&new_member) {
+            return Err(StructureLifecycleError::RetiredNodeIdReuse(new_member));
+        }
+        let s = self
+            .structures
+            .get_mut(structure_id)
+            .ok_or_else(|| StructureLifecycleError::NotFound(structure_id.to_owned()))?;
+        if s.disassembled {
+            return Err(StructureLifecycleError::AlreadyDisassembled(structure_id.to_owned()));
+        }
+        if s.structure_version != expected_version || s.assembly_nonce != expected_nonce {
+            return Err(StructureLifecycleError::StaleStructureVersionOrNonce {
+                expected_v: expected_version,
+                actual_v: s.structure_version,
+                expected_n: expected_nonce,
+                actual_n: s.assembly_nonce,
+            });
+        }
+        self.next_nonce += 1;
+        s.structure_version += 1;
+        s.assembly_nonce = self.next_nonce;
+        s.members.push(new_member);
+        Ok(s.clone())
+    }
+
+    pub fn disassemble(&mut self, structure_id: &str) -> Result<(), StructureLifecycleError> {
+        let s = self
+            .structures
+            .get_mut(structure_id)
+            .ok_or_else(|| StructureLifecycleError::NotFound(structure_id.to_owned()))?;
+        if s.disassembled {
+            return Err(StructureLifecycleError::AlreadyDisassembled(structure_id.to_owned()));
+        }
+        s.disassembled = true;
+        s.structure_version += 1;
+        for m in &s.members {
+            self.retired_node_ids.insert(m.clone());
+        }
+        Ok(())
+    }
+
+    pub fn merge(&mut self, target_id: &str, source_id: &str) -> Result<ManagedStructure, StructureLifecycleError> {
+        let src_members = {
+            let src = self
+                .structures
+                .get_mut(source_id)
+                .ok_or_else(|| StructureLifecycleError::NotFound(source_id.to_owned()))?;
+            if src.disassembled {
+                return Err(StructureLifecycleError::AlreadyDisassembled(source_id.to_owned()));
+            }
+            src.disassembled = true;
+            src.structure_version += 1;
+            std::mem::take(&mut src.members)
+        };
+        let tgt = self
+            .structures
+            .get_mut(target_id)
+            .ok_or_else(|| StructureLifecycleError::NotFound(target_id.to_owned()))?;
+        if tgt.disassembled {
+            return Err(StructureLifecycleError::AlreadyDisassembled(target_id.to_owned()));
+        }
+        self.next_nonce += 1;
+        tgt.structure_version += 1;
+        tgt.assembly_nonce = self.next_nonce;
+        tgt.members.extend(src_members);
+        Ok(tgt.clone())
+    }
+
+    /// P2-12-11..20: Persist & recover full lifecycle state (structures, assembly_nonce, retired_node_ids).
+    pub fn persist_to_file(&self, path: &Path) -> Result<(), String> {
+        let json = serde_json::json!({
+            "next_id": self.next_id,
+            "next_nonce": self.next_nonce,
+            "retired_node_ids": self.retired_node_ids.iter().cloned().collect::<Vec<_>>(),
+            "structures": self.structures.values().map(|s| serde_json::json!({
+                "structure_id": s.structure_id,
+                "structure_version": s.structure_version,
+                "assembly_nonce": s.assembly_nonce,
+                "members": s.members,
+                "disassembled": s.disassembled,
+            })).collect::<Vec<_>>(),
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&json).unwrap())
+            .map_err(|e| format!("persist lifecycle failed: {e}"))
+    }
+
+    pub fn recover_from_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read lifecycle failed: {e}"))?;
+        let val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("corrupt lifecycle json: {e}"))?;
+        let mut mgr = Self {
+            next_id: val["next_id"].as_u64().ok_or("missing next_id")?,
+            next_nonce: val["next_nonce"].as_u64().ok_or("missing next_nonce")?,
+            structures: BTreeMap::new(),
+            retired_node_ids: std::collections::BTreeSet::new(),
+        };
+        if let Some(arr) = val["retired_node_ids"].as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    mgr.retired_node_ids.insert(s.to_owned());
+                }
+            }
+        }
+        if let Some(arr) = val["structures"].as_array() {
+            for item in arr {
+                let s = ManagedStructure {
+                    structure_id: item["structure_id"].as_str().ok_or("missing structure_id")?.to_owned(),
+                    structure_version: item["structure_version"].as_u64().ok_or("missing structure_version")?,
+                    assembly_nonce: item["assembly_nonce"].as_u64().ok_or("missing assembly_nonce")?,
+                    members: item["members"]
+                        .as_array()
+                        .ok_or("missing members")?
+                        .iter()
+                        .filter_map(|m| m.as_str().map(str::to_owned))
+                        .collect(),
+                    disassembled: item["disassembled"].as_bool().ok_or("missing disassembled")?,
+                };
+                mgr.structures.insert(s.structure_id.clone(), s);
+            }
+        }
+        Ok(mgr)
+    }
+
+    /// P2-13-01..20 & P2-14-01..20: Atomic CRC32-checked persistence with exclusive PID lockfile & dir fsync.
+    pub fn persist_atomic_checked(&self, path: &Path, inject_abort_tmp: bool) -> Result<(), String> {
+        use std::io::Write;
+        let lock_path = path.with_extension("lock");
+        let mut lock_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|_| format!("lifecycle lock held by another instance: {}", lock_path.display()))?;
+        let _ = writeln!(lock_file, "pid={}", std::process::id());
+        let _ = lock_file.sync_all();
+
+        let res = (|| -> Result<(), String> {
+            let payload = serde_json::json!({
+                "next_id": self.next_id,
+                "next_nonce": self.next_nonce,
+                "retired_node_ids": self.retired_node_ids.iter().cloned().collect::<Vec<_>>(),
+                "structures": self.structures.values().map(|s| serde_json::json!({
+                    "structure_id": s.structure_id,
+                    "structure_version": s.structure_version,
+                    "assembly_nonce": s.assembly_nonce,
+                    "members": s.members,
+                    "disassembled": s.disassembled,
+                })).collect::<Vec<_>>(),
+            })
+            .to_string();
+            let crc = simple_crc32(&payload);
+            let envelope = format!("LC1|{crc:08x}|{payload}\n");
+            let tmp_path = path.with_extension("tmp");
+            {
+                let mut f = std::fs::File::create(&tmp_path)
+                    .map_err(|e| format!("create tmp failed: {e}"))?;
+                f.write_all(envelope.as_bytes())
+                    .map_err(|e| format!("write tmp failed: {e}"))?;
+                f.sync_all().map_err(|e| format!("sync tmp failed: {e}"))?;
+            }
+            if inject_abort_tmp {
+                return Err("INJECTED_ABORT_BEFORE_ATOMIC_RENAME".to_owned());
+            }
+            std::fs::rename(&tmp_path, path).map_err(|e| format!("atomic rename failed: {e}"))?;
+            if let Some(parent) = path.parent() {
+                if let Ok(dir_f) = std::fs::File::open(parent) {
+                    let _ = dir_f.sync_all();
+                }
+            }
+            Ok(())
+        })();
+
+        let _ = std::fs::remove_file(&lock_path);
+        res
+    }
+
+    pub fn recover_atomic_checked(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read lifecycle failed: {e}"))?;
+        let trimmed = raw.trim_end_matches('\n');
+        let mut parts = trimmed.splitn(3, '|');
+        let prefix = parts.next().ok_or("missing prefix")?;
+        let crc_hex = parts.next().ok_or("missing crc")?;
+        let payload = parts.next().ok_or("missing payload")?;
+        if prefix != "LC1" {
+            return Err(format!("unsupported lifecycle prefix: {prefix}"));
+        }
+        let expected_crc =
+            u32::from_str_radix(crc_hex, 16).map_err(|_| "invalid crc hex".to_owned())?;
+        if simple_crc32(payload) != expected_crc {
+            return Err("checksum mismatch (corrupted or truncated lifecycle file)".to_owned());
+        }
+        let val: serde_json::Value =
+            serde_json::from_str(payload).map_err(|e| format!("corrupt lifecycle json: {e}"))?;
+        let mut mgr = Self {
+            next_id: val["next_id"].as_u64().ok_or("missing next_id")?,
+            next_nonce: val["next_nonce"].as_u64().ok_or("missing next_nonce")?,
+            structures: BTreeMap::new(),
+            retired_node_ids: std::collections::BTreeSet::new(),
+        };
+        if let Some(arr) = val["retired_node_ids"].as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    mgr.retired_node_ids.insert(s.to_owned());
+                }
+            }
+        }
+        if let Some(arr) = val["structures"].as_array() {
+            for item in arr {
+                let s = ManagedStructure {
+                    structure_id: item["structure_id"].as_str().ok_or("missing structure_id")?.to_owned(),
+                    structure_version: item["structure_version"].as_u64().ok_or("missing structure_version")?,
+                    assembly_nonce: item["assembly_nonce"].as_u64().ok_or("missing assembly_nonce")?,
+                    members: item["members"]
+                        .as_array()
+                        .ok_or("missing members")?
+                        .iter()
+                        .filter_map(|m| m.as_str().map(str::to_owned))
+                        .collect(),
+                    disassembled: item["disassembled"].as_bool().ok_or("missing disassembled")?,
+                };
+                mgr.structures.insert(s.structure_id.clone(), s);
+            }
+        }
+        Ok(mgr)
+    }
+}
+
+fn simple_crc32(s: &str) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &b in s.as_bytes() {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// P2-13-31..40: NeoForge full-snapshot + incremental structure mirror with stale-epoch/dup/ooo guards.
+#[derive(Debug, Default)]
+pub struct NeoForgeStructureMirror {
+    pub known_authority_epoch: u64,
+    pub structures: BTreeMap<String, ManagedStructure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MirrorApplyStatus {
+    Applied,
+    RejectedStaleEpoch,
+    RejectedDuplicateOrOutOfOrder,
+}
+
+impl NeoForgeStructureMirror {
+    pub fn apply_update(&mut self, epoch: u64, s: ManagedStructure) -> MirrorApplyStatus {
+        if epoch < self.known_authority_epoch {
+            return MirrorApplyStatus::RejectedStaleEpoch;
+        }
+        if epoch > self.known_authority_epoch {
+            self.known_authority_epoch = epoch;
+        }
+        if let Some(cur) = self.structures.get(&s.structure_id) {
+            if s.structure_version <= cur.structure_version {
+                return MirrorApplyStatus::RejectedDuplicateOrOutOfOrder;
+            }
+        }
+        self.structures.insert(s.structure_id.clone(), s);
+        MirrorApplyStatus::Applied
+    }
+}
+
+/// P2-9-01..10: Create mod version compatibility matrix (fail-closed on unknown).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateCompatStatus {
+    Compatible { target_mc: &'static str, loader: &'static str },
+    IncompatibleFailClosed { reason: String },
+}
+
+pub fn check_create_version_compat(mc_version: &str, loader: &str, create_version: &str) -> CreateCompatStatus {
+    match (mc_version, loader) {
+        ("1.21.4", "neoforge") | ("1.21.1", "neoforge") if create_version.starts_with("6.0.") => {
+            CreateCompatStatus::Compatible { target_mc: "1.21.x", loader: "neoforge" }
+        }
+        ("1.20.1", "forge") if create_version.starts_with("0.5.1") => {
+            CreateCompatStatus::Compatible { target_mc: "1.20.1", loader: "forge" }
+        }
+        ("1.20.1", "fabric") if create_version.starts_with("0.5.1") => {
+            CreateCompatStatus::Compatible { target_mc: "1.20.1", loader: "fabric" }
+        }
+        _ => CreateCompatStatus::IncompatibleFailClosed {
+            reason: format!("unsupported tuple mc={mc_version} loader={loader} create={create_version}"),
+        },
+    }
+}
+
+/// P2-9-11..20: Create recipe JSON & mechanical block power model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCreateRecipe {
+    pub recipe_type: String,
+    pub processing_time_ticks: u32,
+    pub heat_requirement: String,
+}
+
+pub fn parse_create_recipe_json(raw_json: &str) -> Result<ParsedCreateRecipe, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid recipe json: {e}"))?;
+    let recipe_type = val
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing recipe type".to_owned())?
+        .to_owned();
+    if !recipe_type.starts_with("create:") {
+        return Err(format!("non-create recipe type: {recipe_type}"));
+    }
+    let processing_time_ticks = val
+        .get("processingTime")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100) as u32;
+    let heat_requirement = val
+        .get("heatRequirement")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .to_owned();
+    Ok(ParsedCreateRecipe {
+        recipe_type,
+        processing_time_ticks,
+        heat_requirement,
+    })
+}
+
+pub fn create_block_power_profile(block_id: &str) -> Option<(f64, f64)> {
+    // Returns (base_capacity_su_per_rpm, impact_per_rpm)
+    match block_id {
+        "create:water_wheel" => Some((32.0, 0.0)),
+        "create:large_water_wheel" => Some((128.0, 0.0)),
+        "create:mechanical_press" => Some((0.0, 8.0)),
+        "create:mechanical_mixer" => Some((0.0, 4.0)),
+        "create:crushing_wheel" => Some((0.0, 8.0)),
+        "create:cogwheel" | "create:large_cogwheel" | "create:shaft" => Some((0.0, 0.0)),
+        _ => None,
+    }
+}
+
 /// P2-5-41..50: Independent Stage P2-5 Certification Gate.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StageP25CertificationReadiness {
@@ -709,5 +1105,236 @@ mod tests {
         assert!(cert.conditional_certified(false, false, false));
         assert!(!cert.conditional_certified(true, false, false));
         assert!(!cert.full_unconditional_certified());
+    }
+
+    #[test]
+    fn p2_9_create_compat_recipe_and_block_power_profiles() {
+        assert_eq!(
+            check_create_version_compat("1.21.4", "neoforge", "6.0.4"),
+            CreateCompatStatus::Compatible { target_mc: "1.21.x", loader: "neoforge" }
+        );
+        assert!(matches!(
+            check_create_version_compat("1.21.4", "forge", "6.0.4"),
+            CreateCompatStatus::IncompatibleFailClosed { .. }
+        ));
+
+        let rec = parse_create_recipe_json(
+            r#"{"type":"create:mixing","processingTime":200,"heatRequirement":"heated"}"#,
+        )
+        .unwrap();
+        assert_eq!(rec.recipe_type, "create:mixing");
+        assert_eq!(rec.processing_time_ticks, 200);
+        assert_eq!(rec.heat_requirement, "heated");
+
+        assert_eq!(create_block_power_profile("create:large_water_wheel"), Some((128.0, 0.0)));
+        assert_eq!(create_block_power_profile("create:mechanical_press"), Some((0.0, 8.0)));
+        assert_eq!(create_block_power_profile("unknown:block"), None);
+    }
+
+    #[test]
+    fn p2_10_closed_loop_gear_trains_zero_rpm_and_su_overstress() {
+        let cog_nodes: Vec<KineticNodeSpec> = (1..=4)
+            .map(|i| KineticNodeSpec {
+                entity_id: format!("cog-{i}"),
+                block_id: "create:cogwheel".into(),
+                base_capacity_su_per_rpm: if i == 1 { 32.0 } else { 0.0 },
+                impact_per_rpm: 0.0,
+            })
+            .collect();
+
+        // Valid 4-cog even-parity closed loop: +1 * -1 * -1 * -1 * -1 = +1
+        let valid_loop = vec![
+            KineticEdge { from: "cog-1".into(), to: "cog-2".into(), coupling: GearCoupling::AdjacentSameCog },
+            KineticEdge { from: "cog-2".into(), to: "cog-3".into(), coupling: GearCoupling::AdjacentSameCog },
+            KineticEdge { from: "cog-3".into(), to: "cog-4".into(), coupling: GearCoupling::AdjacentSameCog },
+            KineticEdge { from: "cog-4".into(), to: "cog-1".into(), coupling: GearCoupling::AdjacentSameCog },
+        ];
+        let solved_loop = solve_drivetrain(&cog_nodes, &valid_loop, "cog-1", 16.0).unwrap();
+        assert!((solved_loop.node_rpms["cog-2"] - (-16.0)).abs() < 1e-6);
+        assert!((solved_loop.node_rpms["cog-3"] - 16.0).abs() < 1e-6);
+
+        // Conflicting 3-cog odd-parity triangle: must fail with GearRatioConflict
+        let odd_triangle = vec![
+            KineticEdge { from: "cog-1".into(), to: "cog-2".into(), coupling: GearCoupling::AdjacentSameCog },
+            KineticEdge { from: "cog-2".into(), to: "cog-3".into(), coupling: GearCoupling::AdjacentSameCog },
+            KineticEdge { from: "cog-3".into(), to: "cog-1".into(), coupling: GearCoupling::AdjacentSameCog },
+        ];
+        assert!(matches!(
+            solve_drivetrain(&cog_nodes[..3], &odd_triangle, "cog-1", 16.0),
+            Err(DrivetrainSolveError::GearRatioConflict { .. })
+        ));
+
+        // Zero-RPM halted source
+        let halted = solve_drivetrain(&cog_nodes, &valid_loop, "cog-1", 0.0).unwrap();
+        assert!((halted.total_capacity_su - 0.0).abs() < 1e-6);
+        assert!(!halted.overstressed);
+
+        // Overstressed network: WaterWheel 16 RPM (512 SU) driving Press @ 32 RPM (256 SU) + 2x CrushingWheel @ 32 RPM (512 SU) = 768 SU > 512 SU
+        let over_nodes = vec![
+            KineticNodeSpec { entity_id: "ww".into(), block_id: "create:water_wheel".into(), base_capacity_su_per_rpm: 32.0, impact_per_rpm: 0.0 },
+            KineticNodeSpec { entity_id: "press".into(), block_id: "create:mechanical_press".into(), base_capacity_su_per_rpm: 0.0, impact_per_rpm: 8.0 },
+            KineticNodeSpec { entity_id: "crush".into(), block_id: "create:crushing_wheel".into(), base_capacity_su_per_rpm: 0.0, impact_per_rpm: 16.0 },
+        ];
+        let over_edges = vec![
+            KineticEdge { from: "ww".into(), to: "press".into(), coupling: GearCoupling::LargeToSmallCog },
+            KineticEdge { from: "press".into(), to: "crush".into(), coupling: GearCoupling::DirectShaft },
+        ];
+        let over_solved = solve_drivetrain(&over_nodes, &over_edges, "ww", 16.0).unwrap();
+        assert!(over_solved.overstressed);
+        assert!((over_solved.total_stress_su - 768.0).abs() < 1e-6);
+        assert!((over_solved.total_capacity_su - 512.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn p2_11_structure_lifecycle_nonce_retired_node_and_merge() {
+        let mut mgr = StructureLifecycleManager::default();
+        let s1 = mgr.assemble(vec!["n1".into(), "n2".into()]).unwrap();
+        let s1_v2 = mgr.add_member(&s1.structure_id, 1, s1.assembly_nonce, "n3".into()).unwrap();
+        assert_eq!(s1_v2.structure_version, 2);
+        assert_ne!(s1_v2.assembly_nonce, s1.assembly_nonce);
+
+        // Stale nonce/version rejected
+        assert!(matches!(
+            mgr.add_member(&s1.structure_id, 1, s1.assembly_nonce, "n4".into()),
+            Err(StructureLifecycleError::StaleStructureVersionOrNonce { .. })
+        ));
+
+        let s2 = mgr.assemble(vec!["n5".into()]).unwrap();
+        let merged = mgr.merge(&s1.structure_id, &s2.structure_id).unwrap();
+        assert_eq!(merged.members.len(), 4);
+
+        mgr.disassemble(&s1.structure_id).unwrap();
+        assert_eq!(
+            mgr.assemble(vec!["n1".into()]),
+            Err(StructureLifecycleError::RetiredNodeIdReuse("n1".into()))
+        );
+    }
+
+    #[test]
+    fn p2_12_concurrent_structure_contention_and_wal_recovery() {
+        use std::sync::{Arc, Mutex};
+        let mgr = Arc::new(Mutex::new(StructureLifecycleManager::default()));
+        let s0 = mgr.lock().unwrap().assemble(vec!["base-1".into()]).unwrap();
+
+        let mut successes = 0usize;
+        let mut stale_conflicts = 0usize;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for t in 0..8 {
+                let m = Arc::clone(&mgr);
+                let sid = s0.structure_id.clone();
+                handles.push(scope.spawn(move || {
+                    let mut ok = 0usize;
+                    let mut conflict = 0usize;
+                    for i in 0..10 {
+                        let mut guard = m.lock().unwrap();
+                        // Deliberately pass stale (v=1, nonce=s0.assembly_nonce) on odd iterations to test contention
+                        let (ev, en) = if i % 2 == 0 {
+                            let cur = &guard.structures[&sid];
+                            (cur.structure_version, cur.assembly_nonce)
+                        } else {
+                            (1, s0.assembly_nonce)
+                        };
+                        match guard.add_member(&sid, ev, en, format!("t{t}-m{i}")) {
+                            Ok(_) => ok += 1,
+                            Err(StructureLifecycleError::StaleStructureVersionOrNonce { .. }) => conflict += 1,
+                            Err(e) => panic!("unexpected error: {e:?}"),
+                        }
+                    }
+                    (ok, conflict)
+                }));
+            }
+            for h in handles {
+                let (o, c) = h.join().unwrap();
+                successes += o;
+                stale_conflicts += c;
+            }
+        });
+        assert_eq!(successes, 40);
+        assert_eq!(stale_conflicts, 40);
+
+        let snap_path = std::env::temp_dir().join(format!("p2_12_lifecycle_{}.json", std::process::id()));
+        {
+            let mut guard = mgr.lock().unwrap();
+            let s_ret = guard.assemble(vec!["retire-me".into()]).unwrap();
+            guard.disassemble(&s_ret.structure_id).unwrap();
+            guard.persist_to_file(&snap_path).unwrap();
+        }
+        let mut recovered = StructureLifecycleManager::recover_from_file(&snap_path).unwrap();
+        let _ = std::fs::remove_file(&snap_path);
+        assert_eq!(
+            recovered.assemble(vec!["retire-me".into()]),
+            Err(StructureLifecycleError::RetiredNodeIdReuse("retire-me".into()))
+        );
+    }
+
+    #[test]
+    fn p2_13_atomic_crc_persistence_faults_and_mirror_convergence() {
+        let path = std::env::temp_dir().join(format!("p2_13_atomic_{}.lc", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        let _ = std::fs::remove_file(path.with_extension("tmp"));
+
+        let mut mgr = StructureLifecycleManager::default();
+        let s1 = mgr.assemble(vec!["m1".into()]).unwrap();
+        mgr.persist_atomic_checked(&path, false).unwrap();
+
+        // Interrupted write before rename must NOT overwrite valid file
+        let s1_v2 = mgr.add_member(&s1.structure_id, 1, s1.assembly_nonce, "m2".into()).unwrap();
+        assert!(mgr.persist_atomic_checked(&path, true).is_err());
+        let rec_v1 = StructureLifecycleManager::recover_atomic_checked(&path).unwrap();
+        assert_eq!(rec_v1.structures[&s1.structure_id].structure_version, 1);
+
+        // Truncation / corruption must fail closed
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.truncate(raw.len() - 5);
+        std::fs::write(&path, raw).unwrap();
+        assert!(StructureLifecycleManager::recover_atomic_checked(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("tmp"));
+
+        // NeoForgeStructureMirror rejects stale epoch, duplicate, and out-of-order
+        let mut mirror = NeoForgeStructureMirror::default();
+        assert_eq!(mirror.apply_update(2, s1_v2.clone()), MirrorApplyStatus::Applied);
+        assert_eq!(mirror.apply_update(1, s1.clone()), MirrorApplyStatus::RejectedStaleEpoch);
+        assert_eq!(mirror.apply_update(2, s1_v2), MirrorApplyStatus::RejectedDuplicateOrOutOfOrder);
+    }
+
+    #[test]
+    fn p2_14_stale_lock_refusal_idempotent_recovery_and_long_mirror_sequence() {
+        let path = std::env::temp_dir().join(format!("p2_14_lock_{}.lc", std::process::id()));
+        let lock_path = path.with_extension("lock");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock_path);
+
+        // Residual lock must NOT be silently deleted by unverified process
+        std::fs::write(&lock_path, "pid=999999\n").unwrap();
+        let mut mgr = StructureLifecycleManager::default();
+        let s0 = mgr.assemble(vec!["n0".into()]).unwrap();
+        assert!(mgr.persist_atomic_checked(&path, false).is_err());
+        assert!(lock_path.exists(), "residual lock must not be deleted");
+        let _ = std::fs::remove_file(&lock_path);
+
+        mgr.persist_atomic_checked(&path, false).unwrap();
+        let r1 = StructureLifecycleManager::recover_atomic_checked(&path).unwrap();
+        let r2 = StructureLifecycleManager::recover_atomic_checked(&path).unwrap();
+        assert_eq!(r1.structures, r2.structures);
+        let _ = std::fs::remove_file(&path);
+
+        // Long 100-event mirror convergence with duplicates, out-of-order, and stale-epoch
+        let mut mirror = NeoForgeStructureMirror::default();
+        let mut cur = s0;
+        for v in 1..=100u64 {
+            cur.structure_version = v;
+            cur.assembly_nonce = v;
+            let epoch = if v <= 40 { 1 } else if v <= 80 { 2 } else { 3 };
+            assert_eq!(mirror.apply_update(epoch, cur.clone()), MirrorApplyStatus::Applied);
+            assert_eq!(mirror.apply_update(epoch, cur.clone()), MirrorApplyStatus::RejectedDuplicateOrOutOfOrder);
+            if epoch > 1 {
+                assert_eq!(mirror.apply_update(epoch - 1, cur.clone()), MirrorApplyStatus::RejectedStaleEpoch);
+            }
+        }
+        assert_eq!(mirror.known_authority_epoch, 3);
+        assert_eq!(mirror.structures[&cur.structure_id].structure_version, 100);
     }
 }

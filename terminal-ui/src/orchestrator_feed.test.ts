@@ -443,6 +443,78 @@ test("P2-8: TUI records 8h skipped_by_policy and conditional production certific
   assert.equal(dash.mechanicalAutomation.realCreateModJarPresent, false);
 });
 
+test("P2-9: TUI tracks Create compat matrix and recipe model verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    createCompatVerified: true,
+    createRecipeModelVerified: true,
+    realCreateModJarPresent: false,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.createCompatVerified, true);
+  assert.equal(dash.mechanicalAutomation.createRecipeModelVerified, true);
+  assert.equal(dash.mechanicalAutomation.realCreateModJarPresent, false);
+});
+
+test("P2-10: TUI tracks mechanical model correctness verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    mechanicalModelCorrectnessVerified: true,
+    eightHourSoakPolicy: "skipped_by_policy",
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.mechanicalModelCorrectnessVerified, true);
+  assert.equal(dash.mechanicalAutomation.eightHourSoakPolicy, "skipped_by_policy");
+});
+
+test("P2-11: TUI tracks structure lifecycle verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    structureLifecycleVerified: true,
+    eightHourSoakPolicy: "skipped_by_policy",
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.structureLifecycleVerified, true);
+});
+
+test("P2-12: TUI tracks structure concurrency and convergence verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    structureConcurrencyVerified: true,
+    eightHourSoakPolicy: "skipped_by_policy",
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.structureConcurrencyVerified, true);
+});
+
+test("P2-13: TUI tracks atomic lifecycle persistence and mirror convergence", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    lifecycleAtomicPersistenceVerified: true,
+    fullMirrorConvergenceVerified: true,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.lifecycleAtomicPersistenceVerified, true);
+  assert.equal(dash.mechanicalAutomation.fullMirrorConvergenceVerified, true);
+});
+
+test("P2-14: TUI tracks lock lifecycle and long-sequence mirror convergence", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    lockLifecycleVerified: true,
+    longMirrorConvergenceVerified: true,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.lockLifecycleVerified, true);
+  assert.equal(dash.mechanicalAutomation.longMirrorConvergenceVerified, true);
+});
+
 test("P2-4-45: TUI tracks WAL conflict guard, FileLock, and Create drivetrain solver status", () => {
   const tracker = new OrchestratorEventTracker();
   tracker.ingestSnapshot(validRaw(1));
@@ -513,4 +585,76 @@ test("P2-8: TUI records 8h skipped_by_policy and conditional production certific
   assert.equal(dash.mechanicalAutomation.eightHourSoakPolicy, "skipped_by_policy");
   assert.equal(dash.mechanicalAutomation.conditionalProductionCertified, true);
   assert.equal(dash.mechanicalAutomation.realCreateModJarPresent, false);
+});
+
+test("P2-9: TUI tracks Create compat matrix and recipe model verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    createCompatVerified: true,
+    createRecipeModelVerified: true,
+    realCreateModJarPresent: false,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.createCompatVerified, true);
+  assert.equal(dash.mechanicalAutomation.createRecipeModelVerified, true);
+  assert.equal(dash.mechanicalAutomation.realCreateModJarPresent, false);
+});
+
+test("P2-10: TUI tracks mechanical model correctness verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    mechanicalModelCorrectnessVerified: true,
+    eightHourSoakPolicy: "skipped_by_policy",
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.mechanicalModelCorrectnessVerified, true);
+  assert.equal(dash.mechanicalAutomation.eightHourSoakPolicy, "skipped_by_policy");
+});
+
+test("P2-11: TUI tracks structure lifecycle verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    structureLifecycleVerified: true,
+    eightHourSoakPolicy: "skipped_by_policy",
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.structureLifecycleVerified, true);
+});
+
+test("P2-12: TUI tracks structure concurrency and convergence verification", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    structureConcurrencyVerified: true,
+    eightHourSoakPolicy: "skipped_by_policy",
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.structureConcurrencyVerified, true);
+});
+
+test("P2-13: TUI tracks atomic lifecycle persistence and mirror convergence", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    lifecycleAtomicPersistenceVerified: true,
+    fullMirrorConvergenceVerified: true,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.lifecycleAtomicPersistenceVerified, true);
+  assert.equal(dash.mechanicalAutomation.fullMirrorConvergenceVerified, true);
+});
+
+test("P2-14: TUI tracks lock lifecycle and long-sequence mirror convergence", () => {
+  const tracker = new OrchestratorEventTracker();
+  tracker.ingestSnapshot(validRaw(1));
+  tracker.recordLoaderTelemetry({
+    lockLifecycleVerified: true,
+    longMirrorConvergenceVerified: true,
+  });
+  const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
+  assert.equal(dash.mechanicalAutomation.lockLifecycleVerified, true);
+  assert.equal(dash.mechanicalAutomation.longMirrorConvergenceVerified, true);
 });

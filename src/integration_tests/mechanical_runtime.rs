@@ -124,7 +124,7 @@ fn spawn_mech_jvm(
 
 #[test]
 #[ignore = "requires Temurin JDK 21 and macOS WindowServer for Swift Overlay"]
-fn stage_o_cross_loader_mechanical_three_jvm_and_overlay_e2e() {
+fn cross_loader_mechanical_three_jvm_and_overlay_e2e() {
     let java_bin = match detect_java21_runtime() {
         JavaRuntimeProbe::Available { java_bin, .. } => java_bin,
         other => panic!("Java 21 required for Stage O: {other:?}"),

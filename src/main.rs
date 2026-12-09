@@ -3712,6 +3712,35 @@ fn main() {
         return;
     }
 
+    if args.windows(2).any(|w| w[0] == "--mode" && w[1] == "combiner-status") {
+        let mods_dir = env::current_dir()
+            .map(|p| p.join("sandbox/mods"))
+            .unwrap_or_else(|_| PathBuf::from("sandbox/mods"));
+        let discovery =
+            window_orchestrator::combiner_product::CombinerModDiscoveryPlan::scan_read_only(
+                &mods_dir,
+            );
+        let layout =
+            window_orchestrator::combiner_product::DualWindowLayoutPlan::simulate(None, None);
+        let overlay = window_orchestrator::combiner_product::OverlayPresentationState::default();
+        let report = serde_json::json!({
+            "discovery": discovery,
+            "dual_window_layout": layout,
+            "overlay_presentation": overlay,
+            "safety": {
+                "real_ax_mutation": 0,
+                "real_gui_input_injection": "DISABLED",
+                "real_cross_process_mech_exec": "DISABLED",
+                "mod_jar_mutation": 0,
+                "global_mutation_gate": "DISABLED",
+                "dual_window_ax_executor": "DISABLED",
+                "transaction_ready": false
+            }
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        return;
+    }
+
     if is_mod_scan_invocation(&args) {
         let project_root = match env::current_dir() {
             Ok(path) => path,

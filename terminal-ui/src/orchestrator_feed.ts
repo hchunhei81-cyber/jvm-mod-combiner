@@ -128,6 +128,12 @@ export interface LoaderRuntimeTelemetry {
   fullMirrorConvergenceVerified?: boolean;
   lockLifecycleVerified?: boolean;
   longMirrorConvergenceVerified?: boolean;
+  combinerProductReady?: boolean;
+  realCreateJarCalibrated?: boolean;
+  sessionPhase?: string;
+  lastRecoveryResult?: string;
+  guiInputAuthVerified?: boolean;
+  mechExecAuthVerified?: boolean;
 }
 
 export interface OrchestratorFeedState {
@@ -709,6 +715,12 @@ export class OrchestratorEventTracker {
         fullMirrorConvergenceVerified: Boolean(monitor.fullMirrorConvergenceVerified),
         lockLifecycleVerified: Boolean(monitor.lockLifecycleVerified),
         longMirrorConvergenceVerified: Boolean(monitor.longMirrorConvergenceVerified),
+        combinerProductReady: Boolean(monitor.combinerProductReady),
+        realCreateJarCalibrated: Boolean(monitor.realCreateJarCalibrated),
+        sessionPhase: monitor.sessionPhase ? String(monitor.sessionPhase) : "Stopped",
+        lastRecoveryResult: monitor.lastRecoveryResult ? String(monitor.lastRecoveryResult) : "",
+        guiInputAuthVerified: Boolean(monitor.guiInputAuthVerified),
+        mechExecAuthVerified: Boolean(monitor.mechExecAuthVerified),
       },
       databus: {
         connection: this.state.connection,

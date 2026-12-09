@@ -509,10 +509,22 @@ test("P2-14: TUI tracks lock lifecycle and long-sequence mirror convergence", ()
   tracker.recordLoaderTelemetry({
     lockLifecycleVerified: true,
     longMirrorConvergenceVerified: true,
+    combinerProductReady: true,
+    realCreateJarCalibrated: false,
+    sessionPhase: "Running",
+    lastRecoveryResult: "recovered:NeoForge:pid=1004",
+    guiInputAuthVerified: true,
+    mechExecAuthVerified: true,
   });
   const dash = tracker.getUnifiedRuntimeDashboard("protocol_verified");
   assert.equal(dash.mechanicalAutomation.lockLifecycleVerified, true);
   assert.equal(dash.mechanicalAutomation.longMirrorConvergenceVerified, true);
+  assert.equal(dash.mechanicalAutomation.combinerProductReady, true);
+  assert.equal(dash.mechanicalAutomation.realCreateJarCalibrated, false);
+  assert.equal(dash.mechanicalAutomation.sessionPhase, "Running");
+  assert.equal(dash.mechanicalAutomation.lastRecoveryResult, "recovered:NeoForge:pid=1004");
+  assert.equal(dash.mechanicalAutomation.guiInputAuthVerified, true);
+  assert.equal(dash.mechanicalAutomation.mechExecAuthVerified, true);
 });
 
 test("P2-4-45: TUI tracks WAL conflict guard, FileLock, and Create drivetrain solver status", () => {

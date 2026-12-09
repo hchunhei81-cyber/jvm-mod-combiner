@@ -1,9 +1,15 @@
+pub mod ax_transaction_audit;
+pub mod combiner_product;
 pub mod coordinator;
 pub mod data_bus_reliability;
 pub mod events;
+pub mod gui_input_auth;
+pub mod ipc_security_audit;
 pub mod jvm_runtime;
 pub mod lifecycle;
+pub mod mech_exec_auth;
 pub mod create_calibration;
+pub mod create_readiness_stage5;
 pub mod mechanical_automation;
 pub mod mechanical_runtime;
 pub mod monster_sync;

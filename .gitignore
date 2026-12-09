@@ -59,6 +59,7 @@ env/
 # These are used generated to analysis and coverage tools.
 main.sh
 output/
+reports/
 
 # --- Local Minecraft sandbox and save data ---
 # The sandbox and saves are local runtime data, not project sources.

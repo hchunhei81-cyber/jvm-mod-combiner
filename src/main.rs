@@ -6432,7 +6432,8 @@ fn main() {
             .bridge_agent_arg("fabric")
             .expect("[WindowIntegration] 无法生成 Fabric Bridge 参数"),
     );
-    let agent_jar = resolve_agent_jar(&project_root);
+    let agent_jar = resolve_agent_jar_strict(&project_root, false)
+        .expect("[Agent] Strict resolution failed in Fabric-Sandbox mode");
     if agent_jar.exists() {
         jvm_args.push(format!(
             "-javaagent:{}={}",

@@ -397,6 +397,7 @@ pub struct FusionResilienceState {
     pub neoforge_agent_hello: Option<AgentHelloIdentity>,
     pub active_neoforge_generation: Option<String>,
     pub active_neoforge_manifest_sha256: Option<String>,
+    pub runtime_neoforge_generation: Option<String>,
     pub player_sync_evidence: EvidenceRecord,
     pub entity_sync_evidence: EvidenceRecord,
     pub mechanical_sync_evidence: EvidenceRecord,
@@ -461,6 +462,7 @@ impl FusionResilienceState {
             neoforge_agent_hello: None,
             active_neoforge_generation: None,
             active_neoforge_manifest_sha256: None,
+            runtime_neoforge_generation: None,
             player_sync_evidence: EvidenceRecord::default(),
             entity_sync_evidence: EvidenceRecord::default(),
             mechanical_sync_evidence: EvidenceRecord::default(),
@@ -1031,6 +1033,17 @@ impl FusionResilienceState {
     pub fn set_active_neoforge_generation(&mut self, generation_id: String, manifest_sha256: String) {
         self.active_neoforge_generation = Some(generation_id);
         self.active_neoforge_manifest_sha256 = Some(manifest_sha256);
+    }
+
+    pub fn set_runtime_neoforge_generation(&mut self, generation_id: String) {
+        self.runtime_neoforge_generation = Some(generation_id);
+    }
+
+    pub fn neoforge_restart_required(&self) -> bool {
+        match (&self.runtime_neoforge_generation, &self.active_neoforge_generation) {
+            (Some(rt), Some(disk)) => rt != disk,
+            _ => false,
+        }
     }
 
     pub fn record_mechanical_delta_applied(&mut self, acked: bool) {
@@ -1776,8 +1789,73 @@ fn compute_file_sha256(path: &Path) -> Result<(u64, String), String> {
     Ok((meta.len(), hex))
 }
 
+struct CrossProcessRescanLock {
+    lock_path: std::path::PathBuf,
+}
+
+impl Drop for CrossProcessRescanLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+fn acquire_cross_process_rescan_lock(env_dir: &Path) -> Result<CrossProcessRescanLock, String> {
+    use std::io::Write;
+    let lock_path = env_dir.join(".rescan.lock");
+    for attempt in 0..2 {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={}\ncreated_at_ms={}", std::process::id(), unix_now_ms());
+                return Ok(CrossProcessRescanLock { lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                if let Ok(contents) = fs::read_to_string(&lock_path) {
+                    let holder_pid = contents
+                        .lines()
+                        .find_map(|l| l.strip_prefix("pid="))
+                        .and_then(|v| v.trim().parse::<u32>().ok());
+                    if let Some(pid) = holder_pid {
+                        if !is_pid_alive(pid) {
+                            let _ = fs::remove_file(&lock_path);
+                            continue;
+                        }
+                    }
+                }
+                return Err(format!("cross-process rescan lock busy ({})", lock_path.display()));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cross-process rescan lock failed ({}): {e}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+    Err(format!("cross-process rescan lock busy ({})", lock_path.display()))
+}
+
 /// Verify that `active-generation` in `env_dir` has a valid `manifest.json` and that every
-/// symlinked JAR target still exists, is readable, and matches its recorded SHA-256.
+/// immutable JAR in `generations/<gen-id>/mods/` is readable and matches its recorded SHA-256.
 pub fn verify_generation_manifest(env_dir: &Path) -> Result<NeoForgeGenerationManifest, String> {
     let active_path = env_dir.join("active-generation");
     let gen_id = fs::read_to_string(&active_path)
@@ -1792,21 +1870,11 @@ pub fn verify_generation_manifest(env_dir: &Path) -> Result<NeoForgeGenerationMa
         .map_err(|e| format!("invalid generation manifest: {e}"))?;
     let mods_dir = gen_dir.join("mods");
     for entry in &manifest.entries {
-        let link_path = mods_dir.join(&entry.filename);
-        let target = fs::canonicalize(&link_path)
-            .map_err(|e| format!("broken symlink target for {}: {e}", entry.filename))?;
-        if target.to_string_lossy() != entry.canonical_path {
-            return Err(format!(
-                "symlink target mismatch for {}: expected {}, got {}",
-                entry.filename,
-                entry.canonical_path,
-                target.display()
-            ));
-        }
-        let (size, sha) = compute_file_sha256(&target)?;
+        let jar_path = mods_dir.join(&entry.filename);
+        let (size, sha) = compute_file_sha256(&jar_path)?;
         if size != entry.file_size || sha != entry.sha256 {
             return Err(format!(
-                "mod content changed for {}: expected sha256={} size={}, got sha256={} size={}",
+                "mod content mismatch for {}: expected sha256={} size={}, got sha256={} size={}",
                 entry.filename, entry.sha256, entry.file_size, sha, size
             ));
         }
@@ -1814,9 +1882,9 @@ pub fn verify_generation_manifest(env_dir: &Path) -> Result<NeoForgeGenerationMa
     Ok(manifest)
 }
 
-/// Prepare `sandbox/neoforge_env/` atomically with generationed `mods/`, `manifest.json`,
-/// `active-generation`, and isolated `config/`, `defaultconfigs/`, `saves/`.
-/// Fails closed on any filesystem, symlink, or SHA-256 verification error.
+/// Prepare `sandbox/neoforge_env/` atomically with content-addressed `objects/sha256/`,
+/// immutable `generations/<gen-id>/mods/`, `manifest.json`, `active-generation`,
+/// and isolated `config/`, `defaultconfigs/`, `saves/`.
 pub fn prepare_isolated_neoforge_env(
     sandbox_dir: &Path,
     plan: &CombinerModDiscoveryPlan,
@@ -1829,9 +1897,13 @@ pub fn prepare_isolated_neoforge_env(
     let env_dir = sandbox_dir.join("neoforge_env");
     fs::create_dir_all(&env_dir)
         .map_err(|e| format!("failed to create neoforge_env: {e}"))?;
+    let _proc_lock = acquire_cross_process_rescan_lock(&env_dir)?;
 
     let gen_seq = GENERATION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let generation_id = format!("gen-{}-{}-{}", std::process::id(), unix_now_ms(), gen_seq);
+    let objects_dir = env_dir.join("objects").join("sha256");
+    fs::create_dir_all(&objects_dir)
+        .map_err(|e| format!("failed to create objects/sha256 dir: {e}"))?;
     let generations_dir = env_dir.join("generations");
     let gen_dir = generations_dir.join(&generation_id);
     let staging_mods = gen_dir.join("mods");
@@ -1870,14 +1942,31 @@ pub fn prepare_isolated_neoforge_env(
                 let canonical = fs::canonicalize(&src_jar)
                     .map_err(|e| format!("failed to canonicalize {}: {e}", src_jar.display()))?;
                 let (file_size, sha256) = compute_file_sha256(&canonical)?;
-                let dst_jar = staging_mods.join(&entry.file_name);
-                symlink(&canonical, &dst_jar)
-                    .map_err(|e| format!("failed to symlink {}: {e}", entry.file_name))?;
-                let resolved = fs::canonicalize(&dst_jar)
-                    .map_err(|e| format!("symlink verification failed for {}: {e}", dst_jar.display()))?;
-                if resolved != canonical {
-                    return Err(format!("symlink target mismatch for {}", entry.file_name));
+                let obj_path = objects_dir.join(&sha256);
+                if obj_path.exists() {
+                    let (existing_size, existing_sha) = compute_file_sha256(&obj_path)?;
+                    if existing_size != file_size || existing_sha != sha256 {
+                        return Err(format!("existing object store corruption for {sha256}"));
+                    }
+                } else {
+                    let obj_tmp = objects_dir.join(format!("{sha256}.tmp.{}", std::process::id()));
+                    fs::copy(&canonical, &obj_tmp)
+                        .map_err(|e| format!("failed to copy {} to object store: {e}", entry.file_name))?;
+                    let (copied_size, copied_sha) = compute_file_sha256(&obj_tmp)?;
+                    if copied_size != file_size || copied_sha != sha256 {
+                        let _ = fs::remove_file(&obj_tmp);
+                        return Err(format!("object store sha256 verification failed for {}", entry.file_name));
+                    }
+                    fs::rename(&obj_tmp, &obj_path)
+                        .map_err(|e| format!("failed to commit object {sha256}: {e}"))?;
+                    if let Ok(mut perms) = fs::metadata(&obj_path).map(|m| m.permissions()) {
+                        perms.set_readonly(true);
+                        let _ = fs::set_permissions(&obj_path, perms);
+                    }
                 }
+                let dst_jar = staging_mods.join(&entry.file_name);
+                fs::copy(&obj_path, &dst_jar)
+                    .map_err(|e| format!("failed to materialize {} from object store: {e}", entry.file_name))?;
                 entries.push(ModManifestEntry {
                     filename: entry.file_name.clone(),
                     canonical_path: canonical.to_string_lossy().to_string(),
@@ -2053,7 +2142,7 @@ mod playable_tests {
         // 4. Freshness window expiry transitions Pass -> Stale
         state.record_entity_sync_ack();
         assert_eq!(state.snapshot().playable_readiness.entity_sync.status, ReadinessStatus::Pass);
-        state.freshness_window_ms = 0;
+        state.freshness_config.entity_sync_ms = Some(0);
         if let Some(ref mut ts) = state.entity_sync_evidence.last_success_ms {
             *ts = ts.saturating_sub(10);
         }
@@ -2082,14 +2171,74 @@ mod playable_tests {
         assert_ne!(prep1.generation_id, prep2.generation_id);
         assert!(verify_generation_manifest(&prep2.path).is_ok());
 
-        // Mutating source JAR content fails SHA-256 verification
+        // Mutating or deleting source JAR does NOT affect immutable generation!
         fs::write(&jar_path, b"tampered-jar-bytes").unwrap();
-        assert!(verify_generation_manifest(&prep2.path).is_err());
-
-        // Deleting symlink target fails verification
+        assert!(verify_generation_manifest(&prep2.path).is_ok());
         fs::remove_file(&jar_path).unwrap();
-        assert!(verify_generation_manifest(&prep2.path).is_err());
+        assert!(verify_generation_manifest(&prep2.path).is_ok());
+
+        // Crash recovery: incomplete new generation without updating active-generation
+        // leaves active generation valid.
+        let incomplete_gen = prep2.path.join("generations").join("gen-crashed-incomplete");
+        fs::create_dir_all(incomplete_gen.join("mods")).unwrap();
+        assert!(verify_generation_manifest(&prep2.path).is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r1_rejects_old_session_epoch_replay_and_wrong_loader() {
+        let mut state = FusionResilienceState::new("sess-current", None);
+        state.mark_initial_running(101, 202);
+        assert!(state.record_player_sync_event("sess-old", 1, 1, 101, 1).is_err());
+        assert!(state.record_player_sync_event("sess-current", 0, 1, 101, 1).is_err());
+        assert!(state.record_player_sync_event("sess-current", 1, 99, 101, 1).is_err());
+        assert!(state.record_player_sync_event("sess-current", 1, 1, 999, 1).is_err());
+        assert!(state.record_player_sync_event("sess-current", 1, 1, 101, 5).is_ok());
+        // Duplicate or regressing sequence rejected
+        assert!(state.record_player_sync_event("sess-current", 1, 1, 101, 5).is_err());
+        assert!(state.record_player_sync_event("sess-current", 1, 1, 101, 4).is_err());
+        // Wrong loader on evidence rejected
+        state.player_sync_evidence.loader = Some("neoforge".to_string());
+        assert_eq!(state.snapshot().playable_readiness.player_sync.status, ReadinessStatus::Stale);
+    }
+
+    #[test]
+    fn r3_agent_hello_and_dual_loader_consistency_verification() {
+        let mut state = FusionResilienceState::new("r3-session", None);
+        state.set_active_neoforge_generation("gen-1".to_string(), "sha-manifest-1".to_string());
+        assert_eq!(state.active_neoforge_generation.as_deref(), Some("gen-1"));
+
+        let fabric_hello = AgentHelloIdentity {
+            loader: "fabric".to_string(),
+            pid: 101,
+            pid_version: Some(1),
+            agent_version: "1.0.0".to_string(),
+            agent_sha256: "abc123".to_string(),
+            protocol_version: 2,
+        };
+        let neoforge_hello = AgentHelloIdentity {
+            loader: "neoforge".to_string(),
+            pid: 202,
+            pid_version: Some(1),
+            agent_version: "1.0.0".to_string(),
+            agent_sha256: "abc123".to_string(),
+            protocol_version: 2,
+        };
+        assert!(state.register_agent_hello(fabric_hello, Some("wrong")).is_err());
+        assert!(state.register_agent_hello(AgentHelloIdentity {
+            loader: "fabric".to_string(),
+            pid: 101,
+            pid_version: Some(1),
+            agent_version: "1.0.0".to_string(),
+            agent_sha256: "abc123".to_string(),
+            protocol_version: 2,
+        }, Some("abc123")).is_ok());
+        assert!(state.register_agent_hello(neoforge_hello, Some("abc123")).is_ok());
+        assert!(state.verify_dual_agent_consistency().is_ok());
+
+        // Mismatched NeoForge agent sha256 fails consistency check
+        state.neoforge_agent_hello.as_mut().unwrap().agent_sha256 = "def456".to_string();
+        assert!(state.verify_dual_agent_consistency().is_err());
     }
 }

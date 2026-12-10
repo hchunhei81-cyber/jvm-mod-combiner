@@ -120,3 +120,5 @@ pnpm-lock.yaml.bak
 # --- Unknown or unclassified files ---
 # These files are not classified into any of the above categories.
 moocw7okywmj9be/
+polyglot.*
+jvm-mod-combiner-bundle.tar.gz

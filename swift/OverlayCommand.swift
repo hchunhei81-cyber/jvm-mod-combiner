@@ -9,6 +9,7 @@ enum OverlayWindowKind: String, Codable, Sendable {
 enum OverlayWindowLevel: String, Codable, Sendable {
     case normal
     case floating
+    case fullscreen
 }
 
 enum OverlayCommandError: Error, Equatable {
@@ -54,8 +55,8 @@ enum OverlayCommand: Sendable {
         func validateDimensions(_ width: Double, _ height: Double) throws {
             guard width.isFinite,
                   height.isFinite,
-                  (64...4096).contains(width),
-                  (64...4096).contains(height) else {
+                  (64...8192).contains(width),
+                  (64...8192).contains(height) else {
                 throw OverlayCommandError.invalidDimensions
             }
         }

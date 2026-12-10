@@ -136,6 +136,12 @@ final class OverlayNativeCanvasView: NSView {
 }
 
 @MainActor
+final class NonActivatingOverlayPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
 final class OverlayNativeWindowHost {
     let window: NSWindow
     private let canvas: OverlayNativeCanvasView
@@ -147,17 +153,18 @@ final class OverlayNativeWindowHost {
             width: initial.width,
             height: initial.height
         )
-        let win = NSWindow(
+        let win = NonActivatingOverlayPanel(
             contentRect: frame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         win.isReleasedWhenClosed = false
+        win.hidesOnDeactivate = false
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = false
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         win.ignoresMouseEvents = initial.ignoresMouseEvents
         win.level = Self.nsLevel(initial.level)
 
@@ -210,7 +217,7 @@ final class OverlayNativeWindowHost {
         model.width = cg.width
         model.height = cg.height
         model.ignoresMouseEvents = window.ignoresMouseEvents
-        model.level = window.level == .floating ? .floating : .normal
+        model.level = Self.fromNSLevel(window.level)
         model.visible = window.isVisible
     }
 
@@ -249,6 +256,18 @@ final class OverlayNativeWindowHost {
             return .normal
         case .floating:
             return .floating
+        case .fullscreen:
+            return .screenSaver
         }
+    }
+
+    private static func fromNSLevel(_ level: NSWindow.Level) -> OverlayWindowLevel {
+        if level == .screenSaver {
+            return .fullscreen
+        }
+        if level == .floating {
+            return .floating
+        }
+        return .normal
     }
 }

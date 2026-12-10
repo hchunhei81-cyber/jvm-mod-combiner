@@ -162,6 +162,37 @@ pub enum ReadinessStatus {
 
 pub const DEFAULT_READINESS_FRESHNESS_MS: u64 = 15_000;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessFreshnessConfig {
+    pub player_sync_ms: Option<u64>,
+    pub entity_sync_ms: Option<u64>,
+    pub mechanical_sync_ms: Option<u64>,
+    pub gui_mirror_ms: Option<u64>,
+    pub recovery_ms: Option<u64>,
+}
+
+impl Default for ReadinessFreshnessConfig {
+    fn default() -> Self {
+        Self {
+            player_sync_ms: Some(DEFAULT_READINESS_FRESHNESS_MS),
+            entity_sync_ms: Some(DEFAULT_READINESS_FRESHNESS_MS),
+            mechanical_sync_ms: None,
+            gui_mirror_ms: Some(DEFAULT_READINESS_FRESHNESS_MS),
+            recovery_ms: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentHelloIdentity {
+    pub loader: String,
+    pub pid: u32,
+    pub pid_version: Option<u64>,
+    pub agent_version: String,
+    pub agent_sha256: String,
+    pub protocol_version: u32,
+}
+
 fn unix_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -359,8 +390,13 @@ pub struct FusionResilienceState {
     pub neoforge_world_loaded: bool,
     pub world_epoch: u64,
     pub freshness_window_ms: u64,
+    pub freshness_config: ReadinessFreshnessConfig,
     pub fabric_pid_version: Option<u64>,
     pub neoforge_pid_version: Option<u64>,
+    pub fabric_agent_hello: Option<AgentHelloIdentity>,
+    pub neoforge_agent_hello: Option<AgentHelloIdentity>,
+    pub active_neoforge_generation: Option<String>,
+    pub active_neoforge_manifest_sha256: Option<String>,
     pub player_sync_evidence: EvidenceRecord,
     pub entity_sync_evidence: EvidenceRecord,
     pub mechanical_sync_evidence: EvidenceRecord,
@@ -418,8 +454,13 @@ impl FusionResilienceState {
             neoforge_world_loaded: false,
             world_epoch: 1,
             freshness_window_ms: DEFAULT_READINESS_FRESHNESS_MS,
+            freshness_config: ReadinessFreshnessConfig::default(),
             fabric_pid_version: None,
             neoforge_pid_version: None,
+            fabric_agent_hello: None,
+            neoforge_agent_hello: None,
+            active_neoforge_generation: None,
+            active_neoforge_manifest_sha256: None,
             player_sync_evidence: EvidenceRecord::default(),
             entity_sync_evidence: EvidenceRecord::default(),
             mechanical_sync_evidence: EvidenceRecord::default(),
@@ -766,18 +807,20 @@ impl FusionResilienceState {
         rec: &EvidenceRecord,
         expected_loader: SandboxLoader,
         now_ms: u64,
+        freshness_ms: Option<u64>,
         pass_reason: &str,
         pending_reason: &str,
     ) -> ReadinessEvidence {
         if rec.count == 0 {
             return ReadinessEvidence::not_tested(pending_reason);
         }
-        let (expected_pid, expected_pid_ver) = match expected_loader {
-            SandboxLoader::Fabric => (self.databus.fabric_authorized_pid, self.fabric_pid_version),
-            SandboxLoader::NeoForge => (self.databus.neoforge_authorized_pid, self.neoforge_pid_version),
-            SandboxLoader::Forge => (None, None),
+        let (expected_pid, expected_pid_ver, expected_loader_name) = match expected_loader {
+            SandboxLoader::Fabric => (self.databus.fabric_authorized_pid, self.fabric_pid_version, "fabric"),
+            SandboxLoader::NeoForge => (self.databus.neoforge_authorized_pid, self.neoforge_pid_version, "neoforge"),
+            SandboxLoader::Forge => (None, None, "forge"),
         };
         let identity_ok = rec.session_id.as_deref() == Some(self.lifecycle.session_id.as_str())
+            && rec.loader.as_deref() == Some(expected_loader_name)
             && rec.authority_epoch == Some(self.databus.authority_epoch)
             && rec.world_epoch == Some(self.world_epoch)
             && (expected_pid.is_none() || rec.pid == expected_pid)
@@ -797,8 +840,8 @@ impl FusionResilienceState {
                 sequence: rec.sequence,
             };
         }
-        if let Some(last_ms) = rec.last_success_ms {
-            if now_ms.saturating_sub(last_ms) > self.freshness_window_ms {
+        if let (Some(limit_ms), Some(last_ms)) = (freshness_ms, rec.last_success_ms) {
+            if now_ms.saturating_sub(last_ms) > limit_ms {
                 return ReadinessEvidence {
                     status: ReadinessStatus::Stale,
                     count: rec.count,
@@ -830,25 +873,164 @@ impl FusionResilienceState {
     }
 
     pub fn record_player_sync(&mut self) {
+        let next_seq = self.player_sync_evidence.sequence.unwrap_or(0).saturating_add(1);
+        let pid = self.databus.fabric_authorized_pid.unwrap_or(0);
+        let _ = self.record_player_sync_event(
+            &self.lifecycle.session_id.clone(),
+            self.databus.authority_epoch,
+            self.world_epoch,
+            pid,
+            next_seq,
+        );
+    }
+
+    pub fn record_player_sync_event(
+        &mut self,
+        session_id: &str,
+        authority_epoch: u64,
+        world_epoch: u64,
+        pid: u32,
+        seq: u64,
+    ) -> Result<(), String> {
+        if session_id != self.lifecycle.session_id {
+            return Err("stale session_id".to_string());
+        }
+        if authority_epoch != self.databus.authority_epoch {
+            return Err("stale authority_epoch".to_string());
+        }
+        if world_epoch != self.world_epoch {
+            return Err("stale world_epoch".to_string());
+        }
+        if let Some(expected_pid) = self.databus.fabric_authorized_pid {
+            if pid != expected_pid {
+                return Err("mismatched fabric pid".to_string());
+            }
+        }
+        if let Some(prev_seq) = self.player_sync_evidence.sequence {
+            if seq <= prev_seq {
+                return Err(format!("non-monotonic player_sync sequence: {seq} <= {prev_seq}"));
+            }
+        }
         self.player_sync_received_count = self.player_sync_received_count.saturating_add(1);
         let now_ms = unix_now_ms();
         self.player_sync_evidence = self.capture_evidence(
             SandboxLoader::Fabric,
             self.player_sync_received_count,
-            Some(self.player_sync_received_count),
+            Some(seq),
             now_ms,
         );
+        Ok(())
     }
 
     pub fn record_entity_sync_ack(&mut self) {
+        let next_seq = self.entity_sync_evidence.sequence.unwrap_or(0).saturating_add(1);
+        let pid = self.databus.neoforge_authorized_pid.unwrap_or(0);
+        let _ = self.record_entity_sync_ack_event(
+            &self.lifecycle.session_id.clone(),
+            self.databus.authority_epoch,
+            self.world_epoch,
+            pid,
+            next_seq,
+        );
+    }
+
+    pub fn record_entity_sync_ack_event(
+        &mut self,
+        session_id: &str,
+        authority_epoch: u64,
+        world_epoch: u64,
+        pid: u32,
+        seq: u64,
+    ) -> Result<(), String> {
+        if session_id != self.lifecycle.session_id {
+            return Err("stale session_id".to_string());
+        }
+        if authority_epoch != self.databus.authority_epoch {
+            return Err("stale authority_epoch".to_string());
+        }
+        if world_epoch != self.world_epoch {
+            return Err("stale world_epoch".to_string());
+        }
+        if let Some(expected_pid) = self.databus.neoforge_authorized_pid {
+            if pid != expected_pid {
+                return Err("mismatched neoforge pid".to_string());
+            }
+        }
+        if let Some(prev_seq) = self.entity_sync_evidence.sequence {
+            if seq <= prev_seq {
+                return Err(format!("non-monotonic entity_sync sequence: {seq} <= {prev_seq}"));
+            }
+        }
         self.entity_sync_ack_count = self.entity_sync_ack_count.saturating_add(1);
         let now_ms = unix_now_ms();
         self.entity_sync_evidence = self.capture_evidence(
             SandboxLoader::NeoForge,
             self.entity_sync_ack_count,
-            Some(self.entity_sync_ack_count),
+            Some(seq),
             now_ms,
         );
+        Ok(())
+    }
+
+    pub fn register_agent_hello(
+        &mut self,
+        hello: AgentHelloIdentity,
+        expected_sha256: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(exp) = expected_sha256 {
+            if hello.agent_sha256 != exp {
+                return Err(format!(
+                    "agent sha256 mismatch for {}: expected {}, got {}",
+                    hello.loader, exp, hello.agent_sha256
+                ));
+            }
+        }
+        match hello.loader.as_str() {
+            "fabric" => {
+                self.fabric_agent_hello = Some(hello);
+                Ok(())
+            }
+            "neoforge" => {
+                self.neoforge_agent_hello = Some(hello);
+                Ok(())
+            }
+            other => Err(format!("unsupported agent loader: {other}")),
+        }
+    }
+
+    pub fn verify_dual_agent_consistency(&self) -> Result<(), String> {
+        let f = self
+            .fabric_agent_hello
+            .as_ref()
+            .ok_or_else(|| "missing fabric agent hello".to_string())?;
+        let nf = self
+            .neoforge_agent_hello
+            .as_ref()
+            .ok_or_else(|| "missing neoforge agent hello".to_string())?;
+        if f.agent_sha256 != nf.agent_sha256 {
+            return Err(format!(
+                "dual agent sha256 mismatch: fabric={} neoforge={}",
+                f.agent_sha256, nf.agent_sha256
+            ));
+        }
+        if f.protocol_version != nf.protocol_version {
+            return Err(format!(
+                "dual agent protocol mismatch: fabric={} neoforge={}",
+                f.protocol_version, nf.protocol_version
+            ));
+        }
+        if f.agent_version != nf.agent_version {
+            return Err(format!(
+                "dual agent version mismatch: fabric={} neoforge={}",
+                f.agent_version, nf.agent_version
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn set_active_neoforge_generation(&mut self, generation_id: String, manifest_sha256: String) {
+        self.active_neoforge_generation = Some(generation_id);
+        self.active_neoforge_manifest_sha256 = Some(manifest_sha256);
     }
 
     pub fn record_mechanical_delta_applied(&mut self, acked: bool) {
@@ -1222,6 +1404,7 @@ impl FusionResilienceState {
                     &self.player_sync_evidence,
                     SandboxLoader::Fabric,
                     unix_now_ms(),
+                    self.freshness_config.player_sync_ms,
                     "player_state_received",
                     "no_player_sync_observed_yet",
                 ),
@@ -1229,6 +1412,7 @@ impl FusionResilienceState {
                     &self.entity_sync_evidence,
                     SandboxLoader::NeoForge,
                     unix_now_ms(),
+                    self.freshness_config.entity_sync_ms,
                     "entity_sync_ack_observed",
                     "no_entity_sync_ack_observed_yet",
                 ),
@@ -1236,6 +1420,7 @@ impl FusionResilienceState {
                     &self.mechanical_sync_evidence,
                     SandboxLoader::Fabric,
                     unix_now_ms(),
+                    self.freshness_config.mechanical_sync_ms,
                     "mechanical_delta_applied",
                     "no_real_mechanical_delta_applied_yet",
                 ),
@@ -1243,6 +1428,7 @@ impl FusionResilienceState {
                     &self.gui_mirror_evidence,
                     SandboxLoader::NeoForge,
                     unix_now_ms(),
+                    self.freshness_config.gui_mirror_ms,
                     "gui_mirror_state_applied",
                     "no_gui_mirror_state_applied_yet",
                 ),

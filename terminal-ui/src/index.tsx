@@ -1,4 +1,6 @@
 import React, { useState } from "react";
+import fs from "node:fs";
+import path from "node:path";
 import {
   useDiagnostics,
   snapshotAgeLabel,
@@ -143,7 +145,146 @@ function Dashboard({ diagnostics }: { diagnostics: DiagnosticsState }) {
           color={diagnostics.stale ? "yellow" : "green"}
         />
       </Section>
+      <FusionRuntimeSection />
     </>
+  );
+}
+
+interface FusionSessionView {
+  phase?: string;
+  authority_epoch?: number;
+  dual_windows_associated?: boolean;
+  mechanical_delta_seq?: number;
+  fabric_restarts?: number;
+  neoforge_restarts?: number;
+  overlay_restarts?: number;
+  settled_mech_requests?: number;
+  rejected_mech_requests?: number;
+  mod_summary?: string;
+  mod_conflicts?: string[];
+  gui_binding?: {
+    structure_id: string;
+    rpm: number;
+    stress_su: number;
+    capacity_su: number;
+    overstressed: boolean;
+  } | null;
+  recent_control_receipts?: {
+    request_id: string;
+    action: string;
+    status: string;
+    detail: string;
+  }[];
+  journal_restored_count?: number;
+  indeterminate_count?: number;
+  recent_events?: string[];
+  last_recovery_result?: string | null;
+}
+
+function writeFusionControl(action: string, target: string | null = null): boolean {
+  const candidates = [
+    path.resolve(process.cwd(), "sandbox/logs/fusion-control.json"),
+    path.resolve(process.cwd(), "../sandbox/logs/fusion-control.json"),
+  ];
+  const request_id = `tui-${Date.now()}`;
+  for (const filePath of candidates) {
+    try {
+      const dir = path.dirname(filePath);
+      if (fs.existsSync(dir)) {
+        fs.writeFileSync(filePath, JSON.stringify({ request_id, action, target, timeout_ms: 5000 }));
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function readFusionSession(): FusionSessionView | null {
+  const candidates = [
+    path.resolve(process.cwd(), "sandbox/logs/fusion-session.json"),
+    path.resolve(process.cwd(), "../sandbox/logs/fusion-session.json"),
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath)) {
+        return JSON.parse(fs.readFileSync(filePath, "utf8")) as FusionSessionView;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function FusionRuntimeSection() {
+  const session = readFusionSession();
+  if (!session) return null;
+  const phase = (session.phase ?? "UNKNOWN").toUpperCase();
+  const phaseColor: Color =
+    phase === "RUNNING" ? "green" : phase === "DEGRADED" ? "yellow" : "gray";
+  return (
+    <Section title="FUSION RUNTIME">
+      <Status name="Session phase" value={phase} color={phaseColor} />
+      <Status
+        name="Authority epoch"
+        value={String(session.authority_epoch ?? 0)}
+        color="cyan"
+      />
+      <Status
+        name="Dual windows"
+        value={session.dual_windows_associated ? "ASSOCIATED" : "SINGLE / PENDING"}
+        color={session.dual_windows_associated ? "green" : "yellow"}
+      />
+      <Status
+        name="Mechanical delta seq"
+        value={String(session.mechanical_delta_seq ?? 0)}
+        color="cyan"
+      />
+      <Status
+        name="Restarts (F / NF / OV)"
+        value={`${session.fabric_restarts ?? 0} / ${session.neoforge_restarts ?? 0} / ${session.overlay_restarts ?? 0}`}
+        color="gray"
+      />
+      <Status
+        name="Mods"
+        value={session.mod_summary ?? "N/A"}
+        color={(session.mod_conflicts?.length ?? 0) > 0 ? "yellow" : "green"}
+      />
+      <Status
+        name="Mech requests (OK / Rej)"
+        value={`${session.settled_mech_requests ?? 0} / ${session.rejected_mech_requests ?? 0}`}
+        color="cyan"
+      />
+      {session.gui_binding && (
+        <Status
+          name={`GUI [${session.gui_binding.structure_id}]`}
+          value={`${session.gui_binding.rpm} RPM · ${session.gui_binding.stress_su}/${session.gui_binding.capacity_su} SU`}
+          color={session.gui_binding.overstressed ? "red" : "green"}
+        />
+      )}
+      <Status
+        name="Journal (restored / indet)"
+        value={`${session.journal_restored_count ?? 0} / ${session.indeterminate_count ?? 0}`}
+        color={(session.indeterminate_count ?? 0) > 0 ? "yellow" : "green"}
+      />
+      {session.recent_control_receipts && session.recent_control_receipts.length > 0 && (
+        <Status
+          name="Last command"
+          value={`${session.recent_control_receipts[0].action} -> ${session.recent_control_receipts[0].status}`}
+          color="cyan"
+        />
+      )}
+      {session.last_recovery_result && (
+        <Status
+          name="Last recovery"
+          value={session.last_recovery_result}
+          color="yellow"
+        />
+      )}
+      <Text color="gray">Controls: [r] Rescan Mods · [f] Restart Fabric · [n] Restart NeoForge</Text>
+    </Section>
   );
 }
 
@@ -156,7 +297,7 @@ function LogsPage({ logs }: { logs: LogsState }) {
 
     if (key === "s") {
       setSourceFilter((current) => {
-        const choices = ["all", "fusion", "fabric", "neoforge"];
+        const choices = ["all", "fusion", "fabric", "neoforge", "forge"];
         return choices[(choices.indexOf(current) + 1) % choices.length];
       });
     } else if (key === "l") {
@@ -458,6 +599,9 @@ function App() {
     else if (functionKey.f4 || input === "4") setPage("windows");
     else if (functionKey.f5 || input === "5") setPage("diagnostics");
     else if (functionKey.f6 || input === "6") setPage("performance");
+    else if (page === "dashboard" && input.toLowerCase() === "r") writeFusionControl("rescan_mods");
+    else if (page === "dashboard" && input.toLowerCase() === "f") writeFusionControl("restart_fabric");
+    else if (page === "dashboard" && input.toLowerCase() === "n") writeFusionControl("restart_neoforge");
   });
 
   const active = pages.find((item) => item.id === page)!;

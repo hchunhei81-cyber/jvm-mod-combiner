@@ -86,4 +86,12 @@ public final class MinecraftWorldBridge {
     public String getMappingProbe() {
         return mappingProbe;
     }
+
+    public boolean submitOnGameThread(Runnable task, long expectedWorldEpoch) {
+        if (!this.worldLoaded || this.worldEpoch != expectedWorldEpoch || task == null) {
+            return false;
+        }
+        task.run();
+        return true;
+    }
 }

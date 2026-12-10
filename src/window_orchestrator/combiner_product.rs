@@ -58,23 +58,87 @@ impl CombinerModDiscoveryPlan {
             names.sort();
 
             for name in names {
-                let lower = name.to_ascii_lowercase();
-                let (loader, sandbox_dir, conflict_reason) = if lower.contains("fabric") {
-                    fabric_count += 1;
-                    (Some(SandboxLoader::Fabric), "sandbox/fabric/mods".to_string(), None)
-                } else if lower.contains("neoforge") || lower.contains("create") {
-                    neoforge_count += 1;
-                    (Some(SandboxLoader::NeoForge), "sandbox/neoforge/mods".to_string(), None)
-                } else if lower.contains("forge") {
-                    forge_count += 1;
-                    (Some(SandboxLoader::Forge), "sandbox/forge/mods".to_string(), None)
-                } else {
+                let full_path = mods_dir.join(&name);
+                let meta = std::fs::symlink_metadata(&full_path).ok();
+                if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
                     unknown_count += 1;
-                    (
-                        None,
-                        "unassigned".to_string(),
-                        Some("unknown_loader_fail_closed".to_string()),
-                    )
+                    assignments.push(ModAssignmentEntry {
+                        file_name: name,
+                        loader: None,
+                        sandbox_dir: "unassigned".to_string(),
+                        conflict_reason: Some("symlink_rejected_fail_closed".to_string()),
+                    });
+                    continue;
+                }
+                if meta.as_ref().is_some_and(|m| m.len() > 512 * 1024 * 1024) {
+                    unknown_count += 1;
+                    assignments.push(ModAssignmentEntry {
+                        file_name: name,
+                        loader: None,
+                        sandbox_dir: "unassigned".to_string(),
+                        conflict_reason: Some("jar_too_large_fail_closed".to_string()),
+                    });
+                    continue;
+                }
+                let archive_res = std::fs::File::open(&full_path)
+                    .map_err(|_| "open_failed")
+                    .and_then(|f| zip::ZipArchive::new(f).map_err(|_| "corrupted_jar_fail_closed"));
+                let detected_from_jar = match archive_res {
+                    Ok(mut archive) => {
+                        if archive.by_name("fabric.mod.json").is_ok() {
+                            Some(SandboxLoader::Fabric)
+                        } else if archive.by_name("META-INF/neoforge.mods.toml").is_ok() {
+                            Some(SandboxLoader::NeoForge)
+                        } else if archive.by_name("META-INF/mods.toml").is_ok() {
+                            Some(SandboxLoader::Forge)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(reason) => {
+                        unknown_count += 1;
+                        assignments.push(ModAssignmentEntry {
+                            file_name: name,
+                            loader: None,
+                            sandbox_dir: "unassigned".to_string(),
+                            conflict_reason: Some(reason.to_string()),
+                        });
+                        continue;
+                    }
+                };
+                let lower = name.to_ascii_lowercase();
+                let resolved = detected_from_jar.or_else(|| {
+                    if lower.contains("fabric") {
+                        Some(SandboxLoader::Fabric)
+                    } else if lower.contains("neoforge") || lower.contains("create") {
+                        Some(SandboxLoader::NeoForge)
+                    } else if lower.contains("forge") {
+                        Some(SandboxLoader::Forge)
+                    } else {
+                        None
+                    }
+                });
+                let (loader, sandbox_dir, conflict_reason) = match resolved {
+                    Some(SandboxLoader::Fabric) => {
+                        fabric_count += 1;
+                        (Some(SandboxLoader::Fabric), "sandbox/fabric/mods".to_string(), None)
+                    }
+                    Some(SandboxLoader::NeoForge) => {
+                        neoforge_count += 1;
+                        (Some(SandboxLoader::NeoForge), "sandbox/neoforge/mods".to_string(), None)
+                    }
+                    Some(SandboxLoader::Forge) => {
+                        forge_count += 1;
+                        (Some(SandboxLoader::Forge), "sandbox/forge/mods".to_string(), None)
+                    }
+                    None => {
+                        unknown_count += 1;
+                        (
+                            None,
+                            "unassigned".to_string(),
+                            Some("unknown_loader_fail_closed".to_string()),
+                        )
+                    }
                 };
                 assignments.push(ModAssignmentEntry {
                     file_name: name,
@@ -352,5 +416,27 @@ mod tests {
         let overlay = OverlayPresentationState::default();
         assert!(!overlay.gui_input_injection_enabled);
         assert!(!overlay.cross_process_mech_exec_enabled);
+    }
+
+    #[test]
+    fn mod_discovery_reads_jar_metadata_even_without_loader_in_filename() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join("combiner_jar_meta_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jar_path = dir.join("sodium-0.6.jar");
+        let file = std::fs::File::create(&jar_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(br#"{"id":"sodium"}"#).unwrap();
+        zip.finish().unwrap();
+
+        let plan = CombinerModDiscoveryPlan::scan_read_only(&dir);
+        assert_eq!(plan.total_jars, 1);
+        assert_eq!(plan.fabric_count, 1);
+        assert_eq!(plan.unknown_count, 0);
+        assert_eq!(plan.assignments[0].loader, Some(SandboxLoader::Fabric));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

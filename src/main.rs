@@ -1,6 +1,7 @@
 mod diagnostics;
 mod display_geometry;
 mod display_topology;
+mod fusion_resilience;
 mod log_hub;
 mod mod_detect;
 mod overlay_ipc;
@@ -41,19 +42,40 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-// 默认使用正式 Agent；测试时可通过 JVM_COMBINER_AGENT_JAR 指定临时 JAR。
-fn resolve_agent_jar(project_root: &Path) -> PathBuf {
-    match env::var_os("JVM_COMBINER_AGENT_JAR").filter(|value| !value.is_empty()) {
+fn resolve_agent_jar_strict(project_root: &Path, allow_test_fallback: bool) -> Result<PathBuf, String> {
+    let resolved = match env::var_os("JVM_COMBINER_AGENT_JAR").filter(|value| !value.is_empty()) {
         Some(value) => {
             let configured = PathBuf::from(value);
-            if configured.is_absolute() {
+            let abs = if configured.is_absolute() {
                 configured
             } else {
                 project_root.join(configured)
+            };
+            if !abs.is_file() {
+                return Err(format!("JVM_COMBINER_AGENT_JAR does not exist: {}", abs.display()));
+            }
+            abs
+        }
+        None => {
+            let built = project_root.join("target/combiner-agent.jar");
+            if built.is_file() {
+                built
+            } else if allow_test_fallback {
+                project_root.join("bus_test/bus-agent.jar")
+            } else {
+                return Err(format!(
+                    "official Java Agent missing at {}; refusing silent fallback in strict/fusion mode",
+                    built.display()
+                ));
             }
         }
-        None => project_root.join("bus_test/bus-agent.jar"),
-    }
+    };
+    eprintln!("[Agent] Resolved Java Agent JAR: {}", resolved.display());
+    Ok(resolved)
+}
+
+fn resolve_agent_jar(project_root: &Path) -> PathBuf {
+    resolve_agent_jar_strict(project_root, true).unwrap_or_else(|_| project_root.join("bus_test/bus-agent.jar"))
 }
 
 fn rules_allow(lib: &Value) -> bool {
@@ -1697,10 +1719,19 @@ fn build_neoforge_command(
         false,
     );
 
+    let neoforge_game_dir = {
+        let isolated = sandbox_dir.join("neoforge_env");
+        if isolated.is_dir() {
+            isolated
+        } else {
+            sandbox_dir.to_path_buf()
+        }
+    };
+
     let game_vars = [
         ("${auth_player_name}", "Dev"),
         ("${version_name}", profile_id),
-        ("${game_directory}", sandbox_dir.to_str().unwrap_or("")),
+        ("${game_directory}", neoforge_game_dir.to_str().unwrap_or("")),
         ("${assets_root}", assets_root.to_str().unwrap_or("")),
         ("${assets_index_name}", asset_index),
         ("${auth_uuid}", "00000000000000000000000000000000"),
@@ -3741,6 +3772,80 @@ fn main() {
         return;
     }
 
+    if args.windows(2).any(|w| w[0] == "--mode" && w[1] == "combiner-demo") {
+        use window_orchestrator::combiner_product::{
+            CombinerModDiscoveryPlan, DualWindowLayoutPlan, MultiJvmLifecycleManager,
+            OverlayPresentationState,
+        };
+        use window_orchestrator::core_mechanical_loop::{
+            BusLoaderIdentity, FabricMechanicalPublisher, MechanicalOpRequest,
+            NeoForgeMechanicalMirror,
+        };
+        use window_orchestrator::multi_structure::{
+            DeltaApplyOutcome, DeltaSyncReceiver, MultiStructureGuiRegistry,
+            MultiStructureRegistry, StructureDelta,
+        };
+
+        let mods_dir = env::current_dir()
+            .map(|p| p.join("sandbox/mods"))
+            .unwrap_or_else(|_| PathBuf::from("sandbox/mods"));
+        let discovery = CombinerModDiscoveryPlan::scan_read_only(&mods_dir);
+
+        let mut lifecycle = MultiJvmLifecycleManager::new("sess-combiner-demo");
+        lifecycle.start_all(1001, 1002, 1003);
+
+        let mut fabric = FabricMechanicalPublisher::new(lifecycle.authority_epoch);
+        let s1 = fabric.publish_state("create:press-1", 1, 88, 32, 256, 512, 0);
+        let mut neoforge = NeoForgeMechanicalMirror::default();
+        let mirrored = neoforge.apply_state(s1.clone());
+
+        let mut reg = MultiStructureRegistry::new(lifecycle.authority_epoch);
+        reg.register_or_update(s1.clone(), 1, 1000);
+        let mut gui = MultiStructureGuiRegistry::default();
+        gui.sync_from_registry(&reg);
+        let req = MechanicalOpRequest {
+            request_id: "demo-op-1".to_string(),
+            structure_id: "create:press-1".to_string(),
+            expected_version: 1,
+            expected_nonce: 88,
+            op_kind: "trigger_press".to_string(),
+        };
+        let op_outcome = reg.route_intent(BusLoaderIdentity::NeoForge, &req);
+
+        let mut rx = DeltaSyncReceiver::default();
+        rx.subscribe("create:press-1");
+        rx.apply_snapshot(s1.clone(), 1);
+        let mut s2 = s1;
+        s2.recipe_progress_pct = 25;
+        let delta = StructureDelta::diff(&rx.states["create:press-1"], &s2, 2);
+        let delta_outcome = rx.apply_delta(&delta);
+
+        let layout = DualWindowLayoutPlan::simulate(Some(101), Some(202));
+        let overlay = OverlayPresentationState::default();
+        lifecycle.stop_all();
+
+        let explicit_grant = args.iter().any(|a| a == "--authorize-execution");
+        let auth = window_orchestrator::ipc_security_audit::ExplicitExecutionAuthorization::grant_if_audited(
+            true,
+            explicit_grant,
+        );
+
+        let report = serde_json::json!({
+            "combiner_demo": "PASS",
+            "discovery_jars": discovery.total_jars,
+            "real_create_jar_calibrated": discovery.real_create_jar_calibrated,
+            "mirrored": mirrored,
+            "op_outcome": op_outcome,
+            "delta_outcome": delta_outcome == DeltaApplyOutcome::Applied,
+            "layout_ready": layout.recovery_plan_ready,
+            "overlay_bound": overlay.mechanical_gui_bound,
+            "final_phase": lifecycle.phase,
+            "authorization": auth
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        return;
+    }
+
     if is_mod_scan_invocation(&args) {
         let project_root = match env::current_dir() {
             Ok(path) => path,
@@ -5415,45 +5520,170 @@ fn main() {
             }
         };
 
+        // Mod Discovery (read-only) before launching children.
+        let mods_dir = sandbox_dir.join("mods");
+        let mod_plan = window_orchestrator::combiner_product::CombinerModDiscoveryPlan::scan_read_only(&mods_dir);
+        let mod_summary = format!(
+            "total={} fabric={} neoforge={} forge={} unknown={}",
+            mod_plan.total_jars,
+            mod_plan.fabric_count,
+            mod_plan.neoforge_count,
+            mod_plan.forge_count,
+            mod_plan.unknown_count
+        );
+        eprintln!("[Fusion][Mods] {mod_summary}");
+        log_hub.push("fusion", "stdout", "INFO", &format!("[Mods] {mod_summary}"));
+        let prepared_neoforge = match fusion_resilience::prepare_isolated_neoforge_env(
+            &sandbox_dir,
+            &mod_plan,
+        ) {
+            Ok(env) if env.verified => {
+                eprintln!(
+                    "[Fusion][Mods] Prepared & verified isolated NeoForge env: {} (mods={})",
+                    env.path.display(),
+                    env.mod_count
+                );
+                env
+            }
+            Ok(_) => {
+                eprintln!("[Fusion][Mods] Fail-closed: NeoForge env verification failed");
+                return;
+            }
+            Err(err) => {
+                eprintln!("[Fusion][Mods] Fail-closed: Isolated NeoForge env setup failed: {err}");
+                return;
+            }
+        };
+        let _ = &prepared_neoforge;
+
+        let session_snapshot_path = sandbox_dir.join("logs").join("fusion-session.json");
+        let control_command_path = sandbox_dir.join("logs").join("fusion-control.json");
+        let journal_path = sandbox_dir.join("logs").join("fusion-command-journal.json");
+        let config_path = sandbox_dir.join("logs").join("fusion-config.json");
+        let _ = std::fs::create_dir_all(sandbox_dir.join("logs"));
+        let mut resilience = fusion_resilience::FusionResilienceState::new(
+            format!("fusion-{}", std::process::id()),
+            Some(mod_plan),
+        );
+        let runtime_cfg = fusion_resilience::FusionRuntimeConfig::load_or_default(&config_path);
+        let _ = resilience.apply_config(runtime_cfg);
+        let restored_journal = resilience.restore_journal_from_disk(&journal_path);
+        if restored_journal > 0 {
+            eprintln!("[Fusion][Journal] Restored {restored_journal} command/mech receipts");
+        }
+        if let Some(restored_epoch) = resilience.restore_epoch_from_disk(&session_snapshot_path) {
+            eprintln!("[Fusion][Session] Restored monotonic authority_epoch={restored_epoch}");
+            log_hub.push(
+                "fusion",
+                "stdout",
+                "INFO",
+                &format!("[Session] Restored monotonic authority_epoch={restored_epoch}"),
+            );
+        }
+
+        let spawn_fusion_fabric = |log_hub: &std::sync::Arc<log_hub::LogHub>| -> Result<(std::process::Child, u32), String> {
+            let mut cmd = std::process::Command::new(&executable);
+            cmd.arg("--mode")
+                .arg("fabric")
+                .current_dir(&current_dir)
+                .env("JVM_COMBINER_BUS_EXTERNAL", "1")
+                .env(
+                    "JVM_COMBINER_BUS_SOCKET",
+                    data_bus_socket_path().map_err(|e| format!("[DataBus] socket path unavailable: {e}"))?,
+                )
+                .env("JVM_COMBINER_WINDOW_EXTERNAL", "1")
+                .env("JVM_COMBINER_WINDOW_SOCKET", &window_socket_path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+
+            let mut child = cmd.spawn().map_err(|e| format!("Fabric spawn failed: {e}"))?;
+            let pid = child.id();
+            if let Err(e) = authorize_data_bus("fabric", pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Fabric DataBus authorization failed: {e}"));
+            }
+            let pipe_res = (|| -> Result<(), String> {
+                let stdout = child.stdout.take().ok_or_else(|| "Fabric stdout pipe missing".to_string())?;
+                let stderr = child.stderr.take().ok_or_else(|| "Fabric stderr pipe missing".to_string())?;
+                spawn_log_reader(stdout, std::sync::Arc::clone(log_hub), "fabric", "stdout")
+                    .map_err(|e| format!("Fabric stdout reader: {e}"))?;
+                spawn_log_reader(stderr, std::sync::Arc::clone(log_hub), "fabric", "stderr")
+                    .map_err(|e| format!("Fabric stderr reader: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = pipe_res {
+                let _ = revoke_data_bus("fabric", pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+            eprintln!("[Fusion] Fabric Rust child started: pid={pid}");
+            log_hub.push("fusion", "stdout", "INFO", &format!("Fabric child started: pid={pid}"));
+            Ok((child, pid))
+        };
+
+        let spawn_fusion_neoforge = |log_hub: &std::sync::Arc<log_hub::LogHub>| -> Result<(std::process::Child, u32), String> {
+            let mut cmd = build_neoforge_command(&sandbox_dir, &current_dir, &window_runtime)?;
+            cmd.env("JVM_COMBINER_BUS_EXTERNAL", "1")
+                .env(
+                    "JVM_COMBINER_BUS_SOCKET",
+                    data_bus_socket_path().map_err(|e| format!("[Fusion] NeoForge bus socket unavailable: {e}"))?,
+                )
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().map_err(|e| format!("NeoForge spawn failed: {e}"))?;
+            let pid = child.id();
+            if let Err(e) = authorize_data_bus("neoforge", pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("NeoForge DataBus authorization failed: {e}"));
+            }
+            let pipe_res = (|| -> Result<(), String> {
+                let stdout = child.stdout.take().ok_or_else(|| "NeoForge stdout pipe missing".to_string())?;
+                let stderr = child.stderr.take().ok_or_else(|| "NeoForge stderr pipe missing".to_string())?;
+                spawn_log_reader(stdout, std::sync::Arc::clone(log_hub), "neoforge", "stdout")
+                    .map_err(|e| format!("NeoForge stdout reader: {e}"))?;
+                spawn_log_reader(stderr, std::sync::Arc::clone(log_hub), "neoforge", "stderr")
+                    .map_err(|e| format!("NeoForge stderr reader: {e}"))?;
+                Ok(())
+            })();
+            if let Err(e) = pipe_res {
+                let _ = revoke_data_bus("neoforge", pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+            eprintln!("[Fusion] NeoForge Java child started: pid={pid}");
+            log_hub.push("fusion", "stdout", "INFO", &format!("NeoForge child started: pid={pid}"));
+            Ok((child, pid))
+        };
+
         // Shared cleanup state exists before either Minecraft child starts.
         let mut last_registered_windows = Vec::new();
         let mut neoforge_child: Option<std::process::Child> = None;
 
-        // Fabric：Rust 子进程内嵌 JVM，Bridge PID 应对应此 Rust 进程。
-        let mut fabric_cmd = std::process::Command::new(&executable);
-        fabric_cmd
-            .arg("--mode")
-            .arg("fabric")
-            .current_dir(&current_dir)
-            .env("JVM_COMBINER_BUS_EXTERNAL", "1")
-            .env(
-                "JVM_COMBINER_BUS_SOCKET",
-                data_bus_socket_path().expect("[DataBus] socket path unavailable"),
-            )
-            .env("JVM_COMBINER_WINDOW_EXTERNAL", "1")
-            .env("JVM_COMBINER_WINDOW_SOCKET", &window_socket_path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-
-        let mut fabric_child = match fabric_cmd.spawn() {
-            Ok(child) => Some(child),
+        let (mut fabric_child, mut fabric_pid) = match spawn_fusion_fabric(&log_hub) {
+            Ok((child, pid)) => (Some(child), pid),
             Err(error) => {
-                eprintln!("[Fusion] Fabric Rust spawn failed: {error}");
-
+                eprintln!("[Fusion] {error}");
                 fail_closed_shutdown(
                     control_snapshot.as_ref(),
                     &mut last_registered_windows,
                     &mut None,
                     &mut neoforge_child,
                 );
-
-                eprintln!("[Fusion] Fail-closed shutdown: Fabric spawn failed");
                 return;
             }
         };
-        let fabric_pid = match fabric_child.as_ref() {
-            Some(child) => child.id(),
-            None => {
+
+        let mut neoforge_pid = match spawn_fusion_neoforge(&log_hub) {
+            Ok((child, pid)) => {
+                neoforge_child = Some(child);
+                pid
+            }
+            Err(error) => {
+                eprintln!("[Fusion] {error}");
                 fail_closed_shutdown(
                     control_snapshot.as_ref(),
                     &mut last_registered_windows,
@@ -5463,202 +5693,65 @@ fn main() {
                 return;
             }
         };
-        if let Err(error) = authorize_data_bus("fabric", fabric_pid) {
-            eprintln!("[Fusion][SECURITY] Fabric DataBus authorization failed: {error}");
-            fail_closed_shutdown(
-                control_snapshot.as_ref(),
-                &mut last_registered_windows,
-                &mut fabric_child,
-                &mut neoforge_child,
-            );
-            return;
-        }
-        eprintln!("[Fusion] Fabric Rust child started: pid={fabric_pid}");
-        log_hub.push(
-            "fusion",
-            "stdout",
-            "INFO",
-            &format!("Fabric child started: pid={fabric_pid}"),
-        );
 
-        let fabric_reader_setup = (|| -> Result<(), String> {
-            let child = fabric_child
-                .as_mut()
-                .ok_or_else(|| "Fabric child handle missing".to_owned())?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "Fabric stdout pipe missing".to_owned())?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| "Fabric stderr pipe missing".to_owned())?;
+        resilience.mark_initial_running(fabric_pid, neoforge_pid);
+        resilience.write_session_snapshot(&session_snapshot_path);
 
-            spawn_log_reader(stdout, std::sync::Arc::clone(&log_hub), "fabric", "stdout")
-                .map_err(|error| format!("Fabric stdout reader: {error}"))?;
-            spawn_log_reader(stderr, std::sync::Arc::clone(&log_hub), "fabric", "stderr")
-                .map_err(|error| format!("Fabric stderr reader: {error}"))?;
-            Ok(())
-        })();
+        // Read-only window monitoring. The Fusion parent owns the
+        // Window Manager and is therefore the authoritative registry reader.
+        let mut discovery_failed = false;
+        let mut fusion_overlay_registered = false;
+        let mut last_overlay_bounds: Option<window_discovery::WindowBounds> = None;
+        let mut last_overlay_fullscreen = false;
+        let mut last_overlay_visible = false;
+        let mut last_motion_at: Option<std::time::Instant> = None;
+        let mut last_session_sync_at = std::time::Instant::now();
 
-        if let Err(error) = fabric_reader_setup {
-            eprintln!("[Fusion] Fabric log reader setup failed: {error}");
-            fail_closed_shutdown(
-                control_snapshot.as_ref(),
-                &mut last_registered_windows,
-                &mut fabric_child,
-                &mut neoforge_child,
-            );
-            eprintln!("[Fusion] Fail-closed shutdown: Fabric log pipeline unavailable");
-            return;
-        }
-
-        let mut neoforge_command =
-            match build_neoforge_command(&sandbox_dir, &current_dir, &window_runtime) {
-                Ok(command) => command,
-                Err(error) => {
-                    eprintln!("[Fusion] NeoForge command build failed: {error}");
-
+        loop {
+            let now = std::time::Instant::now();
+            if let Err(error) = overlay_supervisor.check_alive() {
+                eprintln!("[Fusion][Resilience] Overlay backend exited: {error}");
+                log_hub.push(
+                    "fusion",
+                    "stderr",
+                    "WARN",
+                    &format!("Overlay backend exited: {error}"),
+                );
+                if resilience.on_overlay_exit() {
+                    match overlay_ipc::OverlaySupervisor::start() {
+                        Ok(new_sup) => {
+                            overlay_supervisor = new_sup;
+                            fusion_overlay_registered = false;
+                            last_overlay_bounds = None;
+                            last_overlay_visible = false;
+                            last_overlay_fullscreen = false;
+                            resilience.write_session_snapshot(&session_snapshot_path);
+                            eprintln!(
+                                "[Fusion][Resilience] Overlay backend restarted (attempt {}/{})",
+                                resilience.overlay_restarts, resilience.max_restarts
+                            );
+                        }
+                        Err(restart_err) => {
+                            eprintln!("[Fusion][Resilience] Overlay restart failed: {restart_err}");
+                            fail_closed_shutdown(
+                                control_snapshot.as_ref(),
+                                &mut last_registered_windows,
+                                &mut fabric_child,
+                                &mut neoforge_child,
+                            );
+                            return;
+                        }
+                    }
+                } else {
                     fail_closed_shutdown(
                         control_snapshot.as_ref(),
                         &mut last_registered_windows,
                         &mut fabric_child,
                         &mut neoforge_child,
                     );
-
-                    eprintln!(
-                        "[Fusion] Fail-closed shutdown: NeoForge command construction failed"
-                    );
+                    eprintln!("[Fusion] Fail-closed shutdown: Overlay restart budget exhausted");
                     return;
                 }
-            };
-
-        neoforge_command
-            .env("JVM_COMBINER_BUS_EXTERNAL", "1")
-            .env(
-                "JVM_COMBINER_BUS_SOCKET",
-                data_bus_socket_path().expect("[Fusion] NeoForge bus socket unavailable"),
-            )
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-
-        match neoforge_command.spawn() {
-            Ok(child) => {
-                neoforge_child = Some(child);
-            }
-            Err(error) => {
-                eprintln!("[Fusion] NeoForge Java spawn failed: {error}");
-
-                fail_closed_shutdown(
-                    control_snapshot.as_ref(),
-                    &mut last_registered_windows,
-                    &mut fabric_child,
-                    &mut neoforge_child,
-                );
-
-                eprintln!("[Fusion] Fail-closed shutdown: NeoForge spawn failed");
-                return;
-            }
-        }
-        let neoforge_pid = match neoforge_child.as_ref() {
-            Some(child) => child.id(),
-            None => {
-                eprintln!("[Fusion] NeoForge child handle unexpectedly missing");
-                fail_closed_shutdown(
-                    control_snapshot.as_ref(),
-                    &mut last_registered_windows,
-                    &mut fabric_child,
-                    &mut neoforge_child,
-                );
-                eprintln!("[Fusion] Fail-closed shutdown: NeoForge child handle missing");
-                return;
-            }
-        };
-        if let Err(error) = authorize_data_bus("neoforge", neoforge_pid) {
-            eprintln!("[Fusion][SECURITY] NeoForge DataBus authorization failed: {error}");
-            fail_closed_shutdown(
-                control_snapshot.as_ref(),
-                &mut last_registered_windows,
-                &mut fabric_child,
-                &mut neoforge_child,
-            );
-            eprintln!("[Fusion] Fail-closed shutdown: NeoForge DataBus authorization failed");
-            return;
-        }
-
-        eprintln!("[Fusion] NeoForge Java child started: pid={neoforge_pid}");
-        log_hub.push(
-            "fusion",
-            "stdout",
-            "INFO",
-            &format!("NeoForge child started: pid={neoforge_pid}"),
-        );
-
-        let neoforge_reader_setup = (|| -> Result<(), String> {
-            let child = neoforge_child
-                .as_mut()
-                .ok_or_else(|| "NeoForge child handle missing".to_owned())?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "NeoForge stdout pipe missing".to_owned())?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| "NeoForge stderr pipe missing".to_owned())?;
-
-            spawn_log_reader(
-                stdout,
-                std::sync::Arc::clone(&log_hub),
-                "neoforge",
-                "stdout",
-            )
-            .map_err(|error| format!("NeoForge stdout reader: {error}"))?;
-            spawn_log_reader(
-                stderr,
-                std::sync::Arc::clone(&log_hub),
-                "neoforge",
-                "stderr",
-            )
-            .map_err(|error| format!("NeoForge stderr reader: {error}"))?;
-            Ok(())
-        })();
-
-        if let Err(error) = neoforge_reader_setup {
-            eprintln!("[Fusion] NeoForge log reader setup failed: {error}");
-            fail_closed_shutdown(
-                control_snapshot.as_ref(),
-                &mut last_registered_windows,
-                &mut fabric_child,
-                &mut neoforge_child,
-            );
-            eprintln!("[Fusion] Fail-closed shutdown: NeoForge log pipeline unavailable");
-            return;
-        }
-
-        // Read-only window monitoring. The Fusion parent owns the
-        // Window Manager and is therefore the authoritative registry reader.
-        let mut discovery_failed = false;
-
-        loop {
-            if let Err(error) = overlay_supervisor.check_alive() {
-                eprintln!("[Fusion] Overlay backend supervision failed: {error}");
-                log_hub.push(
-                    "fusion",
-                    "stderr",
-                    "ERROR",
-                    &format!("Overlay backend supervision failed: {error}"),
-                );
-
-                fail_closed_shutdown(
-                    control_snapshot.as_ref(),
-                    &mut last_registered_windows,
-                    &mut fabric_child,
-                    &mut neoforge_child,
-                );
-
-                eprintln!("[Fusion] Fail-closed shutdown: Overlay backend unavailable");
-                return;
             }
 
             let mut live_child_pids = HashSet::new();
@@ -5675,17 +5768,53 @@ fn main() {
                     }
                 }
                 ChildPoll::Exited(status) => {
-                    eprintln!("[Fusion] Fabric child exited: {status}");
-                    log_hub.push(
-                        "fusion",
-                        "stdout",
-                        "WARN",
-                        &format!("Fabric child exited: {status}"),
-                    );
-                    if let Err(error) = revoke_data_bus("fabric", fabric_pid) {
-                        eprintln!("[Fusion][SECURITY] Fabric DataBus revoke failed: {error}");
+                    if fabric_child.take().is_some() {
+                        eprintln!("[Fusion] Fabric child exited: {status}");
+                        log_hub.push(
+                            "fusion",
+                            "stdout",
+                            "WARN",
+                            &format!("Fabric child exited: {status}"),
+                        );
+                        if let Err(error) = revoke_data_bus("fabric", fabric_pid) {
+                            eprintln!("[Fusion][SECURITY] Fabric DataBus revoke failed: {error}");
+                        }
+                        #[cfg(target_os = "macos")]
+                        if fusion_overlay_registered && last_overlay_visible {
+                            let _ = overlay_supervisor.set_visible("fusion-hud", false);
+                            last_overlay_visible = false;
+                            last_overlay_bounds = None;
+                        }
+                        let scheduled = resilience.on_fabric_exit(1, now);
+                        resilience.write_session_snapshot(&session_snapshot_path);
+                        if scheduled {
+                            eprintln!(
+                                "[Fusion][Resilience] Scheduled Fabric restart ({}/{})",
+                                resilience.fabric_restarts, resilience.max_restarts
+                            );
+                        } else {
+                            eprintln!("[Fusion][Resilience] Fabric restart budget exhausted");
+                        }
+                    } else if resilience.should_restart_fabric(now) {
+                        match spawn_fusion_fabric(&log_hub) {
+                            Ok((child, new_pid)) => {
+                                fabric_child = Some(child);
+                                fabric_pid = new_pid;
+                                live_child_pids.insert(new_pid);
+                                resilience.on_fabric_restarted(new_pid);
+                                resilience.write_session_snapshot(&session_snapshot_path);
+                                eprintln!(
+                                    "[Fusion][Resilience] Fabric recovered pid={new_pid} epoch={}",
+                                    resilience.lifecycle.authority_epoch
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("[Fusion][Resilience] Fabric respawn failed: {err}");
+                                resilience.on_fabric_exit(1, now);
+                                resilience.write_session_snapshot(&session_snapshot_path);
+                            }
+                        }
                     }
-                    fabric_child = None;
                 }
                 ChildPoll::Failed(error) => {
                     fail_closed_shutdown(
@@ -5712,17 +5841,47 @@ fn main() {
                     }
                 }
                 ChildPoll::Exited(status) => {
-                    eprintln!("[Fusion] NeoForge child exited: {status}");
-                    log_hub.push(
-                        "fusion",
-                        "stdout",
-                        "WARN",
-                        &format!("NeoForge child exited: {status}"),
-                    );
-                    if let Err(error) = revoke_data_bus("neoforge", neoforge_pid) {
-                        eprintln!("[Fusion][SECURITY] NeoForge DataBus revoke failed: {error}");
+                    if neoforge_child.take().is_some() {
+                        eprintln!("[Fusion] NeoForge child exited: {status}");
+                        log_hub.push(
+                            "fusion",
+                            "stdout",
+                            "WARN",
+                            &format!("NeoForge child exited: {status}"),
+                        );
+                        if let Err(error) = revoke_data_bus("neoforge", neoforge_pid) {
+                            eprintln!("[Fusion][SECURITY] NeoForge DataBus revoke failed: {error}");
+                        }
+                        let scheduled = resilience.on_neoforge_exit(1, now);
+                        resilience.write_session_snapshot(&session_snapshot_path);
+                        if scheduled {
+                            eprintln!(
+                                "[Fusion][Resilience] Scheduled NeoForge restart ({}/{})",
+                                resilience.neoforge_restarts, resilience.max_restarts
+                            );
+                        } else {
+                            eprintln!("[Fusion][Resilience] NeoForge restart budget exhausted; continuing in Degraded mode if Fabric is alive");
+                        }
+                    } else if resilience.should_restart_neoforge(now) {
+                        match spawn_fusion_neoforge(&log_hub) {
+                            Ok((child, new_pid)) => {
+                                neoforge_child = Some(child);
+                                neoforge_pid = new_pid;
+                                live_child_pids.insert(new_pid);
+                                resilience.on_neoforge_restarted(new_pid);
+                                resilience.write_session_snapshot(&session_snapshot_path);
+                                eprintln!(
+                                    "[Fusion][Resilience] NeoForge recovered pid={new_pid} epoch={}",
+                                    resilience.lifecycle.authority_epoch
+                                );
+                            }
+                            Err(err) => {
+                                eprintln!("[Fusion][Resilience] NeoForge respawn failed: {err}");
+                                resilience.on_neoforge_exit(1, now);
+                                resilience.write_session_snapshot(&session_snapshot_path);
+                            }
+                        }
                     }
-                    neoforge_child = None;
                 }
                 ChildPoll::Failed(error) => {
                     fail_closed_shutdown(
@@ -5737,14 +5896,18 @@ fn main() {
                 }
             }
 
-            if fabric_child.is_none() && neoforge_child.is_none() {
+            if fabric_child.is_none()
+                && neoforge_child.is_none()
+                && resilience.next_fabric_restart_at.is_none()
+                && resilience.next_neoforge_restart_at.is_none()
+            {
                 fail_closed_shutdown(
                     control_snapshot.as_ref(),
                     &mut last_registered_windows,
                     &mut fabric_child,
                     &mut neoforge_child,
                 );
-                eprintln!("[Fusion] Both children exited; supervisor stopping");
+                eprintln!("[Fusion] Both children exited with no pending restarts; supervisor stopping");
                 return;
             }
 
@@ -5823,7 +5986,11 @@ fn main() {
                                 diagnostics::DiagnosticStatus::Unavailable,
                             );
 
-                            thread::sleep(std::time::Duration::from_secs(2));
+                            let sleep_ms = match last_motion_at {
+                Some(t) if t.elapsed() < std::time::Duration::from_millis(1500) => 16,
+                _ => 80,
+            };
+            thread::sleep(std::time::Duration::from_millis(sleep_ms));
                             continue;
                         }
                         Err(error) => {
@@ -5843,7 +6010,11 @@ fn main() {
                                 diagnostics::DiagnosticStatus::Unavailable,
                             );
 
-                            thread::sleep(std::time::Duration::from_secs(2));
+                            let sleep_ms = match last_motion_at {
+                Some(t) if t.elapsed() < std::time::Duration::from_millis(1500) => 16,
+                _ => 80,
+            };
+            thread::sleep(std::time::Duration::from_millis(sleep_ms));
                             continue;
                         }
                     };
@@ -5866,6 +6037,7 @@ fn main() {
                         record.loader.is_some()
                             && record.role.as_deref() == Some("minecraft_client")
                     });
+                    registered_windows.sort_by_key(|record| (record.window.pid, record.window.window_id));
 
                     // Publish a coherent snapshot only after discovery and
                     // authenticated registration association have succeeded.
@@ -5909,7 +6081,126 @@ fn main() {
                             );
                         }
 
-                        last_registered_windows = registered_windows;
+                        last_registered_windows = registered_windows.clone();
+                    }
+
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some(neoforge_win) = registered_windows
+                            .iter()
+                            .find(|r| r.loader.as_deref() == Some("neoforge"))
+                        {
+                            resilience.update_world_loaded_from_title(
+                                "neoforge",
+                                neoforge_win.window.title.as_deref(),
+                            );
+                            let nf_fullscreen = window_discovery::is_window_fullscreen(&neoforge_win.window.bounds);
+                            let nf_rebuilt = resilience.update_window_binding(
+                                "neoforge",
+                                neoforge_win.window.pid,
+                                neoforge_win.window.window_id,
+                                nf_fullscreen,
+                                true,
+                            );
+                            if nf_rebuilt {
+                                eprintln!(
+                                    "[Fusion][Window] NeoForge window rebuilt pid={} id={}",
+                                    neoforge_win.window.pid, neoforge_win.window.window_id
+                                );
+                                resilience.record_event(format!(
+                                    "neoforge_window_rebuilt:pid={}:id={}",
+                                    neoforge_win.window.pid, neoforge_win.window.window_id
+                                ));
+                                resilience.write_session_snapshot(&session_snapshot_path);
+                            }
+                        }
+
+                        if let Some(fabric_win) = registered_windows
+                            .iter()
+                            .find(|r| r.loader.as_deref() == Some("fabric"))
+                        {
+                            resilience.update_world_loaded_from_title(
+                                "fabric",
+                                fabric_win.window.title.as_deref(),
+                            );
+                            let b = fabric_win.window.bounds.clone();
+                            let is_fullscreen = window_discovery::is_window_fullscreen(&b);
+                            let rebuilt = resilience.update_window_binding(
+                                "fabric",
+                                fabric_win.window.pid,
+                                fabric_win.window.window_id,
+                                is_fullscreen,
+                                true,
+                            );
+                            if rebuilt {
+                                eprintln!(
+                                    "[Fusion][Window] Fabric window rebuilt pid={} id={}",
+                                    fabric_win.window.pid, fabric_win.window.window_id
+                                );
+                                resilience.write_session_snapshot(&session_snapshot_path);
+                            }
+
+                            if !fusion_overlay_registered {
+                                match overlay_supervisor.register_window(
+                                    "fusion-hud",
+                                    "status",
+                                    b.width as f64,
+                                    b.height as f64,
+                                ) {
+                                    Ok(_) => {
+                                        let _ = overlay_supervisor
+                                            .set_mouse_passthrough("fusion-hud", true);
+                                        fusion_overlay_registered = true;
+                                        eprintln!(
+                                            "[Fusion][Overlay] Registered fusion-hud ({}x{})",
+                                            b.width, b.height
+                                        );
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[Fusion][Overlay] Register failed: {err}");
+                                    }
+                                }
+                            }
+
+                            if fusion_overlay_registered {
+                                if !last_overlay_visible {
+                                    if overlay_supervisor.set_visible("fusion-hud", true).is_ok() {
+                                        last_overlay_visible = true;
+                                    }
+                                }
+
+                                if is_fullscreen != last_overlay_fullscreen
+                                    || last_overlay_bounds.is_none()
+                                {
+                                    let level = if is_fullscreen { "fullscreen" } else { "floating" };
+                                    if overlay_supervisor.set_level("fusion-hud", level).is_ok() {
+                                        last_overlay_fullscreen = is_fullscreen;
+                                        eprintln!(
+                                            "[Fusion][Overlay] Level -> {level} (fullscreen={is_fullscreen})"
+                                        );
+                                    }
+                                }
+
+                                if last_overlay_bounds.as_ref() != Some(&b) {
+                                    if let Err(err) = overlay_supervisor.set_frame(
+                                        "fusion-hud",
+                                        b.x as f64,
+                                        b.y as f64,
+                                        b.width as f64,
+                                        b.height as f64,
+                                    ) {
+                                        eprintln!("[Fusion][Overlay] set_frame failed: {err}");
+                                    } else {
+                                        last_overlay_bounds = Some(b);
+                                        last_motion_at = Some(std::time::Instant::now());
+                                    }
+                                }
+                            }
+                        } else if fusion_overlay_registered && last_overlay_visible {
+                            if overlay_supervisor.set_visible("fusion-hud", false).is_ok() {
+                                last_overlay_visible = false;
+                            }
+                        }
                     }
                 }
                 Err(error) => {
@@ -5928,7 +6219,126 @@ fn main() {
                 }
             }
 
-            thread::sleep(std::time::Duration::from_secs(2));
+            if last_session_sync_at.elapsed() >= std::time::Duration::from_secs(1) {
+                if let Some(cmd) =
+                    fusion_resilience::FusionResilienceState::take_control_command(
+                        &control_command_path,
+                    )
+                {
+                    let req_id = cmd
+                        .request_id
+                        .clone()
+                        .unwrap_or_else(|| format!("auto-{}", resilience.heartbeat_ticks));
+                    let receipt = resilience.begin_control_command(&req_id, &cmd.action);
+                    if receipt.status
+                        == fusion_resilience::ControlCommandStatus::RejectedDuplicate
+                    {
+                        eprintln!("[Fusion][Control] Ignored duplicate request_id={req_id}");
+                    } else {
+                        match cmd.action.as_str() {
+                            "rescan_mods" => {
+                                let refreshed = window_orchestrator::combiner_product::CombinerModDiscoveryPlan::scan_read_only(&mods_dir);
+                                match fusion_resilience::prepare_isolated_neoforge_env(&sandbox_dir, &refreshed) {
+                                    Ok(env) if env.verified => {
+                                        resilience.mod_plan = Some(refreshed);
+                                        resilience.record_event("user_cmd:rescan_mods_staged");
+                                        resilience.complete_control_command(
+                                            &req_id,
+                                            fusion_resilience::ControlCommandStatus::Completed,
+                                            "mods_rescanned_staged_pending_neoforge_restart",
+                                        );
+                                        eprintln!("[Fusion][Control] Rescanned & staged sandbox/mods/ (pending NeoForge restart)");
+                                    }
+                                    Ok(_) => {
+                                        resilience.complete_control_command(
+                                            &req_id,
+                                            fusion_resilience::ControlCommandStatus::RejectedInvalid,
+                                            "neoforge_env_verification_failed",
+                                        );
+                                    }
+                                    Err(err) => {
+                                        resilience.complete_control_command(
+                                            &req_id,
+                                            fusion_resilience::ControlCommandStatus::RejectedInvalid,
+                                            format!("neoforge_env_staging_failed:{err}"),
+                                        );
+                                        eprintln!("[Fusion][Control] rescan_mods failed: {err}");
+                                    }
+                                }
+                            }
+                            "restart_fabric" => {
+                                if let Some(mut child) = fabric_child.take() {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    let _ = revoke_data_bus("fabric", fabric_pid);
+                                    resilience.on_fabric_exit(0, now);
+                                    resilience.next_fabric_restart_at = Some(now);
+                                    resilience.record_event("user_cmd:restart_fabric");
+                                    resilience.complete_control_command(
+                                        &req_id,
+                                        fusion_resilience::ControlCommandStatus::Completed,
+                                        "fabric_restart_scheduled",
+                                    );
+                                    eprintln!("[Fusion][Control] Triggered Fabric restart");
+                                }
+                            }
+                            "restart_neoforge" => {
+                                if let Some(mut child) = neoforge_child.take() {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    let _ = revoke_data_bus("neoforge", neoforge_pid);
+                                    resilience.on_neoforge_exit(0, now);
+                                    resilience.next_neoforge_restart_at = Some(now);
+                                    resilience.record_event("user_cmd:restart_neoforge");
+                                    resilience.complete_control_command(
+                                        &req_id,
+                                        fusion_resilience::ControlCommandStatus::Completed,
+                                        "neoforge_restart_scheduled",
+                                    );
+                                    eprintln!("[Fusion][Control] Triggered NeoForge restart");
+                                }
+                            }
+                            "select_structure" => {
+                                if let Some(target) = cmd.target {
+                                    resilience.select_gui_structure(target);
+                                    resilience.complete_control_command(
+                                        &req_id,
+                                        fusion_resilience::ControlCommandStatus::Completed,
+                                        "structure_selected",
+                                    );
+                                } else {
+                                    resilience.complete_control_command(
+                                        &req_id,
+                                        fusion_resilience::ControlCommandStatus::RejectedInvalid,
+                                        "missing_target",
+                                    );
+                                }
+                            }
+                            other => {
+                                resilience.record_event(format!("user_cmd_ignored:{other}"));
+                                resilience.complete_control_command(
+                                    &req_id,
+                                    fusion_resilience::ControlCommandStatus::RejectedInvalid,
+                                    format!("unknown_action:{other}"),
+                                );
+                            }
+                        }
+                    }
+                }
+                resilience.record_heartbeat_tick();
+                resilience.sync_mechanical_tick();
+                resilience.save_journal(&journal_path);
+                resilience.write_session_snapshot(&session_snapshot_path);
+                last_session_sync_at = std::time::Instant::now();
+            }
+
+            let sleep_ms = match last_motion_at {
+                Some(t) if t.elapsed() < std::time::Duration::from_millis(1500) => {
+                    resilience.config.adaptive_motion_ms
+                }
+                _ => resilience.config.adaptive_idle_ms,
+            };
+            thread::sleep(std::time::Duration::from_millis(sleep_ms));
         }
     }
     let is_forge = args

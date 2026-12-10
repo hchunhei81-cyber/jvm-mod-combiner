@@ -75,6 +75,18 @@ pub fn discover_windows() -> Result<Vec<DiscoveredWindow>, DiscoveryError> {
     Err(DiscoveryError::UnsupportedPlatform)
 }
 
+/// Returns `true` if `bounds` matches any active display's bounds within 2pt tolerance
+/// (covering both macOS native fullscreen Spaces and F11 borderless fullscreen).
+#[cfg(target_os = "macos")]
+pub fn is_window_fullscreen(bounds: &WindowBounds) -> bool {
+    macos::is_window_fullscreen(bounds)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_window_fullscreen(_bounds: &WindowBounds) -> bool {
+    false
+}
+
 /// Associate discovered windows with Window Manager registrations by PID.
 ///
 /// A process may own multiple windows. Every matching window is retained.
@@ -347,6 +359,46 @@ mod macos {
         }
 
         Ok(windows)
+    }
+
+    pub(super) fn is_window_fullscreen(bounds: &WindowBounds) -> bool {
+        #[repr(C)]
+        #[derive(Copy, Clone)]
+        struct CGRect {
+            origin_x: f64,
+            origin_y: f64,
+            size_width: f64,
+            size_height: f64,
+        }
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGGetActiveDisplayList(
+                max_displays: u32,
+                active_displays: *mut u32,
+                display_count: *mut u32,
+            ) -> i32;
+            fn CGDisplayBounds(display: u32) -> CGRect;
+        }
+
+        let mut displays = [0u32; 16];
+        let mut count: u32 = 0;
+        let err = unsafe { CGGetActiveDisplayList(16, displays.as_mut_ptr(), &mut count) };
+        if err != 0 || count == 0 {
+            return false;
+        }
+
+        for &display in &displays[..(count as usize).min(16)] {
+            let rect = unsafe { CGDisplayBounds(display) };
+            if (bounds.x as f64 - rect.origin_x).abs() <= 2.0
+                && (bounds.y as f64 - rect.origin_y).abs() <= 2.0
+                && (bounds.width as f64 - rect.size_width).abs() <= 2.0
+                && (bounds.height as f64 - rect.size_height).abs() <= 2.0
+            {
+                return true;
+            }
+        }
+        false
     }
 
     #[cfg(test)]

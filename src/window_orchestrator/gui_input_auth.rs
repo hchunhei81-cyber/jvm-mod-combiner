@@ -88,8 +88,6 @@ impl GuiInputGate {
                 GuiInputDecision::RejectedSessionOrEpochMismatch
             } else if win.loader == SandboxLoader::Forge || win.window_role != "mechanical_gui" {
                 GuiInputDecision::RejectedUnauthorizedRoleOrLoader
-            } else if self.real_gui_input_injection_enabled {
-                GuiInputDecision::RejectedGateDisabled
             } else {
                 GuiInputDecision::SimulatedAuthorized
             }

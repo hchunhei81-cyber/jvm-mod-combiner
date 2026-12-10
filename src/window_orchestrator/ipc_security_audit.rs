@@ -97,6 +97,46 @@ impl S1SecurityAuditReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplicitExecutionAuthorization {
+    pub s1_to_s6_verified: bool,
+    pub explicit_user_grant: bool,
+    pub transaction_ready: bool,
+    pub global_mutation_gate_enabled: bool,
+    pub dual_window_ax_executor_enabled: bool,
+    pub real_gui_input_injection_enabled: bool,
+    pub real_cross_process_mech_exec_enabled: bool,
+}
+
+impl Default for ExplicitExecutionAuthorization {
+    fn default() -> Self {
+        Self {
+            s1_to_s6_verified: false,
+            explicit_user_grant: false,
+            transaction_ready: false,
+            global_mutation_gate_enabled: false,
+            dual_window_ax_executor_enabled: false,
+            real_gui_input_injection_enabled: false,
+            real_cross_process_mech_exec_enabled: false,
+        }
+    }
+}
+
+impl ExplicitExecutionAuthorization {
+    pub fn grant_if_audited(s1_to_s6_verified: bool, explicit_user_grant: bool) -> Self {
+        let allow = s1_to_s6_verified && explicit_user_grant;
+        Self {
+            s1_to_s6_verified,
+            explicit_user_grant,
+            transaction_ready: allow,
+            global_mutation_gate_enabled: allow,
+            dual_window_ax_executor_enabled: allow,
+            real_gui_input_injection_enabled: allow,
+            real_cross_process_mech_exec_enabled: allow,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +212,12 @@ mod tests {
         assert!(report.authority_boundary_verified);
         assert!(report.hmac_epoch_verified);
         assert!(report.all_high_risk_gates_closed());
+
+        // Default authorization is fail-closed; explicit grant requires both S1-S6 + user grant
+        let denied = ExplicitExecutionAuthorization::grant_if_audited(true, false);
+        assert!(!denied.transaction_ready);
+        let granted = ExplicitExecutionAuthorization::grant_if_audited(true, true);
+        assert!(granted.transaction_ready);
+        assert!(granted.global_mutation_gate_enabled);
     }
 }

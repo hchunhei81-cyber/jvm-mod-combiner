@@ -51,7 +51,7 @@ pub struct MechExecAuditEntry {
 pub struct MechExecGate {
     pub real_cross_process_mech_exec_enabled: bool,
     pub client_watermarks: BTreeMap<String, u64>,
-    pub tx_records: BTreeMap<u64, String>,
+    pub tx_records: BTreeMap<(String, u64), String>,
     pub audit_log: Vec<MechExecAuditEntry>,
 }
 
@@ -85,7 +85,7 @@ impl MechExecGate {
             || req.assembly_nonce != target.assembly_nonce
         {
             MechExecDecision::RejectedStaleEpochOrVersion
-        } else if let Some(prev_tx) = self.tx_records.get(&req.client_seq) {
+        } else if let Some(prev_tx) = self.tx_records.get(&(req.client_id.clone(), req.client_seq)) {
             if prev_tx != &req.tx_id {
                 MechExecDecision::RejectedTxIdConflict
             } else {
@@ -97,7 +97,7 @@ impl MechExecGate {
                 MechExecDecision::RejectedDuplicateOrStaleSeq
             } else {
                 self.client_watermarks.insert(req.client_id.clone(), req.client_seq);
-                self.tx_records.insert(req.client_seq, req.tx_id.clone());
+                self.tx_records.insert((req.client_id.clone(), req.client_seq), req.tx_id.clone());
                 if simulate_prepare_crash {
                     MechExecDecision::IndeterminateQueryRequired
                 } else {

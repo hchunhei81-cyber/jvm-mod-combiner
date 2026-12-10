@@ -663,7 +663,13 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
 
         let authoritative = matches!(
             kind,
-            "player_move" | "entity_spawn" | "entity_update" | "entity_remove"
+            "player_move"
+                | "entity_spawn"
+                | "entity_update"
+                | "entity_remove"
+                | "mechanical_state"
+                | "mechanical_snapshot"
+                | "mechanical_operation_result"
         );
 
         if authoritative && role != "fabric" {

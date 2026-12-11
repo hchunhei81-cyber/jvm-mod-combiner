@@ -112,6 +112,7 @@ deno.lock
 package-lock.json.bak
 yarn.lock.bak
 pnpm-lock.yaml.bak
+docs/dist/
 
 # --- Visual Studio Code workspace settings ---
 # Keep local VS Code workspace settings out of version control.

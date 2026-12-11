@@ -287,11 +287,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const themeToggle = document.getElementById("themeToggle");
   function setTheme(theme) {
-    document.body.classList.toggle("light", theme === "light");
-    themeToggle.textContent = theme === "light" ? "DARK" : "LIGHT";
+    const isLight = theme === "light";
+    document.body.classList.toggle("light", isLight);
+    themeToggle.textContent = isLight ? "DARK" : "LIGHT";
     localStorage.setItem("jvm-combiner-theme", theme);
+    window.dispatchEvent(new CustomEvent("jmc:theme", { detail: { light: isLight } }));
   }
-  setTheme(localStorage.getItem("jvm-combiner-theme") || "light");
+  setTheme(localStorage.getItem("jvm-combiner-theme") || "dark");
   themeToggle.addEventListener("click", () =>
     setTheme(document.body.classList.contains("light") ? "dark" : "light"),
   );
@@ -361,6 +363,7 @@ document.addEventListener("DOMContentLoaded", () => {
     button.addEventListener("click", () => {
       selectedNode = button.dataset.node;
       renderSelectedNode();
+      window.dispatchEvent(new CustomEvent("jmc:arch-node", { detail: { node: selectedNode } }));
     }),
   );
   renderSelectedNode();
@@ -383,6 +386,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function updateReplayHint() {
     const d = getDict();
     replayHint.textContent = replayState === "playing" ? d.playing : replayState === "paused" ? d.paused : replayState === "finished" ? d.finished : d.waiting;
+    window.dispatchEvent(new CustomEvent("jmc:replay-state", { detail: { state: replayState } }));
   }
   function stopReplayTimer() {
     if (replayTimer) { clearTimeout(replayTimer); replayTimer = null; }
@@ -452,32 +456,13 @@ document.addEventListener("DOMContentLoaded", () => {
     ["[Next] Enforce receiver-only player-state authority", "warn"],
   ];
   const terminal = document.getElementById("terminal");
-  terminalLines.forEach(([line, cls]) => {
-    const span = document.createElement("span");
-    if (cls) span.className = cls;
-    span.textContent = line + "\n";
-    terminal.appendChild(span);
-  });
-
-  if ("IntersectionObserver" in window && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    const observer = new IntersectionObserver((entries) =>
-      entries.forEach((entry) => {
-        if (entry.isIntersecting) {
-          entry.target.classList.add("visible");
-          observer.unobserve(entry.target);
-        }
-      }),
-      { threshold: 0.12 },
-    );
-    document.querySelectorAll(".feature-card,.flow-step,.roadmap-item,.stack-grid div,.section-heading").forEach((el) => {
-      el.style.opacity = "0";
-      el.style.transform = "translateY(18px)";
-      el.style.transition = "opacity .6s ease,transform .6s ease";
-      observer.observe(el);
+  if (terminal) {
+    terminalLines.forEach(([line, cls]) => {
+      const span = document.createElement("span");
+      if (cls) span.className = cls;
+      span.textContent = line + "\n";
+      terminal.appendChild(span);
     });
-    const style = document.createElement("style");
-    style.textContent = ".visible{opacity:1!important;transform:translateY(0)!important}";
-    document.head.appendChild(style);
   }
 
   function initWaitlist() {

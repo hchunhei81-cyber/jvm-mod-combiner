@@ -548,9 +548,10 @@
     document.body.classList.toggle("light", light);
     themeToggle.textContent = light ? common[languageSelect.value].dark : common[languageSelect.value].light;
     localStorage.setItem("jvm-combiner-theme", light ? "light" : "dark");
+    window.dispatchEvent(new CustomEvent("jmc:theme", { detail: { light } }));
   }
 
-  setTheme(localStorage.getItem("jvm-combiner-theme") || "light");
+  setTheme(localStorage.getItem("jvm-combiner-theme") || "dark");
   themeToggle.addEventListener("click", () => {
     setTheme(document.body.classList.contains("light") ? "dark" : "light");
   });

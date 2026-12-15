@@ -118,13 +118,29 @@ docs/dist/
 # Keep local VS Code workspace settings out of version control.
 .vscode/
 
-# --- Unknown or unclassified files ---
-# These files are not classified into any of the above categories.
-moocw7okywmj9be/
-polyglot.*
-jvm-mod-combiner-bundle.tar.gz
-jvm-mod-combiner-bundle.zip
+# --- Ai generated files ---
+# Keep AI-generated files out of version control.
 docs/AGENTS.md
 docs/GEMINI.md
 .hallmark/salt
 CLAUDE.md
+
+# --- tar.gz and zip files ---
+# These are compressed archives that can be recreated from source files.
+jvm-mod-combiner-bundle.tar.gz
+jvm-mod-combiner-bundle.zip
+
+# --- Fun files ---
+# These files are fun and not needed for the project.
+polyglot.*
+idk_why_but_why_this_is_here/
+ai_sucks/
+so_much_bugs/
+rip_my_disk/
+i_ran_out_of_tokens_:(/
+
+
+# --- Unknown or unclassified files ---
+# These files are not classified into any of the above categories.
+moocw7okywmj9be/
+

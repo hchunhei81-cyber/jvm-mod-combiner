@@ -20,7 +20,7 @@
           "name": "JVM Mod Combiner",
           "url": "https://github.com/hchunhei81-cyber/jvm-mod-combiner"
         },
-        "datePublished": "2026-12-06"
+        "datePublished": "2026-12-15"
       }
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -226,7 +226,7 @@
 
         <section class="doc-group" aria-labelledby="latest-title">
           <span class="doc-status open" data-i18n="latestStatus"
-            >LATEST UPDATE · 2026-12-06</span
+            >LATEST UPDATE · 2026-12-15</span
           >
           <h3 id="latest-title" data-i18n="latestTitle">
             Journaled placement recovery and bounded window control
@@ -242,27 +242,29 @@
           <div class="doc-callout">
             <strong data-i18n="branchLabel">Implementation snapshot:</strong>
             <span data-i18n="branchText">
-              Source work includes kernel PID/audit-token checks, live-child
-              association, read-only display/layout inspection,
-              deadline-aware Control/AX dry-run, diagnostic snapshots, and
-              bounded logs. Placement apply revalidates source identity and
-              content, persists transaction state, supports tested recovery
-              from interrupted publication, and rolls back only exact
-              published inodes. DataBus registration names remain
-              self-asserted.
+              Current source includes a private macOS UDS DataBus with
+              parent-authorized roles, kernel peer credentials, and
+              process-instance checks. Agent HELLO v2 reports session,
+              authority, and JAR identity; NeoForge generation manifests are
+              verified. Targeted DataBus (10), generation/Agent consistency
+              (5), and packaged-Agent HELLO integration (1) tests pass, and
+              current Java sources compile. The packaged Agent has not been
+              rebuilt from current sources and live Fusion/Minecraft behavior
+              remains unverified. Window control stays read-only and the
+              mutation gate remains closed.
             </span>
           </div>
           <div class="doc-callout">
             <strong data-i18n="verifyLabel">Verification status:</strong>
             <span data-i18n="verifyText">
-              cargo test: 384 Rust tests passed, 2 ignored; all 9
-              placement-manifest CLI integration tests passed. Journal
-              recovery and partial-publication cases have source-level test
-              coverage. Java bridge harnesses cover registration, reconnect,
-              rejection, and malformed responses. The complete placement
-              operator workflow and real-directory recovery, live Fusion IPC,
-              Minecraft window discovery, AX permission behavior, and window
-              mutation remain unverified. The mutation gate remains closed.
+              Targeted verification passed: 10 DataBus tests, 5
+              generation/Agent consistency tests, and 1 packaged-Agent HELLO
+              integration test; java_agent sources compile with javac
+              --release 21. These checks do not replace a live Fusion/Minecraft
+              run. Dual-loader delivery, authorization revocation, reconnect,
+              current Agent packaging, window discovery, AX permissions, and
+              window mutation remain unverified; the mutation gate stays
+              closed.
             </span>
           </div>
         </section>
@@ -295,7 +297,8 @@
             <li>
               <input type="checkbox" checked disabled />
               <span data-i18n="done3"
-                >Rust TCP DataBus registration and JSON routing</span
+                >Historical TCP routing prototype; current Fusion DataBus
+                uses private macOS UDS</span
               >
             </li>
             <li>
@@ -336,8 +339,9 @@
           >
           <h3 id="work-title" data-i18n="workTitle">Committed implementation requiring validation</h3>
           <p data-i18n="workIntro">
-            The Java hostile-mob receiver and ACK/retry source is in main, but
-            the packaged Agent and live Minecraft behavior still need verification.
+            Current Java source includes entity receive/ACK/retry and Agent
+            HELLO v2, but the packaged Agent and live Minecraft behavior still
+            need verification.
           </p>
           <ul class="doc-checks">
             <li>
@@ -359,9 +363,9 @@
             <li>
               <input type="checkbox" checked disabled />
               <span data-i18n="work3"
-                >The Rust policy rejects non-Fabric player/monster state by
-                registered name; names remain self-asserted, not authenticated
-                process identities.</span
+                >Current Fusion source uses parent-authorized UDS roles,
+                kernel peer credentials, and process-instance checks; targeted
+                tests pass, but live behavior remains unverified.</span
               >
             </li>
           </ul>
@@ -376,8 +380,8 @@
             <li>
               <input type="checkbox" disabled />
               <span data-i18n="next1"
-                >Rebuild/package the Java Agent from current source and confirm
-                the JAR contains the latest code.</span
+                >Rebuild target/combiner-agent.jar from java_agent/ and verify
+                it against the current source identity.</span
               >
             </li>
             <li>
@@ -397,15 +401,17 @@
             <li>
               <input type="checkbox" disabled />
               <span data-i18n="next4"
-                >Design and publish reliable monster_remove events; absence
-                from the sampled render list is not proof of despawn.</span
+                >Replace the preliminary monster_remove signal with
+                authoritative despawn semantics; sampling-range/cap absence is
+                not proof of despawn.</span
               >
             </li>
             <li>
               <input type="checkbox" disabled />
               <span data-i18n="next5"
-                >Validate or otherwise constrain DataBus registration
-                names.</span
+                >Live-test parent-authorized UDS role binding/revocation,
+                rejection without forwarding, normal delivery, and connection
+                continuity.</span
               >
             </li>
             <li>
@@ -452,10 +458,10 @@
             >Proposed architecture (solve.md)</a
           >
           <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/src/main.rs" data-i18n="rustLink">Rust DataBus source</a>
-          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/bus_test/BusAgent.java" data-i18n="agentLink"
+          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/java_agent/CombinerBusAgent.java" data-i18n="agentLink"
             >Java Agent source</a
           >
-          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/bus_test/MonsterSync.java" data-i18n="mobLink"
+          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/java_agent/CombinerBusAgent.java" data-i18n="mobLink"
             >MonsterSync source</a
           >
         </div>

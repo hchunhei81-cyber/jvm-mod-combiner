@@ -20,7 +20,7 @@
           "name": "JVM Mod Combiner",
           "url": "https://github.com/hchunhei81-cyber/jvm-mod-combiner"
         },
-        "datePublished": "2026-12-06"
+        "datePublished": "2026-12-15"
       }
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -118,16 +118,17 @@
             <span class="doc-status done" data-i18n="p3Status">Verified prototype</span>
             <h3 data-i18n="p3Title">DataBus startup and basic routing</h3>
             <p data-i18n="p3Text">
-              The Rust TCP DataBus registers named clients and routes JSON
-              messages. Binding the listener synchronously before starting
-              the accept thread resolved the observed startup race.
+              The early Rust TCP prototype registered named clients and routed
+              JSON messages. Current Fusion source instead uses a private
+              macOS UDS; synchronous binding resolved the old TCP prototype's
+              startup race.
             </p>
             <p data-i18n="p3Limit">
-              <strong>Limit:</strong> Basic routing does not yet enforce a
-              fully versioned, validated protocol. The Rust source now rejects
-              protected player and monster state types from non-Fabric
-              registrations, but runtime tests remain open. Registration
-              names are self-asserted and are not authenticated identities.
+              <strong>Limit:</strong> Current Fusion UDS peers are associated
+              with parent-authorized roles and process-instance credentials.
+              Targeted rejection tests pass, but live delivery and revocation
+              remain unverified; this is not yet a complete end-to-end
+              protocol.
             </p>
           </article>
 
@@ -136,16 +137,16 @@
             <h3 data-i18n="p4Title">One-way state policy and trusted identity</h3>
             <p data-i18n="p4Text">
               Fabric is the sole publisher for protected player/monster state
-              types. Rust checks the connection's registered name and returns
-              <code>state_authority_violation</code> without routing the
-              rejected message or closing the connection.
+              types. Current Fusion source authorizes UDS peers using
+              parent-provided role/PID data and kernel credentials, and
+              returns <code>state_authority_violation</code> for unauthorized
+              state before routing.
             </p>
             <p data-i18n="p4Remaining">
-              <strong>Remaining:</strong> Runtime-test the behavior and
-              constrain registration. The first message's registration name
-              is client-supplied, so it is a routing label—not authenticated
-              proof of which process connected. Rebuild/package the Java Agent
-              from <code>bus_test/</code>.
+              <strong>Remaining:</strong> Rebuild/package the Java Agent from
+              <code>java_agent/</code> and live-test role binding/revocation,
+              rejection without forwarding, normal delivery, and connection
+              continuity.
             </p>
           </article>
 
@@ -153,17 +154,17 @@
             <span class="doc-status open" data-i18n="p5Status">Early source prototype</span>
             <h3 data-i18n="p5Title">Hostile-mob synchronization</h3>
             <p data-i18n="p5Text">
-              <code>bus_test/MonsterSync.java</code> samples visible, living
-              hostile Fabric mobs by UUID on the game thread and emits
-              <code>monster_spawn</code> and changed-state
-              <code>monster_update</code> messages. Committed Java sources add
-              a NeoForge receiver and ACK/retry path.
+              <code>java_agent/CombinerBusAgent.java</code> samples living
+              Fabric entities within bounded range/count limits and sends
+              spawn/update messages. NeoForge source applies mirrors and sends
+              sequence ACKs; Fabric retries unacknowledged updates.
             </p>
             <p data-i18n="p5Incomplete">
-              <strong>Incomplete:</strong> Missing-from-render iteration is not
-              treated as removal; <code>monster_remove</code> is not published.
-              The Java sources need to be rebuilt into the packaged Agent and
-              runtime-tested with Minecraft.
+              <strong>Incomplete:</strong> The preliminary
+              <code>monster_remove</code> path treats disappearance from a
+              bounded sample as removal, so range/cap limits can be mistaken
+              for despawn. The current Agent JAR and live clients have not
+              been verified.
             </p>
           </article>
 
@@ -277,8 +278,8 @@
           <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/problems.md" data-i18n="historyLink">Detailed issue history (problems.md)</a>
           <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/solve.md" data-i18n="architectureLink">Proposed architecture (solve.md)</a>
           <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/src/main.rs">Rust DataBus source</a>
-          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/bus_test/BusAgent.java">Java Agent source</a>
-          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/bus_test/MonsterSync.java">MonsterSync source</a>
+          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/java_agent/CombinerBusAgent.java">Java Agent source</a>
+          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/java_agent/CombinerBusAgent.java">CombinerBusAgent source</a>
           <a href="todo.html" data-i18n="todoLink">See current TODO priorities →</a>
         </div>
       </section>

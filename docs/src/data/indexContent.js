@@ -45,10 +45,10 @@ export const COPY = {
       },
       {
         index: "03",
-        status: "已验证",
-        title: "本地 TCP DataBus",
-        desc: "注册 Fabric 与 NeoForge 客户端，并在本机路由 JSON 消息。",
-        code: "127.0.0.1 / JSON",
+        status: "源码已实现 · 定向测试通过",
+        title: "本地 UDS DataBus",
+        desc: "Fusion 通过父进程授权和内核对端身份，在私有 Unix 域套接字上路由消息。",
+        code: "macOS UDS / JSON",
       },
       {
         index: "04",
@@ -88,15 +88,15 @@ export const COPY = {
       },
       {
         index: "04",
-        title: "Rust TCP DataBus",
-        desc: "Rust 源码按注册连接名限制玩家及怪物状态消息仅由 Fabric 发布；注册名仍由客户端自报，且拒绝行为待运行时验证。",
-        status: "基础路由已验证",
+        title: "Rust UDS DataBus",
+        desc: "当前 Fusion 源码使用父进程授权角色和内核对端凭证识别进程；定向测试通过，真实 Fusion 运行验证待完成。",
+        status: "定向测试通过",
         search: "tcp bus network communication 网络",
       },
       {
         index: "05",
         title: "双端实体镜像",
-        desc: "Fabric 到 NeoForge 的 RemotePlayer 镜像已完成概念验证。已提交源码包含 NeoForge 怪物接收与 ACK/重试流程，但仍需打包和运行时测试；怪物移除尚未实现。",
+        desc: "Fabric 到 NeoForge 的 RemotePlayer 镜像已完成概念验证。实体接收与 ACK/重试源码已实现；monster_remove 仍可能把采样范围/数量上限误判为 despawn。",
         status: "概念验证完成",
         search: "neoforge remote player mirror entity sync lifecycle 镜像 同步",
       },
@@ -146,10 +146,10 @@ export const COPY = {
       {
         id: "bus",
         index: "04",
-        title: "TCP Bus",
-        sub: "127.0.0.1:25565",
-        detail: "本地 Rust TCP 消息总线，负责客户端注册、JSON 路由与受保护状态发布者校验。",
-        tags: ["TCP", "JSON", "127.0.0.1"],
+        title: "UDS Bus",
+        sub: "Private macOS socket",
+        detail: "当前 Fusion 使用私有 macOS UDS、父进程授权角色和内核对端凭证；早期 TCP 是历史原型。",
+        tags: ["UDS", "JSON", "macOS"],
       },
       {
         id: "mirror",
@@ -203,14 +203,14 @@ export const COPY = {
       {
         phase: "03",
         title: "DataBus 与玩家镜像概念验证",
-        desc: "验证 Rust TCP 消息路由、Fabric 玩家状态发布和 NeoForge RemotePlayer 镜像。",
+        desc: "验证早期 Rust TCP 路由、Fabric 玩家状态发布和 NeoForge RemotePlayer 镜像。",
         status: "已完成",
       },
       {
         phase: "04",
         title: "单向状态策略运行时验证",
-        desc: "Rust 源码已有玩家/怪物状态发送方策略；重打包 Agent、约束自报注册名，并运行时验证拒绝不转发且连接不断开。",
-        status: "源码已实现",
+        desc: "当前源码实现私有 UDS、父进程授权身份和 Agent HELLO v2；重建 Agent，并在真实 Fusion 中验证授权、拒绝及正常传输。",
+        status: "定向测试通过 · 真实运行待验证",
         active: true,
       },
       {
@@ -227,7 +227,7 @@ export const COPY = {
       { name: "Fabric Loader", role: "0.19.5" },
       { name: "Sponge Mixin", role: "0.8.7" },
       { name: "Minecraft", role: "1.21.4" },
-      { name: "TCP", role: "Local transport" },
+      { name: "UDS", role: "Current Fusion transport" },
     ],
     startTitle: "从本地环境开始",
     startDesc: "以下命令以项目根目录为起点，请根据实际仓库地址和本地环境调整。",
@@ -264,7 +264,7 @@ export const COPY = {
       { value: "2 JVM", label: "Isolated processes" },
     ],
     flowTitle: "Prototype verification flow",
-    flowDesc: "From Rust launching isolated JVMs to routing one-way player state over a local TCP DataBus.",
+    flowDesc: "From Rust launching isolated JVMs to routing one-way player state over the current local UDS DataBus.",
     flowFootnote: "Verified local prototype flow. Does not imply general mod or server compatibility.",
     flowSteps: [
       {
@@ -283,10 +283,10 @@ export const COPY = {
       },
       {
         index: "03",
-        status: "Verified",
-        title: "Local TCP DataBus",
-        desc: "Registers Fabric and NeoForge clients and routes local JSON state messages.",
-        code: "127.0.0.1 / JSON",
+        status: "Source implemented · targeted tests pass",
+        title: "Local UDS DataBus",
+        desc: "Fusion routes messages over a private Unix socket with parent-authorized roles and kernel peer identity.",
+        code: "macOS UDS / JSON",
       },
       {
         index: "04",
@@ -326,9 +326,9 @@ export const COPY = {
       },
       {
         index: "04",
-        title: "Rust TCP DataBus",
-        desc: "Restricts player and monster state publishing to Fabric by registration name; runtime rejection tests remain open.",
-        status: "Routing verified",
+        title: "Rust UDS DataBus",
+        desc: "Current Fusion source uses parent-authorized roles and kernel peer credentials; targeted tests pass, but live validation is pending.",
+        status: "Targeted tests pass",
         search: "tcp bus network communication",
       },
       {
@@ -384,10 +384,10 @@ export const COPY = {
       {
         id: "bus",
         index: "04",
-        title: "TCP Bus",
-        sub: "127.0.0.1:25565",
-        detail: "Local Rust TCP router handling client registration, JSON forwarding, and publisher authority checks.",
-        tags: ["TCP", "JSON", "127.0.0.1"],
+        title: "UDS Bus",
+        sub: "Private macOS socket",
+        detail: "Current Fusion uses a private macOS UDS, parent-authorized roles, and kernel peer credentials. TCP is historical.",
+        tags: ["UDS", "JSON", "macOS"],
       },
       {
         id: "mirror",
@@ -441,14 +441,14 @@ export const COPY = {
       {
         phase: "03",
         title: "DataBus and player mirror PoC",
-        desc: "Verified Rust TCP routing, Fabric state publishing, and NeoForge RemotePlayer mirroring.",
+        desc: "Verified early Rust TCP routing, Fabric state publishing, and NeoForge RemotePlayer mirroring.",
         status: "Completed",
       },
       {
         phase: "04",
         title: "One-way state authority runtime tests",
-        desc: "Package updated Agent, constrain self-asserted registration names, and runtime-test unauthorized rejection.",
-        status: "In source",
+        desc: "Rebuild the Agent and validate current UDS authorization, rejection, and normal delivery in live Fusion.",
+        status: "Targeted tests pass · live validation pending",
         active: true,
       },
       {
@@ -465,7 +465,7 @@ export const COPY = {
       { name: "Fabric Loader", role: "0.19.5" },
       { name: "Sponge Mixin", role: "0.8.7" },
       { name: "Minecraft", role: "1.21.4" },
-      { name: "TCP", role: "Local transport" },
+      { name: "UDS", role: "Current Fusion transport" },
     ],
     startTitle: "Start locally",
     startDesc: "Run these commands from the repository root, adjusting paths for your local setup.",

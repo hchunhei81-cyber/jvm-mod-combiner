@@ -20,7 +20,7 @@
           "name": "JVM Mod Combiner",
           "url": "https://github.com/hchunhei81-cyber/jvm-mod-combiner"
         },
-        "datePublished": "2026-12-06"
+        "datePublished": "2026-12-15"
       }
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -73,7 +73,7 @@
         </div>
 
         <div class="doc-callout">
-          <strong data-i18n="statusLabel">Current status:</strong> <span data-i18n="statusText">Fusion directly owns the NeoForge Java child, and a read-only Control UDS dry-run carries its server deadline through AX inspection. Live Minecraft window validation is pending; the mutation gate remains closed. Next: package the Java Agent and runtime-test sender authorization and reconnect behavior.</span>
+          <strong data-i18n="statusLabel">Current status:</strong> <span data-i18n="statusText">          Current Fusion source uses a private macOS UDS with parent-authorized roles and kernel peer checks; targeted tests pass, but live Fusion/Minecraft behavior remains unverified. Agent HELLO v2 and NeoForge generation/JAR hash checks are implemented. Rebuild the Agent from java_agent/ and runtime-test delivery and reconnection. Window mutation remains gated off.</span>
         </div>
 
         <section class="doc-group" aria-labelledby="done-title">
@@ -85,7 +85,7 @@
             <li><input type="checkbox" checked disabled /><span data-i18n="done2">Fabric 1.21.4 and NeoForge 1.21.1 tested in isolated JVMs</span></li>
             <li><input type="checkbox" checked disabled /><span data-i18n="done3">Forge 1.21.4 experimental early-loading startup</span></li>
             <li><input type="checkbox" checked disabled /><span data-i18n="done4">Java Agent initialization and runtime class observation</span></li>
-            <li><input type="checkbox" checked disabled /><span data-i18n="done5">TCP DataBus registration and JSON routing</span></li>
+            <li><input type="checkbox" checked disabled /><span data-i18n="done5">Historical TCP routing prototype; current Fusion DataBus uses private macOS UDS</span></li>
             <li><input type="checkbox" checked disabled /><span data-i18n="done6">Fabric player-state publishing and NeoForge RemotePlayer mirror proof of concept</span></li>
             <li><input type="checkbox" checked disabled /><span data-i18n="done7">Initial timeout cleanup and mirror recreation runtime verification</span></li>
           </ul>
@@ -96,15 +96,15 @@
           <h3 id="next-title" data-i18n="authorityTitle">Validate one-way state authority</h3>
           <p data-i18n="authorityIntro">
             Fabric remains the sole authoritative publisher for player and
-            monster state. The DataBus checks the name attached during client
-            registration, rejects protected types from other names, and keeps
-            the connection open. Registration names are currently self-asserted,
-            not authenticated.
+            monster state. Current Fusion source binds UDS peers to
+            parent-authorized roles, kernel credentials, and process-instance
+            identity. Targeted rejection tests pass; live authorization and
+            connection continuity remain unverified.
           </p>
           <ul class="doc-checks">
             <li><input type="checkbox" checked disabled /><span data-i18n="authority1">Rust source rejects non-Fabric player_move and monster-state messages</span></li>
-            <li><input type="checkbox" disabled /><span data-i18n="authority2">Validate allowed registration names and address client impersonation</span></li>
-            <li><input type="checkbox" disabled /><span data-i18n="authority3">Rebuild/package Java Agent sources from bus_test/</span></li>
+            <li><input type="checkbox" disabled /><span data-i18n="authority2">Live-test parent-authorized UDS role binding and revocation</span></li>
+            <li><input type="checkbox" disabled /><span data-i18n="authority3">Rebuild/package Java Agent sources from java_agent/</span></li>
             <li><input type="checkbox" disabled /><span data-i18n="authority4">Runtime-test rejection, no forwarding, and sender connection continuity</span></li>
             <li><input type="checkbox" disabled /><span data-i18n="authority5">Verify Fabric delivery using the packaged Agent</span></li>
             <li><input type="checkbox" disabled /><span data-i18n="authority6">Test reconnect and fresh authoritative state transmission</span></li>
@@ -113,17 +113,16 @@
 
         <section class="doc-group" aria-labelledby="mob-title">
           <span class="doc-status open" data-i18n="mobStatus">Early source prototype</span>
-          <h3 id="mob-title" data-i18n="mobTitle">Complete hostile-mob synchronization</h3>
+          <h3 id="mob-title" data-i18n="mobTitle">Validate entity synchronization and removal</h3>
           <p data-i18n="mobIntro">
-            <code>bus_test/MonsterSync.java</code> samples hostile Fabric mobs
-            on the game thread at up to 5 Hz and emits initial/change messages.
-            The committed Java source also includes a NeoForge receiver and
-            ACK/retry path; rebuild the packaged Agent and runtime-test it with
-            Minecraft before treating mob mirroring as verified.
+            <code>CombinerBusAgent.java</code> samples living entities within
+            bounded range/count limits. NeoForge source applies mirrors and
+            ACKs; Fabric retries unacknowledged updates. The preliminary
+            monster_remove signal can confuse sampling limits with despawn.
           </p>
           <ul class="doc-checks">
-            <li><input type="checkbox" checked disabled /><span data-i18n="mob1">Fabric-side mob discovery and state sampling by UUID</span></li>
-            <li><input type="checkbox" disabled /><span data-i18n="mob2">Detect and publish mob removals</span></li>
+            <li><input type="checkbox" checked disabled /><span data-i18n="mob1">Fabric-side entity discovery and state sampling by UUID</span></li>
+            <li><input type="checkbox" disabled /><span data-i18n="mob2">Replace sample-disappearance with authoritative despawn semantics</span></li>
             <li><input type="checkbox" checked disabled /><span data-i18n="mob3">NeoForge spawn/update parsing and mirror application (source implemented)</span></li>
             <li><input type="checkbox" checked disabled /><span data-i18n="mob4">Sequence-based monster ACK/retry path (source implemented)</span></li>
             <li><input type="checkbox" disabled /><span data-i18n="mob5">Runtime-test mirror lifecycle, world transitions, ACK/retries, and reconnects</span></li>
@@ -207,8 +206,8 @@
         <div class="doc-sources">
           <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/TODO.md" data-i18n="roadmapLink">Full development roadmap (TODO.md)</a>
           <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/src/main.rs" data-i18n="rustLink">Rust DataBus source</a>
-          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/bus_test/BusAgent.java" data-i18n="agentLink">Java Agent source</a>
-          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/bus_test/MonsterSync.java" data-i18n="mobLink">MonsterSync source</a>
+          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/java_agent/CombinerBusAgent.java" data-i18n="agentLink">Java Agent source</a>
+          <a href="https://github.com/hchunhei81-cyber/jvm-mod-combiner/blob/main/java_agent/CombinerBusAgent.java" data-i18n="mobLink">CombinerBusAgent source</a>
           <a href="problems.html" data-i18n="problemsLink">Problems &amp; solutions →</a>
         </div>
       </section>

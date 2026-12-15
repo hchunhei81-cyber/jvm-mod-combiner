@@ -18,10 +18,11 @@ that does not mean the corresponding user-facing feature is complete:
   public mutation gate is closed because a real partial change was not
   successfully rolled back. Do not retry setters until identity and recovery
   are independently reviewed and validated.
-- **There are two identity systems.** The Window Manager validates a local
-  Java Bridge peer using kernel process credentials and supervision state.
-  The TCP DataBus still accepts a client-supplied registration name; do not
-  treat the Window Manager checks as DataBus authentication.
+- **Fusion DataBus identity is distinct from historical TCP registration.**
+  The current uncommitted Fusion source uses a private macOS UDS, parent-
+  authorized roles, kernel peer credentials, and process-instance checks.
+  Earlier TCP prototypes used client-supplied names and were not authenticated.
+  Current source/tests do not yet establish successful live Fusion operation.
 - **Diagnostics are observational.** Fusion exposes process/window snapshots
   and bounded logs, and the terminal UI displays them. Runtime integration
   still needs testing; performance values are unavailable until actual
@@ -505,7 +506,9 @@ If a receiver does not support a particular state field, it should ignore that f
 
 ### 6.1 The Core Problem
 
-The current Rust DataBus is a TCP-based IPC prototype.
+The early Rust DataBus prototype used TCP. Current uncommitted Fusion source
+uses a private macOS Unix domain socket (UDS); the actual end-to-end behavior
+still requires live Fusion validation.
 
 TCP provides reliable, ordered byte-stream delivery within a connection, but it does not automatically provide application-level guarantees.
 
@@ -542,9 +545,11 @@ Java Agents.
 
 **2. Sender Identity and Message Authorization**
 
-The Rust DataBus must derive the sender identity from the registered TCP
-client connection. It must not trust a sender name supplied only inside
-the JSON payload.
+The DataBus must derive sender identity from trusted connection context, not
+from a sender name supplied in JSON. The current Fusion source associates
+UDS peers with parent-authorized roles and process-instance credentials.
+This mechanism has targeted source tests, but requires live integration
+validation before it can be treated as a runtime security boundary.
 
 Before routing a message, the DataBus should validate:
 
@@ -569,11 +574,11 @@ be observable through a structured error or diagnostic log.
 
 The current Rust source implements this policy for `player_move`,
 `monster_spawn`, `monster_update`, and `monster_remove`, returning a
-`state_authority_violation` response to non-Fabric registered names before
-routing. This is connection-scoped source filtering, not authenticated process
-identity: the client supplies its registration name. Validate or authenticate
-registration before relying on the name as a security boundary, and runtime-test
-rejection, no-forwarding, and connection continuity.
+`state_authority_violation` response and rejecting the message before routing.
+Current Fusion authorization uses parent-authorized role/PID data and kernel
+UDS peer credentials rather than trusting a client-supplied registration name.
+Targeted DataBus tests cover authorization and rejection; runtime-test
+no-forwarding, normal delivery, and connection continuity in a live Fusion run.
 
 **3. Message Classification**
 
@@ -624,13 +629,14 @@ authority when Fabric is unavailable.
 
 **6. Transport Evolution**
 
-Keep TCP for the current prototype.
+The current Fusion transport is a private macOS UDS. The earlier TCP router is
+a historical prototype; retain it only where that standalone mode requires it.
 
 Only consider shared-memory IPC, memory-mapped queues, or other lower-latency
-transports after profiling demonstrates that TCP is a meaningful bottleneck.
+transports after profiling demonstrates that the current transport is a
+meaningful bottleneck.
 
-The current TCP JSON implementation is an IPC prototype, not a zero-copy
-transport.
+The current JSON-over-UDS implementation is IPC, not zero-copy transport.
 
 ---
 
@@ -648,6 +654,8 @@ the protocol.
 - [x] Rust launches NeoForge independently.
 - [x] Rust launches both sandboxes concurrently.
 - [x] Rust DataBus accepts named registrations.
+- [x] Current Fusion source uses a private macOS UDS with parent-authorized
+      process roles and kernel peer checks.
 - [x] Fabric-to-NeoForge messages are routed.
 - [x] Fabric player coordinates are extracted through runtime reflection.
 - [x] NeoForge discovers its Minecraft instance.
@@ -659,30 +667,33 @@ the protocol.
       authoritative movement transmission in the edited Java source.
 - [x] Rust DataBus source rejects non-Fabric registered clients publishing
       `player_move` or monster state messages.
+- [x] Agent HELLO v2 reports protocol/session/authority and JAR identity;
+      NeoForge also reports generation and manifest hashes.
 - [x] Committed Java source parses NeoForge `monster_spawn` and
       `monster_update`, creates/updates mirrors, and clears mob mirrors on a
       detected world change.
 - [x] Committed Java source adds sequence-based monster ACK/retry.
-- [ ] Rebuild and package the Java Agent containing the receiver-only change.
-- [ ] Validate or authenticate registration names; current names are supplied
-      by the connecting client and are not authenticated process identities.
+- [ ] Rebuild and package the Java Agent from current `java_agent/` sources.
+- [ ] Live-test parent-authorized UDS role binding and revocation.
 - [ ] Runtime-test that unauthorized state messages are rejected, never
       routed, and do not disconnect the sending client.
 - [ ] Verify that Fabric `player_move` continues to reach NeoForge using the
       packaged Agent.
 - [ ] Runtime-test monster mirror creation/update, ACK/retry ordering, and
       world-change behavior using the packaged Agent.
-- [ ] Define and implement reliable monster removal publication.
+- [ ] Replace the preliminary `monster_remove` signal, based on sampled-set
+      disappearance, with authoritative despawn semantics; test end to end.
 - [ ] Verify reconnect and fresh-state recovery.
 - [ ] Verify that both clients remain responsive during synchronization.
 
-The Rust source now enforces the one-way state policy at the DataBus boundary.
-Committed Java Agent source extends the prototype with hostile-mob
-receive/mirroring and ACK/retry, but the packaged Agent and live behavior are
-not yet runtime-verified. The immediate task is to rebuild the Java Agent,
-constrain the self-asserted registration identity, and verify rejection and
-normal delivery at runtime. `monster_remove` is not implemented, so hostile-mob
-lifecycle synchronization remains incomplete.
+Current source implements parent-authorized UDS identity, Agent HELLO v2,
+generation/JAR hash checks, and one-way state enforcement. DataBus (10),
+generation/Agent consistency (5), and packaged-Agent HELLO integration (1)
+targeted tests pass; Java sources compile. The packaged Agent has not been
+rebuilt from current sources and no live Fusion/Minecraft session was tested.
+The initial `monster_remove` path treats disappearance from a bounded sample
+as removal, which can confuse range/cap limits with despawn; lifecycle
+synchronization is therefore not reliable yet.
 
 ### Phase 2 — Establish a Versioned Synchronization Protocol
 

@@ -83,7 +83,10 @@ Rust 负责：
 
 不同沙盒之间不应直接依赖对方的 Loader 内部对象，而应通过结构化数据交换游戏状态。
 
-目前使用 Rust 实现基于 TCP 的 DataBus。
+早期 DataBus 原型使用 TCP，JSON 路由已通过验证。当前 Fusion 工作区正将
+传输切换为 macOS Unix 域套接字（UDS），使用内核提供的对端身份和父进程
+授权的 role。新路径已通过源码与定向测试验证，但这些尚未提交的改动还没有
+在真实 Fusion/Minecraft 会话中运行。
 
 共享内存与真正的 Zero-copy 数据传输仍然属于未来目标，并未完成。
 
@@ -107,7 +110,9 @@ Rust 负责：
 - [x] 根据本地 Minecraft 安装信息动态组装依赖与 Classpath。
 - [x] 在当前测试配置下，通过 `fabric.gameJarPath` 让 Fabric 正确识别 Minecraft Game JAR。
 - [x] Fabric 1.21.4 与 NeoForge 1.21.1 可以在同一台机器上通过独立 JVM 进程同时运行。
-- [x] Rust TCP DataBus 已经实现。
+- [x] 已验证早期 Rust TCP DataBus 原型和 JSON 路由。
+- [ ] 当前 Fusion UDS DataBus 源码加入父进程 role 授权、内核对端身份、
+  有界消息和受保护状态发布方规则；真实 Fusion 验证仍待完成。
 - [x] Fabric 与 NeoForge Java Agent 可以使用不同身份向 DataBus 注册。
 - [x] 已经验证 `hello` / `ack` JSON 消息的跨沙盒路由。
 - [x] Rust 可以通过 JVM 启动参数注入 Java Agent。
@@ -123,18 +128,18 @@ Rust 负责：
 - [x] 已实现 macOS 只读屏幕窗口发现和可选的只读辅助功能 API 检查；该检查需要用户授予 macOS 辅助功能权限。
 - [x] Fusion 直接持有 NeoForge Java 子进程；只有当前监督轮次确认存活的子进程 PID 才能用于窗口注册关联。
 - [x] 只读 Control UDS dry-run 路径已实现，服务端执行 deadline 贯穿窗口发现与 AX inspection，并限制 AX 消息等待及目标标题几何读取。
-- [x] Window Manager 使用 macOS 内核提供的 PID 和 audit token 验证本地 Java Bridge 对端；Loader、role、protocol 和注册 PID 也会分别校验。这与 DataBus 的客户端自报身份是不同机制。
+- [x] Window Manager 使用 macOS 内核提供的 PID 和 audit token 验证本地 Java Bridge 对端；Loader、role、protocol 和注册 PID 也会分别校验。当前 Fusion DataBus 使用独立的父进程授权 UDS role 与内核对端凭证；只有历史 TCP 原型采用客户端自报名称。
 - [x] 已实现只读显示器发现、拓扑分析、窗口布局规划和 Control UDS dry-run；dry-run 会重新验证存活子进程/窗口关联，并将有界 deadline 贯穿窗口发现与 AX inspection。
 - [x] Fusion 通过本地 Unix socket 提供只读进程/窗口快照和有界日志；只读终端 UI 可查看进程、窗口、诊断和日志。
 - [x] Placement Manifest v2 定义确定性、带完整性保护的模组部署计划，并严格校验路径和来源。
 - [x] 部署实现可暂存并发布文件，部署前后会重新校验来源；补偿式回滚只删除实际发布的同一 inode。
-- [x] Rust 361 项单元测试和 9 项部署清单 CLI 集成测试全部通过；Java Window Bridge 测试覆盖 Fabric、Forge、NeoForge 的注册、重连、拒绝及格式错误响应。
+- 既有基线：361 项 Rust 单元测试和 9 项部署清单 CLI 集成测试通过。当前定向检查：10 项 DataBus 测试、5 项代次/Agent 一致性测试、1 项已打包 Agent HELLO 集成测试通过；Java 源码编译通过。真实 Fusion/Minecraft 行为仍待验证。
 
 ### 正在开发
 
 - [ ] 重新构建并打包仅接收端 Java Agent。
 - [ ] 运行时验证 Rust DataBus 的非 Fabric 状态消息拒绝逻辑及发送端连接保持。
-- [ ] 限制或认证客户端注册名；当前 DataBus 信任首条 `register` 消息中由客户端提供的名称。
+- [ ] 在真实运行中验证父进程授权 UDS role 绑定/撤销、拒绝且不转发、正常传输及连接保持。
 - [ ] 更完善的玩家身份和实体生命周期管理。
 - [ ] 增加协议版本、模式校验、序列号和过期状态拒绝。
 - [ ] 验证断开、重连和世界切换恢复。
@@ -152,7 +157,12 @@ deadline 检查可以阻止后续阶段，但无法取消已经执行中的 AX �
 窗口控制目前严格只读：`window-apply` 会在不修改窗口的情况下退出，
 旧的 `window-restore` 命令已停用。
 
-**当前源码说明：** Java 源码位于 [`bus_test/`](bus_test/)。已提交源码包含 Fabric 怪物采样、NeoForge 生成/更新镜像处理，以及基于序列号的 ACK/重试实现。这些改动仍需重新构建到 `bus_test/bus-agent.jar` 并在 Minecraft 中运行时验证；可靠的怪物移除尚未实现。
+**当前源码说明：** 当前 Java Agent 源码位于 [`java_agent/`](java_agent/)，打包脚本生成
+`target/combiner-agent.jar`。工作区源码加入 UDS 握手/重连、协议和 Agent 身份字段、
+session/authority epoch 标记、玩家状态合并、实体生成/更新与 ACK，以及尚待验证的
+`monster_remove` 草案。怪物采样受距离和数量限制，因此从采样集合中消失不能可靠地证明实体已死亡或卸载。
+Java 源码编译通过，现有已打包 Agent 的 HELLO 集成测试也通过；仍需从当前源码重建正式 JAR，
+并在 Minecraft 中验证完整运行流程。
 
 [`terminal-ui/`](terminal-ui/) 中的终端 UI 通过本地只读接口读取诊断快照和日志。
 性能页面目前只是占位内容，因为 Rust 内核和 JVM 尚未发布真实性能指标。
@@ -228,7 +238,8 @@ Fabric 1.21.4 与 NeoForge 1.21.1 在同一台机器上通过不同 JVM 进程�
 
 ### 4. DataBus 路由 — IPC 原型
 
-Rust 微内核接收两个沙盒的注册请求，并通过 TCP 路由层转发消息。
+Rust 微内核在早期原型中通过 TCP 路由层转发注册客户端消息。当前 Fusion 使用 macOS
+私有 UDS、父进程授权 role 和内核对端凭证；该路径仍需真实运行时验证。
 
 ![Cross-Sandbox IPC Routing](photos/image4.png)
 
@@ -254,7 +265,7 @@ Fabric 沙盒通过反射获取本地玩家的实时状态，包括坐标和旋�
 
 ### 7. Fabric → NeoForge 状态同步
 
-Fabric 通过 Rust TCP DataBus 发送玩家状态。
+Fabric 通过当前 Fusion UDS DataBus 发送玩家状态。
 
 NeoForge 成功接收并解析同步消息。
 
@@ -366,11 +377,8 @@ cargo run -- --mode fusion
 cargo run -- --mode bus-test
 ```
 
-启动独立 TCP 路由服务：
-
-```text
-127.0.0.1:25565
-```
+启动独立 UDS DataBus。目前需要 macOS 内核对端凭证支持，不会监听
+`127.0.0.1:25565`。
 
 ---
 
@@ -421,10 +429,12 @@ JVM Mod Combiner 探索不同的架构：
 
 ### Phase 2 — Sandbox Communication
 
-- [x] Rust TCP DataBus。
-- [x] 客户端身份注册。
+- [x] 历史 Rust TCP DataBus 原型及 JSON 路由。
+- [x] 早期 TCP 原型的具名客户端注册。
 - [x] JSON 消息路由。
 - [x] Java Agent 集成。
+- [x] 当前 Fusion 源码使用父进程授权 UDS role 和内核对端凭证。
+- [ ] 在真实会话中验证 role 撤销、发送端连接保持和消息路由。
 
 ### Phase 3 — Game-state Synchronization
 
@@ -432,17 +442,20 @@ JVM Mod Combiner 探索不同的架构：
 - [x] Fabric → NeoForge 消息传递。
 - [x] NeoForge 玩家发现。
 - [x] NeoForge 远程玩家注入原型。
-- [x] Rust 源码拒绝非 Fabric 注册客户端发布受保护的玩家和怪物状态消息。
-- [ ] 重新构建并打包仅接收端 Java Agent。
-- [ ] 运行时验证拒绝策略，并确认被拒绝的消息不会断开客户端。
-- [ ] 限制或认证由客户端自行声明的注册身份。
+- [x] 当前源码在路由前拒绝未授权的玩家和怪物状态消息。
+- [ ] 从 `java_agent/` 重建 `target/combiner-agent.jar`。
+- [ ] 在真实运行中验证 UDS role 授权/撤销、拒绝不转发和正常消息传输。
 - [ ] 验证 DataBus 断开和重连生命周期。
 - [ ] 改进实体身份、生命周期和过期状态处理。
 - [ ] 添加插值与同步质量控制。
-- [ ] 重新构建并运行时验证当前源码中的 NeoForge 怪物接收、镜像和 ACK/重试。
-- [ ] 实现并验证可靠的怪物移除事件。
+- [ ] 重新构建并运行时验证当前源码中的实体接收、镜像和 ACK/重试。
+- [ ] 用权威 despawn 语义替换基于采样集合消失的 `monster_remove` 草案。
 
-同步模型有意采用非对称设计：Fabric 发布权威玩家状态，NeoForge 接收状态并维护远程镜像。未来可以支持明确定义的反向请求、诊断和交互消息，但不得形成第二条权威 `player_move` 状态流。
+同步模型有意采用非对称设计：Fabric 发布权威玩家/实体状态，NeoForge 接收状态并维护远程镜像。
+当前工作区为消息增加 session 和 authority epoch 标记，并加入版本化 Agent HELLO，
+上报 Agent JAR 哈希及 NeoForge 代次/清单哈希。身份检查已有定向源码测试覆盖；
+完整 Fusion 启动、重连和真实 Minecraft 行为仍待验证。明确定义的反向请求、诊断或交互
+并不意味着 NeoForge 可以成为权威状态发布方。
 
 ### Phase 4 — Interoperability
 

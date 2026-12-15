@@ -6,7 +6,7 @@
 >
 > Some problems have been resolved, some have only been worked around, and others remain under investigation. Each section distinguishes verified results from unconfirmed explanations.
 
-**Project status:** Experimental prototype. Fabric, Forge, and NeoForge startup experiments have achieved significant milestones, but complete cross-loader interoperability is not yet implemented. Fusion directly owns the NeoForge Java child, authenticates the local Window Manager bridge peer, and exposes read-only process/window diagnostics and bounded logs. Control UDS dry-run is read-only; window mutation remains gated off, and live-window recovery is not verified.
+**Project status (2026-12-15):** Experimental prototype; general cross-loader interoperability is not implemented. Existing verified milestones include loader startup experiments, the original TCP routing prototype, and one-way player-mirror PoC. Current uncommitted Fusion source replaces that bus with a private macOS UDS authenticated against parent-authorized process identity, adds Agent HELLO v2 and NeoForge generation/manifest checks, and prepares immutable hash-verified mod generations. Targeted Rust tests and Java source compilation pass; the packaged JAR was not rebuilt from current source, and no live Fusion/Minecraft session was tested. Control UDS remains read-only; window mutation and live recovery remain unverified.
 
 ---
 
@@ -932,7 +932,9 @@ The `hello` / `ack` routing test succeeded.
 
 **Important distinction**
 
-The current implementation is TCP-based IPC.
+The earlier prototype and recorded `hello` / `ack` run used TCP. The current
+uncommitted Fusion worktree instead uses a private macOS Unix-domain socket;
+do not treat the historical TCP endpoint as the active transport.
 
 It is not a shared-memory bus and does not provide true zero-copy transfer semantics.
 
@@ -1009,41 +1011,60 @@ The Java Agent also synchronizes its writes around the shared `PrintWriter`.
 
 Connection replacement and shutdown behavior should continue to be tested under concurrent reconnect conditions.
 
-## 6.5 One-Way State Authorization and Registration Identity
+## 6.5 One-Way State Authorization and Process Identity
 
-<badge color="warning">Policy implemented in Rust source; runtime verification pending</badge>
+<badge color="warning">UDS authorization and source tests present; live Fusion validation pending</badge>
 
 **Requirement**
 
-Fabric is the sole publisher of authoritative `player_move` and monster-state messages. A NeoForge client must not publish these message types, and a rejected message must not be forwarded or disconnect the sender.
+Fabric is the sole publisher of authoritative player/entity state. A NeoForge
+peer must not publish protected state, and a rejected message must not be
+forwarded or disconnect the sender.
 
-**Current implementation**
+**Current worktree implementation**
 
-`start_data_bus()` in `src/main.rs` assigns a connection ID, requires registration as the first message, and derives the routed `from` value from the registered connection name rather than a message's payload. Before forwarding, it rejects non-`fabric` messages of type:
+The current Fusion DataBus is a Unix-domain socket with owner-only permissions,
+not the earlier TCP listener. Fusion authorizes a child role/PID before it
+connects. The server obtains the peer identity from macOS kernel credentials,
+checks the process start time against the parent authorization, binds one
+connection to that role, and revalidates the authorization before routing.
+Client-supplied `register` and `from` identity fields are rejected. Revoking an
+authorization removes its registration and closes its stream after queued
+messages are drained.
 
-```text
-player_move
-monster_spawn
-monster_update
-monster_remove
-```
+Protected state types from non-Fabric peers return
+`state_authority_violation` without being routed. The source also bounds peer
+count, message size, and output queues. Targeted tests cover authorized
+routing, forged identity fields, unauthorized peers, sender continuity,
+revocation, and writer barriers. These tests do not replace a live Fusion
+session test.
 
-The sender receives a `state_authority_violation` JSON response, and the handler continues reading that connection. This behavior is implemented in source; an end-to-end runtime test is still needed to verify rejection, no forwarding, and continued client connectivity.
+**Agent and mod-generation identity**
 
-**Important limitation**
+Agent HELLO v2 reports loader, PID, session, authority epoch, Agent version,
+build ID, protocol version, and Agent JAR SHA-256. NeoForge additionally reports
+its generation ID and manifest hash. Rust compares the reported identity with
+the authorized process, selected Agent JAR, and expected NeoForge generation.
+Tests cover HELLO parsing, loader mismatch rejection, dual-Agent consistency,
+and generation mismatch behavior. The current source was compiled, and an
+existing packaged Agent passed the HELLO integration test; that JAR was not
+rebuilt from the current source during this check.
 
-The DataBus binds to `127.0.0.1`, but registration names are currently self-asserted. The server does not authenticate the connecting process or restrict names to a fixed allowlist. Therefore, the registered name is a connection-scoped routing identity, not proof that the process is Fabric or NeoForge. A local client can claim a name, and a later registration can replace the active route for that name.
+**Remaining work**
 
-**Next steps**
-
-- Add validation for allowed registration names and decide how local client identity should be trusted.
-- Test unauthorized sends from a registered NeoForge client and assert that the connection remains usable.
-- Test that protected messages are never delivered to another peer.
-- Preserve only explicitly defined reverse-direction message types.
+- Rebuild `target/combiner-agent.jar` from `java_agent/` and verify the JAR contents.
+- Run Fusion with real Fabric/NeoForge children; test authorization, revocation,
+  reconnect, rejection/no-forwarding, and normal player-state delivery.
+- Validate the current UDS DataBus on supported macOS configurations; other
+  operating systems are not supported by this implementation yet.
+- Preserve only explicitly defined reverse-direction requests, diagnostics,
+  and acknowledgements; do not make NeoForge an authoritative state publisher.
 
 # 7. Java Agent and Runtime Instrumentation Problems
 
-Java sources currently reside in `bus_test/`; there is no `bus-agent/` source directory in the repository.
+The current Fusion Agent source is in `java_agent/`; the packaging script
+builds `target/combiner-agent.jar`. `bus_test/` contains earlier harnesses and
+prototype code.
 
 ## 7.1 Java Agent Injection and Class Transformation
 
@@ -1472,9 +1493,9 @@ The current prototype does not need two authoritative player-state publishers.
 ### Current implementation status
 - The NeoForge Agent monitor currently consumes `player_move` and does not sample/publish its local player state.
 - NeoForge is intended to operate as a receiver-only client.
-- The Rust DataBus source now rejects non-Fabric registered clients attempting to publish `player_move` or monster state messages.
-- This source-level rejection has not yet been documented as runtime-tested; verify that rejected sends are not routed and do not close the client connection.
-- Registration names remain self-asserted; the one-way policy trusts the first `register` message and is not process authentication.
+- Current Fusion source uses a private macOS UDS and parent-authorized process roles, checked against kernel peer credentials and process-instance identity.
+- The Rust source rejects protected state from unauthorized peers before routing and returns `state_authority_violation`; targeted tests pass, but live Fusion delivery, revocation, and connection continuity remain unverified.
+- Earlier TCP registration names were client-supplied and unauthenticated; do not describe that historical mechanism as current Fusion identity.
 
 ### Current architecture policy
 
@@ -1486,30 +1507,40 @@ Future reverse-direction messages may include explicitly defined interaction req
 
 **Remaining work**
 
-- Rebuild and package the current Java Agent source from `bus_test/`.
+- Rebuild and package the current Java Agent source from `java_agent/`.
 - Verify that NeoForge no longer publishes local-player movement state.
-- Runtime-test Rust-side rejection based on the registered TCP connection name.
-- Add registration-name validation/authentication and prevent unauthorized route replacement.
+- Runtime-test UDS role authorization/revocation, rejection without forwarding, and normal delivery.
 - Verify that permitted reverse-direction message types remain supported.
 
 The historical bidirectional design is retained for architectural context.
 
-## 8.6 Hostile-Mob Synchronization Is Committed but Runtime-Unverified
+## 8.6 Entity Synchronization Draft; Removal Semantics Unverified
 
-<badge color="warning">Java source committed; packaged-agent/runtime verification pending</badge>
+<badge color="warning">Current Java source compiles; packaged/live behavior remains unverified</badge>
 
-The committed `bus_test/MonsterSync.java` runs from the Fabric monitor on the client thread. It samples visible, living hostile `Monster` entities at a maximum of 5 Hz, tracks them by UUID, and emits `monster_spawn` for newly observed mobs and `monster_update` when position, rotation, type, or health changes. Pending states carry sequence numbers, are retried with backoff, and are confirmed by a `monster_ack`. The Rust DataBus permits protected monster-state messages only from the registered `fabric` name.
+The current `java_agent/CombinerBusAgent.java` source samples living Fabric
+entities on the client thread, bounded to 64 entities within 64 blocks. It
+emits UUID-keyed spawn/update messages when a sampled entity is new or its
+tracked state changes. The NeoForge branch parses those messages, creates or
+updates mirrors, and sends sequence-based acknowledgements; Fabric retains
+pending sequence state for retry. The source also emits `monster_remove` when
+a previously tracked entity is absent from the current sample.
 
-The committed `BusAgent.java` also parses `monster_spawn` and `monster_update` on NeoForge, creates or updates local entity mirrors, clears those mirrors when it observes a world change, and sends an ACK after applying a message. The Fabric side accepts those ACKs. This source implementation does not prove that the packaged Agent or live clients run it successfully; rebuild and verify the packaged JAR before treating it as current.
-
-No `monster_remove` message is published yet. Mobs missing from the Fabric render iteration are deliberately not treated as removed, since absence from that iteration is not proof of despawn. The current Java Agent JAR must be rebuilt from source, and end-to-end behavior—including retries, ACKs, world transitions, and reconnect recovery—still needs runtime testing.
+That removal trigger is not yet a trustworthy despawn signal: an entity can
+leave the 64-block sample radius or fall outside the sample cap while still
+existing in the source world. The current source therefore demonstrates a
+message path, not reliable hostile-mob removal. Sampling filters for living
+entities and should not be described as hostile-only without a narrower type
+check.
 
 **Remaining work**
 
-- Rebuild/package the current Java Agent source and verify the packaged classes match it.
-- Define reliable despawn and world-change semantics.
-- Publish removal events without inferring despawn from render-list absence.
-- Runtime-test entity creation/update, ACK/retry ordering, reconnect snapshots, and cleanup before calling this synchronized.
+- Rebuild/package `target/combiner-agent.jar` from `java_agent/` and verify its
+  classes match the source.
+- Define authoritative despawn/world-change semantics before relying on
+  `monster_remove`.
+- Runtime-test entity creation/update, removal, ACK/retry ordering, world
+  transitions, disconnects, and reconnect recovery with both loaders.
 
 ## 8.7 Window Registration and Read-Only macOS Discovery
 
@@ -1525,9 +1556,9 @@ Forge, and NeoForge labels.
 The Window Manager also checks the local peer's kernel-provided PID and audit
 token and validates the declared loader, role, protocol, and registered PID.
 Fusion associates a registration only with a child PID confirmed live in the
-current supervision pass. This trust chain is separate from the TCP DataBus:
-DataBus client names remain self-asserted and are not authenticated process
-identities.
+current supervision pass. The Window Manager and DataBus have separate identity paths. The current
+Fusion DataBus uses parent-authorized UDS roles and kernel peer credentials;
+the historical TCP client names remain self-asserted and unauthenticated.
 
 On macOS, the project can enumerate on-screen windows and associate them with
 registered JVMs by PID. An optional Accessibility API probe reads window titles
@@ -1922,20 +1953,22 @@ Validate the same launch pipeline on:
 | NeoForge 1.21.1 startup | <badge color="success">Verified</badge> |
 | Forge 1.21.4 startup | <badge color="success">Experimental success</badge> |
 | Forge 1.16.5 startup | <badge color="danger">Unresolved</badge> |
-| Rust TCP DataBus | <badge color="success">Verified</badge> |
+| Historical Rust TCP DataBus prototype | <badge color="success">Routing verified; not the current Fusion transport</badge> |
+| Current macOS UDS DataBus | <badge color="warning">Source implemented; targeted tests pass; live Fusion validation pending</badge> |
 | DataBus connection startup race | <badge color="success">Resolved</badge> |
-| Named client registration and routing | <badge color="success">Verified</badge> |
-| Source-level one-way state message rejection | <badge color="warning">Implemented; runtime test pending</badge> |
+| Parent-authorized process identity and UDS routing | <badge color="warning">Implemented in source; subprocess tests pass; live Fusion validation pending</badge> |
+| Source-level one-way state message rejection | <badge color="warning">Implemented; targeted tests pass; live runtime test pending</badge> |
 | Authenticated Window Manager bridge peer | <badge color="success">Kernel PID/audit-token checks implemented; live validation pending</badge> |
-| Authenticated DataBus client registration | <badge color="warning">Not implemented; client-supplied names remain unauthenticated</badge> |
+| Agent HELLO v2 and JAR/generation identity | <badge color="warning">Source and consistency tests pass; fresh package/live validation pending</badge> |
+| NeoForge mod-generation manifest verification | <badge color="warning">Source and targeted tests pass; live refresh/restart validation pending</badge> |
 | Java Agent injection | <badge color="success">Verified</badge> |
 | Fabric player discovery | <badge color="success">Verified</badge> |
 | NeoForge player discovery | <badge color="success">Verified</badge> |
 | Fabric-to-NeoForge state transfer | <badge color="success">PoC verified</badge> |
 | NeoForge RemotePlayer injection | <badge color="success">PoC verified</badge> |
-| Fabric hostile-mob sampling, spawn/update, and ACK/retry | <badge color="warning">Committed source; packaged-agent/runtime verification pending</badge> |
-| NeoForge hostile-mob receive/mirroring | <badge color="warning">Committed source; packaged-agent/runtime verification pending</badge> |
-| Hostile-mob ACK/retry delivery | <badge color="warning">Committed source; packaged-agent/runtime verification pending</badge> |
+| Fabric entity sampling and spawn/update | <badge color="warning">Current source compiles; package/runtime verification pending</badge> |
+| `monster_remove` semantics | <badge color="danger">Draft path present; sample-set absence can misreport despawn</badge> |
+| NeoForge entity receive/mirroring and ACK/retry | <badge color="warning">Current source compiles; package/runtime verification pending</badge> |
 | Rust Window Manager and Java bridge lifecycle | <badge color="success">Unit and bridge-harness tests pass</badge> |
 | NeoForge Java child ownership and live-child registration association | <badge color="success">Implemented with fail-closed supervision</badge> |
 | macOS window discovery and PID association | <badge color="warning">Implemented; live Minecraft validation pending</badge> |
@@ -1967,19 +2000,21 @@ The following order minimizes the risk of expanding the architecture before the 
 - [x] Establish Fabric as the sole authoritative player-state source.
 - [x] Remove the active NeoForge player-state sampling call from the edited monitor source.
 - [x] Implement source-level rejection of protected player/monster state message types from non-Fabric registrations.
-- [ ] Rebuild and package the current Java Agent source from `bus_test/`.
-- [ ] Validate or authenticate DataBus registration names; current names are client-supplied.
-- [ ] Runtime-test that rejected state messages are not routed and do not disconnect the sender.
+- [x] Add parent-authorized process identity, kernel peer checks, and protocol-v2 Agent HELLO in the current UDS source.
+- [ ] Rebuild and package the current Java Agent source from `java_agent/`.
+- [ ] Runtime-test live role authorization, revocation, rejection/no-forwarding, and sender continuity.
 - [ ] Verify Fabric-to-NeoForge player-state delivery with the packaged Agent.
 - [ ] Test reconnect behavior and fresh state transmission.
-- [ ] Add protocol versioning, sequence numbers, timestamps, and session generations.
+- [x] Add protocol version, sequence numbers, timestamps, and session/authority fields in Java source.
+- [ ] Validate schemas and reject stale/out-of-session updates end-to-end.
 - [ ] Reject stale or out-of-session player-state updates.
 
 ### Priority 2 — Complete the Hostile-Mob Synchronization Prototype
 
-- [x] Sample hostile Fabric mobs and emit initial/change messages from Java source.
+- [x] Sample Fabric living entities and emit spawn/update messages from Java source.
 - [x] Commit NeoForge spawn/update receive, entity-mirror, world-change cleanup, and ACK/retry source.
-- [ ] Implement and test removal detection and `monster_remove` publication.
+- [x] Add a preliminary `monster_remove` message path.
+- [ ] Replace sample-set absence with reliable despawn detection and test removal semantics.
 - [ ] Rebuild/package the Java Agent and runtime-test the end-to-end path before describing mob synchronization as a feature.
 
 ### Priority 3 — Improve Entity Lifecycle Management
@@ -2019,12 +2054,11 @@ The following order minimizes the risk of expanding the architecture before the 
 
 The intended implementation order is:
 
-1. Rebuild and package the current Java Agent from `bus_test/`.
-2. Constrain the self-asserted DataBus registration identity.
-3. Runtime-test protected-message rejection, no forwarding, and sender continuity.
-4. Verify Fabric-to-NeoForge player-state delivery with the packaged Agent.
+1. Rebuild and verify `target/combiner-agent.jar` from `java_agent/`.
+2. Runtime-test parent-authorized UDS identity, role revocation, protected-message rejection, no forwarding, and sender continuity.
+3. Verify Fabric-to-NeoForge player-state delivery with the rebuilt Agent.
 5. Test heartbeat timeout, mirror removal, reconnect, and fresh-state recovery.
-6. Rebuild/runtime-test the NeoForge hostile-mob receiver and ACK/retry path; implement reliable removal.
+6. Rebuild/runtime-test the NeoForge entity receiver and ACK/retry path; replace draft removal detection with reliable despawn semantics.
 7. Improve entity lifecycle handling and failure recovery.
 8. Add protocol versioning, timestamps, sequence numbers, and session generations.
 9. Expand entity and gameplay synchronization features.
@@ -2032,11 +2066,11 @@ The intended implementation order is:
 
 ## Current Development Focus
 
-The current focus is validating the Rust source-level one-way state policy at runtime, constraining registration identity, and rebuilding/testing the committed Java Agent changes for player and hostile-mob mirror lifecycle. Window-control source work now includes direct NeoForge Java-child ownership, fail-closed live-child association, and bounded read-only Control/AX stages. The earlier macOS partial mutation still has no confirmed recovery; the mutation gate remains closed pending identity and authorization review. Live window behavior has not been tested in this work.
+As of 2026-12-15, the uncommitted Fusion worktree has a private macOS UDS DataBus, parent-authorized process identity, Agent HELLO v2, and SHA-256-verified NeoForge mod generations. Ten DataBus tests, five generation/Agent consistency tests, one packaged-Agent HELLO integration test, and Java source compilation passed. The existing packaged JAR was not rebuilt from current source, and no live Fusion/Minecraft session was tested. Window-control source still includes direct NeoForge Java-child ownership, fail-closed live-child association, and bounded read-only Control/AX stages. The earlier macOS partial mutation still has no confirmed recovery; the mutation gate remains closed.
 
 **Next milestone:**
 
-Rebuild/package the Java Agent and verify reliable Fabric-to-NeoForge player and hostile-mob synchronization while testing that unauthorized state messages are rejected without forwarding or disconnecting the sender.
+Rebuild/package the current Java Agent, run live Fusion authorization and player-state tests, verify entity ACK/retry and reconnect behavior, and replace the sample-set-based `monster_remove` draft with reliable despawn semantics.
 ---
 
 ## Final Note

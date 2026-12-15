@@ -75,7 +75,12 @@ The current real-loader dual-launch implementation uses separate JVM processes.
 
 Different sandboxes should exchange structured game-state information rather than directly sharing loader internals.
 
-The current implementation uses a TCP-based Rust DataBus.
+The first DataBus prototype used TCP and its JSON routing was verified. The
+current Fusion worktree is transitioning that transport to a macOS
+Unix-domain socket (UDS), with kernel-derived peer identity and parent-issued
+role authorization. This newer path is source- and test-validated, but these
+uncommitted changes have not yet been exercised in a live Fusion/Minecraft
+session.
 
 A shared-memory or true zero-copy transport mechanism is a future objective, not a completed feature.
 
@@ -99,7 +104,10 @@ Tested primarily on macOS with Apple Silicon and Temurin JDK 21.
 - [x] Minecraft libraries and classpaths can be assembled dynamically from local installation metadata and library files.
 - [x] Fabric recognizes the Minecraft game JAR through `fabric.gameJarPath` with the tested classpath configuration.
 - [x] Fabric 1.21.4 and NeoForge 1.21.1 can run concurrently in separate JVM processes on the same machine.
-- [x] A TCP-based DataBus is implemented in Rust.
+- [x] The original TCP DataBus prototype and JSON routing were verified.
+- [ ] The current Fusion UDS DataBus source enforces parent-issued role
+  authorization, kernel peer identity, bounded messages, and protected-state
+  publisher rules; live Fusion validation remains pending.
 - [x] Fabric and NeoForge agents can register with the DataBus using separate identities.
 - [x] Cross-sandbox JSON message routing has been verified with `hello` / `ack` messages.
 - [x] Rust injects a Java Agent through JVM startup arguments.
@@ -119,13 +127,12 @@ Tested primarily on macOS with Apple Silicon and Temurin JDK 21.
 - [x] Fusion exposes read-only process/window snapshots and bounded child logs over local Unix sockets; a read-only terminal UI displays processes, windows, diagnostics, and logs.
 - [x] Placement manifest v2 defines deterministic, integrity-protected mod placement plans with strict path and source validation.
 - [x] Placement application now stages and publishes files through descriptor-relative operations, with source revalidation and compensating rollback that removes only the exact published inode.
-- [x] All 361 unit tests and 9 placement-manifest CLI integration tests pass. The Java Window Bridge harness passes registration, reconnect, rejection, and malformed-response cases for Fabric, Forge, and NeoForge.
+- Previously recorded baseline: 361 unit tests and 9 placement-manifest CLI integration tests passed. Current scoped checks: 10 DataBus tests, 5 generation/Agent consistency tests, and 1 packaged-Agent HELLO integration test passed; Java sources compile. Live Fusion/Minecraft behavior remains unverified.
 
 ### Currently in progress
 
-- [ ] Rebuild and package the Java Agent with the receiver-only NeoForge behavior.
-- [ ] Runtime-test the Rust DataBus rejection of non-Fabric authoritative state messages and confirm the sender remains connected.
-- [ ] Restrict or authenticate client registration names; the current local DataBus trusts the name supplied in the first `register` message.
+- [ ] Rebuild `target/combiner-agent.jar` from the current `java_agent/` sources.
+- [ ] Live-test parent-authorized UDS role binding/revocation, rejection without forwarding, normal delivery, and connection continuity.
 - [ ] Improve remote-player identity and entity lifecycle management.
 - [ ] Add protocol versioning, schema validation, sequence numbers, and stale-state rejection.
 - [ ] Verify disconnect, reconnect, and world-transition recovery.
@@ -189,20 +196,23 @@ movement state. NeoForge receives Fabric state and maintains a remote-player
 mirror. Reverse-direction requests or diagnostics may be supported in the
 future, but NeoForge must not publish authoritative `player_move` state.
 
-The Rust DataBus source enforces this policy for `player_move`,
-`monster_spawn`, `monster_update`, and `monster_remove`: non-Fabric registered
-clients receive a `state_authority_violation` response, and the message is not
-routed. This is source-level behavior; runtime rejection and connection
-continuity still need explicit verification. Registration is currently
-self-asserted by the connecting client, so the name is a routing identity, not
-an authenticated process identity. The listener binds to loopback.
+The current Fusion worktree's UDS DataBus derives the role from an authorized
+child process and kernel peer credentials instead of trusting a client-supplied
+`register` name. It rejects protected-state messages from non-Fabric peers
+without routing them. The listener uses a private, owner-only Unix socket; the
+previous TCP prototype is historical and is not the current Fusion transport.
+These source changes and their targeted tests have not yet been validated in a
+live Fusion/Minecraft session.
 
-The Java sources currently live in [`bus_test/`](bus_test/), not a
-`bus-agent/` directory. The committed Java sources include Fabric mob sampling,
-NeoForge spawn/update mirror handling, and sequence-based ACK/retry. These
-changes still need to be rebuilt into and verified in the packaged
-`bus_test/bus-agent.jar`, then runtime-tested with Minecraft. Reliable monster
-removal is not implemented.
+The current Java Agent sources live in [`java_agent/`](java_agent/); the
+packaging script writes `target/combiner-agent.jar`. The worktree source adds
+UDS handshake/reconnect behavior, protocol and Agent identity fields, session
+and authority-epoch tagging, player-state coalescing, entity spawn/update and
+ACK handling, and a draft `monster_remove` path. The current mob sampler is
+bounded by distance and count, so disappearance from that sampled set is not
+reliable proof of despawn. The Java sources compile, and an existing packaged
+Agent passed the HELLO integration test; rebuilding the packaged JAR from the
+current source and live Minecraft validation remain open.
 
 ### Not yet implemented
 
@@ -244,7 +254,9 @@ Fabric 1.21.4 and NeoForge 1.21.1 run concurrently in separate JVM processes on 
 
 The Rust microkernel accepts registration requests from both sandbox agents.
 
-The TCP routing layer forwards messages between registered clients.
+The early TCP routing prototype forwarded messages between registered clients.
+Current Fusion source uses a private macOS UDS with parent-authorized roles and
+kernel peer credentials; this source path still needs live runtime validation.
 
 ![Cross-Sandbox IPC Routing](photos/image4.png)
 
@@ -268,7 +280,7 @@ The Fabric sandbox uses reflection to access the local player's runtime state, i
 
 ### 7. Fabric-to-NeoForge State Synchronization
 
-Fabric sends player-state messages through the Rust TCP DataBus.
+Fabric sends player-state messages through the current Fusion UDS DataBus.
 
 NeoForge receives and parses the messages.
 
@@ -380,11 +392,8 @@ Attempts to launch the configured Fabric and NeoForge environments concurrently 
 cargo run -- --mode bus-test
 ```
 
-Starts the standalone TCP routing service on:
-
-```text
-127.0.0.1:25565
-```
+Starts the standalone UDS DataBus. It currently requires macOS peer
+credentials and does not listen on `127.0.0.1:25565`.
 
 ---
 
@@ -435,8 +444,9 @@ This project is research into those challenges, not a claim that they have alrea
 
 ### Phase 2 — Sandbox communication
 
-- [x] Rust TCP DataBus.
-- [x] Named client registration.
+- [x] Historical Rust TCP DataBus prototype and JSON routing.
+- [x] Current Fusion source uses parent-authorized UDS roles and kernel peer credentials; live runtime validation pending.
+- [x] Historical TCP prototype client registration.
 - [x] JSON message routing.
 - [x] Java Agent integration.
 
@@ -449,20 +459,24 @@ This project is research into those challenges, not a claim that they have alrea
 - [x] Initial Fabric-to-NeoForge position and rotation updates.
 - [x] Initial mirror removal after Fabric heartbeat timeout.
 - [x] Initial mirror recreation after Fabric world reload.
-- [x] Rust-side source policy rejects player and monster state messages from non-Fabric registered clients.
+- [x] Current source rejects unauthorized player and monster state messages before routing.
 - [x] Committed Java sources include a NeoForge hostile-mob mirror and sequence-based ACK/retry path; packaged-agent and runtime verification are pending.
-- [ ] Rebuild and package the receiver-only Java Agent.
-- [ ] Verify policy rejection at runtime and confirm rejected messages do not disconnect clients.
-- [ ] Restrict or authenticate the client-supplied registration identity.
+- [ ] Rebuild `target/combiner-agent.jar` from current `java_agent/` source.
+- [ ] Live-test UDS role binding/revocation, rejection without forwarding, normal delivery, and connection continuity.
 - [ ] Verify DataBus disconnect and reconnect lifecycle behavior.
 - [ ] Improve entity identity, lifecycle, and stale-state handling.
 - [ ] Add interpolation and synchronization quality controls.
-- [ ] Rebuild/runtime-test the current NeoForge hostile-mob receiver and ACK/retry path; implement reliable removal events.
+- [ ] Rebuild/runtime-test entity receive and ACK/retry behavior; replace sample-set disappearance with authoritative despawn semantics.
 
 The synchronization model is intentionally asymmetric: Fabric generates
-authoritative player state, while NeoForge receives that state and maintains
-a remote mirror. This does not prohibit explicitly defined reverse-direction
-requests, diagnostics, or interaction messages.
+authoritative player/entity state, while NeoForge receives it and maintains
+remote mirrors. The current worktree tags messages with session and authority
+epoch, and adds a versioned Agent HELLO that reports the Agent JAR hash and
+NeoForge generation/manifest hash. These identity checks are covered by
+targeted source tests; full Fusion startup, reconnect, and live Minecraft
+behavior remain to be verified. Explicit reverse-direction requests,
+diagnostics, or interactions do not make NeoForge an authoritative state
+publisher.
 
 ### Phase 4 — Interoperability
 

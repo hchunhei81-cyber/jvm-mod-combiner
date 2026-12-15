@@ -187,10 +187,38 @@ impl Default for ReadinessFreshnessConfig {
 pub struct AgentHelloIdentity {
     pub loader: String,
     pub pid: u32,
+    #[serde(default)]
     pub pid_version: Option<u64>,
     pub agent_version: String,
+    #[serde(default)]
+    pub build_id: String,
     pub agent_sha256: String,
     pub protocol_version: u32,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub authority_epoch: u64,
+    #[serde(default)]
+    pub generation_id: Option<String>,
+    #[serde(default)]
+    pub manifest_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GenerationSyncStatus {
+    Matched,
+    RestartRequired,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeNeoForgeIdentity {
+    pub pid: u32,
+    pub pid_version: u64,
+    pub session_id: String,
+    pub authority_epoch: u64,
+    pub generation_id: String,
+    pub manifest_sha256: String,
 }
 
 fn unix_now_ms() -> u64 {
@@ -309,6 +337,7 @@ pub struct PreparedNeoForgeEnvironment {
     pub mods_dir: std::path::PathBuf,
     pub generation_id: String,
     pub manifest_path: std::path::PathBuf,
+    pub manifest_sha256: String,
     pub mod_count: usize,
     pub verified: bool,
 }
@@ -344,6 +373,22 @@ pub struct FusionSessionSnapshot {
     pub recent_mech_ops: Vec<MechanicalOpReceipt>,
     pub journal_restored_count: usize,
     pub indeterminate_count: usize,
+    #[serde(default)]
+    pub active_neoforge_generation: Option<String>,
+    #[serde(default)]
+    pub active_neoforge_manifest_sha256: Option<String>,
+    #[serde(default)]
+    pub runtime_neoforge_generation: Option<String>,
+    #[serde(default)]
+    pub runtime_neoforge_identity: Option<RuntimeNeoForgeIdentity>,
+    #[serde(default)]
+    pub neoforge_generation_status: Option<GenerationSyncStatus>,
+    #[serde(default)]
+    pub fabric_agent_hello: Option<AgentHelloIdentity>,
+    #[serde(default)]
+    pub neoforge_agent_hello: Option<AgentHelloIdentity>,
+    #[serde(default)]
+    pub dual_agent_consistent: bool,
     pub playable_readiness: PlayableBuildReadiness,
     pub recent_events: Vec<String>,
 }
@@ -397,7 +442,9 @@ pub struct FusionResilienceState {
     pub neoforge_agent_hello: Option<AgentHelloIdentity>,
     pub active_neoforge_generation: Option<String>,
     pub active_neoforge_manifest_sha256: Option<String>,
+    pub expected_neoforge_generation: Option<(String, String)>,
     pub runtime_neoforge_generation: Option<String>,
+    pub runtime_neoforge_identity: Option<RuntimeNeoForgeIdentity>,
     pub player_sync_evidence: EvidenceRecord,
     pub entity_sync_evidence: EvidenceRecord,
     pub mechanical_sync_evidence: EvidenceRecord,
@@ -462,7 +509,9 @@ impl FusionResilienceState {
             neoforge_agent_hello: None,
             active_neoforge_generation: None,
             active_neoforge_manifest_sha256: None,
+            expected_neoforge_generation: None,
             runtime_neoforge_generation: None,
+            runtime_neoforge_identity: None,
             player_sync_evidence: EvidenceRecord::default(),
             entity_sync_evidence: EvidenceRecord::default(),
             mechanical_sync_evidence: EvidenceRecord::default(),
@@ -979,6 +1028,33 @@ impl FusionResilienceState {
         hello: AgentHelloIdentity,
         expected_sha256: Option<&str>,
     ) -> Result<(), String> {
+        if hello.session_id.is_empty() || hello.session_id != self.lifecycle.session_id {
+            return Err(format!(
+                "agent session mismatch or empty for {}: expected {}, got {:?}",
+                hello.loader, self.lifecycle.session_id, hello.session_id
+            ));
+        }
+        if hello.authority_epoch == 0 || hello.authority_epoch != self.databus.authority_epoch {
+            return Err(format!(
+                "agent authority_epoch mismatch or zero for {}: expected {}, got {}",
+                hello.loader, self.databus.authority_epoch, hello.authority_epoch
+            ));
+        }
+        if hello.protocol_version != 2 {
+            return Err(format!(
+                "unsupported agent protocol_version for {}: {}",
+                hello.loader, hello.protocol_version
+            ));
+        }
+        let pid_ver = match hello.pid_version {
+            Some(v) if v > 0 => v,
+            _ => {
+                return Err(format!(
+                    "missing or zero pid_version in agent hello for {}",
+                    hello.loader
+                ));
+            }
+        };
         if let Some(exp) = expected_sha256 {
             if hello.agent_sha256 != exp {
                 return Err(format!(
@@ -989,10 +1065,86 @@ impl FusionResilienceState {
         }
         match hello.loader.as_str() {
             "fabric" => {
+                if let Some(expected_pid) = self.databus.fabric_authorized_pid {
+                    if hello.pid != expected_pid {
+                        return Err(format!(
+                            "fabric agent pid mismatch: expected {}, got {}",
+                            expected_pid, hello.pid
+                        ));
+                    }
+                }
+                if let Some(expected_ver) = self.fabric_pid_version {
+                    if pid_ver != expected_ver {
+                        return Err(format!(
+                            "fabric agent pid_version mismatch: expected {}, got {}",
+                            expected_ver, pid_ver
+                        ));
+                    }
+                }
                 self.fabric_agent_hello = Some(hello);
                 Ok(())
             }
             "neoforge" => {
+                if let Some(expected_pid) = self.databus.neoforge_authorized_pid {
+                    if hello.pid != expected_pid {
+                        self.runtime_neoforge_generation = None;
+                        self.runtime_neoforge_identity = None;
+                        return Err(format!(
+                            "neoforge agent pid mismatch: expected {}, got {}",
+                            expected_pid, hello.pid
+                        ));
+                    }
+                }
+                if let Some(expected_ver) = self.neoforge_pid_version {
+                    if pid_ver != expected_ver {
+                        self.runtime_neoforge_generation = None;
+                        self.runtime_neoforge_identity = None;
+                        return Err(format!(
+                            "neoforge agent pid_version mismatch: expected {}, got {}",
+                            expected_ver, pid_ver
+                        ));
+                    }
+                }
+                let gen_id = hello
+                    .generation_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        self.runtime_neoforge_generation = None;
+                        self.runtime_neoforge_identity = None;
+                        "neoforge agent hello missing generation_id".to_string()
+                    })?
+                    .to_string();
+                let manifest_sha = hello
+                    .manifest_sha256
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        self.runtime_neoforge_generation = None;
+                        self.runtime_neoforge_identity = None;
+                        "neoforge agent hello missing manifest_sha256".to_string()
+                    })?
+                    .to_string();
+
+                if let Some((ref exp_gen, ref exp_msha)) = self.expected_neoforge_generation {
+                    if &gen_id != exp_gen || &manifest_sha != exp_msha {
+                        self.runtime_neoforge_generation = None;
+                        self.runtime_neoforge_identity = None;
+                        return Err(format!(
+                            "neoforge generation/manifest mismatch: expected ({}, {}), got ({}, {})",
+                            exp_gen, exp_msha, gen_id, manifest_sha
+                        ));
+                    }
+                }
+                self.runtime_neoforge_generation = Some(gen_id.clone());
+                self.runtime_neoforge_identity = Some(RuntimeNeoForgeIdentity {
+                    pid: hello.pid,
+                    pid_version: pid_ver,
+                    session_id: hello.session_id.clone(),
+                    authority_epoch: hello.authority_epoch,
+                    generation_id: gen_id,
+                    manifest_sha256: manifest_sha,
+                });
                 self.neoforge_agent_hello = Some(hello);
                 Ok(())
             }
@@ -1027,6 +1179,18 @@ impl FusionResilienceState {
                 f.agent_version, nf.agent_version
             ));
         }
+        if f.build_id != nf.build_id {
+            return Err(format!(
+                "dual agent build_id mismatch: fabric={} neoforge={}",
+                f.build_id, nf.build_id
+            ));
+        }
+        if !f.session_id.is_empty() && !nf.session_id.is_empty() && f.session_id != nf.session_id {
+            return Err(format!(
+                "dual agent session mismatch: fabric={} neoforge={}",
+                f.session_id, nf.session_id
+            ));
+        }
         Ok(())
     }
 
@@ -1035,14 +1199,27 @@ impl FusionResilienceState {
         self.active_neoforge_manifest_sha256 = Some(manifest_sha256);
     }
 
+    pub fn set_expected_neoforge_generation(&mut self, generation_id: String, manifest_sha256: String) {
+        self.expected_neoforge_generation = Some((generation_id, manifest_sha256));
+    }
+
     pub fn set_runtime_neoforge_generation(&mut self, generation_id: String) {
         self.runtime_neoforge_generation = Some(generation_id);
     }
 
-    pub fn neoforge_restart_required(&self) -> bool {
+    pub fn neoforge_generation_status(&self) -> GenerationSyncStatus {
         match (&self.runtime_neoforge_generation, &self.active_neoforge_generation) {
-            (Some(rt), Some(disk)) => rt != disk,
-            _ => false,
+            (Some(rt), Some(disk)) if rt == disk => GenerationSyncStatus::Matched,
+            (Some(_), Some(_)) => GenerationSyncStatus::RestartRequired,
+            _ => GenerationSyncStatus::Unknown,
+        }
+    }
+
+    pub fn neoforge_restart_required(&self) -> Option<bool> {
+        match self.neoforge_generation_status() {
+            GenerationSyncStatus::Matched => Some(false),
+            GenerationSyncStatus::RestartRequired => Some(true),
+            GenerationSyncStatus::Unknown => None,
         }
     }
 
@@ -1128,6 +1305,7 @@ impl FusionResilienceState {
             SandboxLoader::Fabric => {
                 self.databus.fabric_authorized_pid = None;
                 self.fabric_pid_version = None;
+                self.fabric_agent_hello = None;
                 self.fabric_databus_connected = false;
                 self.fabric_world_loaded = false;
                 self.fabric_window = None;
@@ -1137,6 +1315,10 @@ impl FusionResilienceState {
             SandboxLoader::NeoForge => {
                 self.databus.neoforge_authorized_pid = None;
                 self.neoforge_pid_version = None;
+                self.neoforge_agent_hello = None;
+                self.expected_neoforge_generation = None;
+                self.runtime_neoforge_generation = None;
+                self.runtime_neoforge_identity = None;
                 self.neoforge_databus_connected = false;
                 self.neoforge_world_loaded = false;
                 self.neoforge_window = None;
@@ -1152,6 +1334,7 @@ impl FusionResilienceState {
             .record_unexpected_exit(SandboxLoader::Fabric, exit_code);
         self.databus.fabric_authorized_pid = None;
         self.fabric_pid_version = None;
+        self.fabric_agent_hello = None;
         self.fabric_databus_connected = false;
         self.fabric_world_loaded = false;
         self.fabric_window = None;
@@ -1172,6 +1355,10 @@ impl FusionResilienceState {
             .record_unexpected_exit(SandboxLoader::NeoForge, exit_code);
         self.databus.neoforge_authorized_pid = None;
         self.neoforge_pid_version = None;
+        self.neoforge_agent_hello = None;
+        self.expected_neoforge_generation = None;
+        self.runtime_neoforge_generation = None;
+        self.runtime_neoforge_identity = None;
         self.neoforge_databus_connected = false;
         self.neoforge_world_loaded = false;
         self.neoforge_window = None;
@@ -1362,6 +1549,14 @@ impl FusionResilienceState {
                     .values()
                     .filter(|m| m.status == MechOpStatus::TimedOutQueryRequired)
                     .count(),
+            active_neoforge_generation: self.active_neoforge_generation.clone(),
+            active_neoforge_manifest_sha256: self.active_neoforge_manifest_sha256.clone(),
+            runtime_neoforge_generation: self.runtime_neoforge_generation.clone(),
+            runtime_neoforge_identity: self.runtime_neoforge_identity.clone(),
+            neoforge_generation_status: Some(self.neoforge_generation_status()),
+            fabric_agent_hello: self.fabric_agent_hello.clone(),
+            neoforge_agent_hello: self.neoforge_agent_hello.clone(),
+            dual_agent_consistent: self.verify_dual_agent_consistency().is_ok(),
             playable_readiness: PlayableBuildReadiness {
                 fabric_world_loaded: if self.fabric_world_loaded {
                     ReadinessEvidence {
@@ -1765,7 +1960,7 @@ mod tests {
 static RESCAN_MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 static GENERATION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn compute_file_sha256(path: &Path) -> Result<(u64, String), String> {
+pub fn compute_file_sha256(path: &Path) -> Result<(u64, String), String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let mut file = fs::File::open(path)
@@ -1790,87 +1985,101 @@ fn compute_file_sha256(path: &Path) -> Result<(u64, String), String> {
 }
 
 struct CrossProcessRescanLock {
-    lock_path: std::path::PathBuf,
-}
-
-impl Drop for CrossProcessRescanLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
-    }
-}
-
-fn is_pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
+    _file: fs::File,
 }
 
 fn acquire_cross_process_rescan_lock(env_dir: &Path) -> Result<CrossProcessRescanLock, String> {
-    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
     let lock_path = env_dir.join(".rescan.lock");
-    for attempt in 0..2 {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid={}\ncreated_at_ms={}", std::process::id(), unix_now_ms());
-                return Ok(CrossProcessRescanLock { lock_path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                if let Ok(contents) = fs::read_to_string(&lock_path) {
-                    let holder_pid = contents
-                        .lines()
-                        .find_map(|l| l.strip_prefix("pid="))
-                        .and_then(|v| v.trim().parse::<u32>().ok());
-                    if let Some(pid) = holder_pid {
-                        if !is_pid_alive(pid) {
-                            let _ = fs::remove_file(&lock_path);
-                            continue;
-                        }
-                    }
-                }
-                return Err(format!("cross-process rescan lock busy ({})", lock_path.display()));
-            }
-            Err(e) => {
-                return Err(format!(
-                    "cross-process rescan lock failed ({}): {e}",
-                    lock_path.display()
-                ));
-            }
-        }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("failed to open rescan flock ({}): {e}", lock_path.display()))?;
+    // Kernel-managed advisory exclusive lock: automatically released on close, exit, or SIGKILL.
+    // No stale lock file deletion or PID-reuse heuristics needed.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!(
+            "cross-process rescan flock busy ({}): {err}",
+            lock_path.display()
+        ));
     }
-    Err(format!("cross-process rescan lock busy ({})", lock_path.display()))
+    Ok(CrossProcessRescanLock { _file: file })
 }
 
-/// Verify that `active-generation` in `env_dir` has a valid `manifest.json` and that every
-/// immutable JAR in `generations/<gen-id>/mods/` is readable and matches its recorded SHA-256.
-pub fn verify_generation_manifest(env_dir: &Path) -> Result<NeoForgeGenerationManifest, String> {
+fn is_safe_single_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+'))
+}
+
+fn set_readonly_strict(path: &Path) -> Result<(), String> {
+    let mut perms = fs::metadata(path)
+        .map_err(|e| format!("failed to read metadata for {}: {e}", path.display()))?
+        .permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(path, perms)
+        .map_err(|e| format!("failed to set readonly permissions on {}: {e}", path.display()))
+}
+
+/// Verify that `active-generation` in `env_dir` has a valid single-segment ID, consistent `manifest.json`,
+/// and that every regular JAR in `generations/<gen-id>/mods/` matches its recorded SHA-256.
+pub fn verify_generation_manifest(env_dir: &Path) -> Result<(NeoForgeGenerationManifest, String), String> {
     let active_path = env_dir.join("active-generation");
     let gen_id = fs::read_to_string(&active_path)
         .map_err(|e| format!("missing active-generation: {e}"))?
         .trim()
         .to_string();
+    if !is_safe_single_segment(&gen_id) {
+        return Err(format!("unsafe active-generation id: {gen_id:?}"));
+    }
     let gen_dir = env_dir.join("generations").join(&gen_id);
     let manifest_path = gen_dir.join("manifest.json");
+    let (_, manifest_sha256) = compute_file_sha256(&manifest_path)?;
     let raw = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("missing generation manifest {}: {e}", manifest_path.display()))?;
     let manifest: NeoForgeGenerationManifest = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid generation manifest: {e}"))?;
+    if manifest.generation_id != gen_id {
+        return Err(format!(
+            "manifest generation_id mismatch: active={gen_id}, manifest={}",
+            manifest.generation_id
+        ));
+    }
     let mods_dir = gen_dir.join("mods");
     for entry in &manifest.entries {
+        if !is_safe_single_segment(&entry.filename) {
+            return Err(format!("unsafe manifest entry filename: {:?}", entry.filename));
+        }
+        if entry.generation_id != manifest.generation_id {
+            return Err(format!(
+                "manifest entry generation mismatch for {}: expected {}, got {}",
+                entry.filename, manifest.generation_id, entry.generation_id
+            ));
+        }
+        if entry.loader != "neoforge" {
+            return Err(format!(
+                "unexpected loader in neoforge manifest for {}: {}",
+                entry.filename, entry.loader
+            ));
+        }
         let jar_path = mods_dir.join(&entry.filename);
+        let lmeta = fs::symlink_metadata(&jar_path)
+            .map_err(|e| format!("missing generation jar {}: {e}", jar_path.display()))?;
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
+            return Err(format!(
+                "generation jar must be an immutable regular file (not symlink): {}",
+                jar_path.display()
+            ));
+        }
         let (size, sha) = compute_file_sha256(&jar_path)?;
         if size != entry.file_size || sha != entry.sha256 {
             return Err(format!(
@@ -1879,11 +2088,11 @@ pub fn verify_generation_manifest(env_dir: &Path) -> Result<NeoForgeGenerationMa
             ));
         }
     }
-    Ok(manifest)
+    Ok((manifest, manifest_sha256))
 }
 
 /// Prepare `sandbox/neoforge_env/` atomically with content-addressed `objects/sha256/`,
-/// immutable `generations/<gen-id>/mods/`, `manifest.json`, `active-generation`,
+/// immutable read-only `generations/<gen-id>/mods/`, `manifest.json`, `active-generation`,
 /// and isolated `config/`, `defaultconfigs/`, `saves/`.
 pub fn prepare_isolated_neoforge_env(
     sandbox_dir: &Path,
@@ -1913,7 +2122,9 @@ pub fn prepare_isolated_neoforge_env(
     let mut entries = Vec::new();
     #[cfg(unix)]
     {
+        use std::io::{Read, Write};
         use std::os::unix::fs::symlink;
+        use sha2::{Digest, Sha256};
         // Isolate config, defaultconfigs, and saves per loader to prevent cross-loader clobbering.
         for isolated in ["config", "defaultconfigs", "saves"] {
             let p = env_dir.join(isolated);
@@ -1935,38 +2146,77 @@ pub fn prepare_isolated_neoforge_env(
         let mods_src_dir = sandbox_dir.join("mods");
         for entry in &plan.assignments {
             if entry.loader == Some(SandboxLoader::NeoForge) {
+                if !is_safe_single_segment(&entry.file_name) {
+                    return Err(format!("unsafe NeoForge JAR filename: {:?}", entry.file_name));
+                }
                 let src_jar = mods_src_dir.join(&entry.file_name);
                 if !src_jar.is_file() {
                     return Err(format!("missing NeoForge JAR: {}", src_jar.display()));
                 }
                 let canonical = fs::canonicalize(&src_jar)
                     .map_err(|e| format!("failed to canonicalize {}: {e}", src_jar.display()))?;
-                let (file_size, sha256) = compute_file_sha256(&canonical)?;
+                // Stream-hash & write into object temp file in a single pass so concurrent source edits
+                // cannot split hash calculation from copied bytes.
+                let tmp_seq = GENERATION_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let obj_tmp = objects_dir.join(format!(
+                    "stage-{}-{}-{}.tmp",
+                    std::process::id(),
+                    unix_now_ms(),
+                    tmp_seq
+                ));
+                let mut src_file = fs::File::open(&canonical)
+                    .map_err(|e| format!("failed to open {}: {e}", canonical.display()))?;
+                let mut tmp_file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&obj_tmp)
+                    .map_err(|e| format!("failed to create unique temp object {}: {e}", obj_tmp.display()))?;
+                let mut hasher = Sha256::new();
+                let mut file_size = 0u64;
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = src_file
+                        .read(&mut buf)
+                        .map_err(|e| format!("failed to read {}: {e}", canonical.display()))?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    tmp_file
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("failed to write temp object: {e}"))?;
+                    file_size = file_size.saturating_add(n as u64);
+                }
+                tmp_file
+                    .sync_all()
+                    .map_err(|e| format!("failed to sync temp object: {e}"))?;
+                drop(tmp_file);
+                let digest = hasher.finalize();
+                let sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+
                 let obj_path = objects_dir.join(&sha256);
                 if obj_path.exists() {
+                    let _ = fs::remove_file(&obj_tmp);
                     let (existing_size, existing_sha) = compute_file_sha256(&obj_path)?;
                     if existing_size != file_size || existing_sha != sha256 {
                         return Err(format!("existing object store corruption for {sha256}"));
                     }
+                    set_readonly_strict(&obj_path)?;
                 } else {
-                    let obj_tmp = objects_dir.join(format!("{sha256}.tmp.{}", std::process::id()));
-                    fs::copy(&canonical, &obj_tmp)
-                        .map_err(|e| format!("failed to copy {} to object store: {e}", entry.file_name))?;
-                    let (copied_size, copied_sha) = compute_file_sha256(&obj_tmp)?;
-                    if copied_size != file_size || copied_sha != sha256 {
-                        let _ = fs::remove_file(&obj_tmp);
-                        return Err(format!("object store sha256 verification failed for {}", entry.file_name));
-                    }
                     fs::rename(&obj_tmp, &obj_path)
                         .map_err(|e| format!("failed to commit object {sha256}: {e}"))?;
-                    if let Ok(mut perms) = fs::metadata(&obj_path).map(|m| m.permissions()) {
-                        perms.set_readonly(true);
-                        let _ = fs::set_permissions(&obj_path, perms);
-                    }
+                    set_readonly_strict(&obj_path)?;
                 }
+
                 let dst_jar = staging_mods.join(&entry.file_name);
                 fs::copy(&obj_path, &dst_jar)
                     .map_err(|e| format!("failed to materialize {} from object store: {e}", entry.file_name))?;
+                let (dst_size, dst_sha) = compute_file_sha256(&dst_jar)?;
+                if dst_size != file_size || dst_sha != sha256 {
+                    return Err(format!("materialized jar verification failed for {}", entry.file_name));
+                }
+                set_readonly_strict(&dst_jar)?;
+
                 entries.push(ModManifestEntry {
                     filename: entry.file_name.clone(),
                     canonical_path: canonical.to_string_lossy().to_string(),
@@ -1992,6 +2242,7 @@ pub fn prepare_isolated_neoforge_env(
         .map_err(|e| format!("failed to write manifest.tmp: {e}"))?;
     fs::rename(&manifest_tmp, &manifest_path)
         .map_err(|e| format!("failed to activate manifest.json: {e}"))?;
+    let (_, manifest_sha256) = compute_file_sha256(&manifest_path)?;
 
     let active_tmp = env_dir.join("active-generation.tmp");
     let active_path = env_dir.join("active-generation");
@@ -2030,6 +2281,7 @@ pub fn prepare_isolated_neoforge_env(
         mods_dir: staging_mods,
         generation_id,
         manifest_path,
+        manifest_sha256,
         mod_count: manifest.entries.len(),
         verified: true,
     })
@@ -2183,6 +2435,20 @@ mod playable_tests {
         fs::create_dir_all(incomplete_gen.join("mods")).unwrap();
         assert!(verify_generation_manifest(&prep2.path).is_ok());
 
+        // Strict path-traversal guard: reject `../` in active-generation
+        let orig_active = fs::read_to_string(prep2.path.join("active-generation")).unwrap();
+        fs::write(prep2.path.join("active-generation"), "../escape").unwrap();
+        assert!(verify_generation_manifest(&prep2.path).is_err());
+        fs::write(prep2.path.join("active-generation"), orig_active).unwrap();
+        assert!(verify_generation_manifest(&prep2.path).is_ok());
+
+        // OS flock exclusion: holding lock blocks concurrent prepare_isolated_neoforge_env; dropping releases it.
+        {
+            let _held = acquire_cross_process_rescan_lock(&prep2.path).unwrap();
+            assert!(acquire_cross_process_rescan_lock(&prep2.path).is_err());
+        }
+        assert!(acquire_cross_process_rescan_lock(&prep2.path).is_ok());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2206,39 +2472,91 @@ mod playable_tests {
     #[test]
     fn r3_agent_hello_and_dual_loader_consistency_verification() {
         let mut state = FusionResilienceState::new("r3-session", None);
+        state.mark_initial_running(101, 202);
         state.set_active_neoforge_generation("gen-1".to_string(), "sha-manifest-1".to_string());
+        state.set_expected_neoforge_generation("gen-1".to_string(), "sha-manifest-1".to_string());
         assert_eq!(state.active_neoforge_generation.as_deref(), Some("gen-1"));
+        assert_eq!(state.neoforge_generation_status(), GenerationSyncStatus::Unknown);
+        assert_eq!(state.neoforge_restart_required(), None);
 
         let fabric_hello = AgentHelloIdentity {
             loader: "fabric".to_string(),
             pid: 101,
             pid_version: Some(1),
-            agent_version: "1.0.0".to_string(),
+            agent_version: "1.2.0".to_string(),
+            build_id: "jvm-combiner-agent-v2".to_string(),
             agent_sha256: "abc123".to_string(),
             protocol_version: 2,
+            session_id: "r3-session".to_string(),
+            authority_epoch: 1,
+            generation_id: None,
+            manifest_sha256: None,
         };
         let neoforge_hello = AgentHelloIdentity {
             loader: "neoforge".to_string(),
             pid: 202,
             pid_version: Some(1),
-            agent_version: "1.0.0".to_string(),
+            agent_version: "1.2.0".to_string(),
+            build_id: "jvm-combiner-agent-v2".to_string(),
             agent_sha256: "abc123".to_string(),
             protocol_version: 2,
+            session_id: "r3-session".to_string(),
+            authority_epoch: 1,
+            generation_id: Some("gen-1".to_string()),
+            manifest_sha256: Some("sha-manifest-1".to_string()),
         };
-        assert!(state.register_agent_hello(fabric_hello, Some("wrong")).is_err());
-        assert!(state.register_agent_hello(AgentHelloIdentity {
-            loader: "fabric".to_string(),
-            pid: 101,
-            pid_version: Some(1),
-            agent_version: "1.0.0".to_string(),
-            agent_sha256: "abc123".to_string(),
-            protocol_version: 2,
-        }, Some("abc123")).is_ok());
+
+        // Strict identity rejections: empty session, epoch 0, missing pid_version, bad protocol, missing manifest_sha256
+        let mut bad = fabric_hello.clone();
+        bad.session_id = String::new();
+        assert!(state.register_agent_hello(bad, Some("abc123")).is_err());
+
+        let mut bad = fabric_hello.clone();
+        bad.authority_epoch = 0;
+        assert!(state.register_agent_hello(bad, Some("abc123")).is_err());
+
+        let mut bad = fabric_hello.clone();
+        bad.pid_version = None;
+        assert!(state.register_agent_hello(bad, Some("abc123")).is_err());
+
+        let mut bad = fabric_hello.clone();
+        bad.protocol_version = 1;
+        assert!(state.register_agent_hello(bad, Some("abc123")).is_err());
+
+        let mut bad_nf = neoforge_hello.clone();
+        bad_nf.manifest_sha256 = None;
+        assert!(state.register_agent_hello(bad_nf, Some("abc123")).is_err());
+        assert!(state.runtime_neoforge_identity.is_none());
+
+        let mut bad_nf = neoforge_hello.clone();
+        bad_nf.generation_id = Some("gen-wrong".to_string());
+        assert!(state.register_agent_hello(bad_nf, Some("abc123")).is_err());
+        assert!(state.runtime_neoforge_identity.is_none());
+
+        assert!(state.register_agent_hello(fabric_hello.clone(), Some("wrong")).is_err());
+        assert!(state.register_agent_hello(fabric_hello, Some("abc123")).is_ok());
         assert!(state.register_agent_hello(neoforge_hello, Some("abc123")).is_ok());
         assert!(state.verify_dual_agent_consistency().is_ok());
+        assert_eq!(state.neoforge_generation_status(), GenerationSyncStatus::Matched);
+        assert_eq!(state.neoforge_restart_required(), Some(false));
+        let rt = state.runtime_neoforge_identity.as_ref().unwrap();
+        assert_eq!(rt.pid, 202);
+        assert_eq!(rt.pid_version, 1);
+        assert_eq!(rt.generation_id, "gen-1");
+        assert_eq!(rt.manifest_sha256, "sha-manifest-1");
+
+        // Staged rescan updates disk generation -> RestartRequired
+        state.set_active_neoforge_generation("gen-2".to_string(), "sha-manifest-2".to_string());
+        assert_eq!(state.neoforge_generation_status(), GenerationSyncStatus::RestartRequired);
+        assert_eq!(state.neoforge_restart_required(), Some(true));
 
         // Mismatched NeoForge agent sha256 fails consistency check
         state.neoforge_agent_hello.as_mut().unwrap().agent_sha256 = "def456".to_string();
         assert!(state.verify_dual_agent_consistency().is_err());
+
+        // NeoForge exit clears runtime generation back to Unknown
+        state.on_neoforge_exit(0, Instant::now());
+        assert_eq!(state.neoforge_generation_status(), GenerationSyncStatus::Unknown);
+        assert!(state.neoforge_agent_hello.is_none());
     }
 }

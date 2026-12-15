@@ -70,8 +70,40 @@ fn resolve_agent_jar_strict(project_root: &Path, allow_test_fallback: bool) -> R
             }
         }
     };
-    eprintln!("[Agent] Resolved Java Agent JAR: {}", resolved.display());
+    let sha = fusion_resilience::compute_file_sha256(&resolved)
+        .map(|(_, h)| h)
+        .unwrap_or_else(|_| "unknown".to_string());
+    eprintln!(
+        "[Agent] Resolved Java Agent JAR: {} (sha256={sha})",
+        resolved.display()
+    );
     Ok(resolved)
+}
+
+fn format_java_agent_arg(
+    agent_jar: &Path,
+    loader: &str,
+    session_id: &str,
+    bus_socket: &Path,
+    mode: &str,
+    authority_epoch: u64,
+    generation_id: Option<&str>,
+    manifest_sha256: Option<&str>,
+) -> String {
+    let mut parts = vec![
+        format!("loader={loader}"),
+        format!("bus={}", bus_socket.display()),
+        format!("session={session_id}"),
+        format!("mode={mode}"),
+        format!("epoch={authority_epoch}"),
+    ];
+    if let Some(gen_id) = generation_id.filter(|s| !s.is_empty()) {
+        parts.push(format!("generation={gen_id}"));
+    }
+    if let Some(msha) = manifest_sha256.filter(|s| !s.is_empty()) {
+        parts.push(format!("manifest_sha256={msha}"));
+    }
+    format!("-javaagent:{}={}", agent_jar.display(), parts.join(","))
 }
 
 fn resolve_agent_jar(project_root: &Path) -> PathBuf {
@@ -1405,6 +1437,9 @@ fn build_neoforge_command(
     sandbox_dir: &Path,
     project_root: &Path,
     window_runtime: &window_integration::WindowRuntime,
+    bus_socket: &Path,
+    session_id: &str,
+    authority_epoch: u64,
 ) -> Result<std::process::Command, String> {
     use std::process::Command;
 
@@ -1770,7 +1805,16 @@ fn build_neoforge_command(
     // 6. Java Agent
     // ---------------------------------------------------------
 
-    let agent_jar = resolve_agent_jar(project_root);
+    let allow_test_fallback = env::var_os("JVM_COMBINER_TEST_AGENT").is_some();
+    let agent_jar = resolve_agent_jar_strict(project_root, allow_test_fallback)?;
+    let neoforge_env_dir = sandbox_dir.join("neoforge_env");
+    let (generation_id, manifest_sha256) = if neoforge_env_dir.join("active-generation").is_file() {
+        let (manifest, msha) = fusion_resilience::verify_generation_manifest(&neoforge_env_dir)
+            .map_err(|e| format!("NeoForge generation manifest verification failed: {e}"))?;
+        (Some(manifest.generation_id), Some(msha))
+    } else {
+        (None, None)
+    };
 
     let mut cmd = Command::new(&java);
     cmd.current_dir(&mc_root);
@@ -1789,16 +1833,18 @@ fn build_neoforge_command(
         cmd.arg(arg);
     }
 
-    if agent_jar.is_file() {
-        let agent_arg = format!("-javaagent:{}=NeoForge-Sandbox", agent_jar.display());
-        cmd.arg(agent_arg);
-        eprintln!("[neoforge] Java Agent 已加入 JVM 参数");
-    } else {
-        eprintln!(
-            "[neoforge] WARNING: Agent JAR 不存在: {}",
-            agent_jar.display()
-        );
-    }
+    let agent_arg = format_java_agent_arg(
+        &agent_jar,
+        "neoforge",
+        session_id,
+        bus_socket,
+        "fusion",
+        authority_epoch,
+        generation_id.as_deref(),
+        manifest_sha256.as_deref(),
+    );
+    cmd.arg(agent_arg);
+    eprintln!("[neoforge] Java Agent 已加入 JVM 参数 (generation={:?})", generation_id);
 
     cmd.arg(main_class);
 
@@ -1840,7 +1886,22 @@ fn launch_neoforge_subprocess(sandbox_dir: &Path) {
         }
     };
 
-    let mut command = match build_neoforge_command(sandbox_dir, &project_root, &window_runtime) {
+    let bus_socket = data_bus_socket_path()
+        .map_err(|e| format!("[DataBus] NeoForge socket path unavailable: {e}"))
+        .unwrap_or_else(|err| {
+            eprintln!("{err}");
+            std::process::exit(1);
+        });
+    let session_id = env::var("JVM_COMBINER_SESSION_ID")
+        .unwrap_or_else(|_| format!("neoforge-{}", std::process::id()));
+    let mut command = match build_neoforge_command(
+        sandbox_dir,
+        &project_root,
+        &window_runtime,
+        &bus_socket,
+        &session_id,
+        1,
+    ) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("[neoforge] 命令构建失败: {error}");
@@ -1848,10 +1909,7 @@ fn launch_neoforge_subprocess(sandbox_dir: &Path) {
         }
     };
 
-    command.env(
-        "JVM_COMBINER_BUS_SOCKET",
-        data_bus_socket_path().expect("[DataBus] NeoForge socket path unavailable"),
-    );
+    command.env("JVM_COMBINER_BUS_SOCKET", &bus_socket);
 
     eprintln!("[neoforge] 启动 NeoForge 21.4.161...");
 
@@ -5565,6 +5623,27 @@ fn main() {
             format!("fusion-{}", std::process::id()),
             Some(mod_plan),
         );
+        resilience.set_active_neoforge_generation(
+            prepared_neoforge.generation_id.clone(),
+            prepared_neoforge.manifest_sha256.clone(),
+        );
+        let official_agent_jar = match resolve_agent_jar_strict(
+            &current_dir,
+            env::var_os("JVM_COMBINER_TEST_AGENT").is_some(),
+        ) {
+            Ok(jar) => jar,
+            Err(err) => {
+                eprintln!("[Fusion][Agent] Fail-closed: {err}");
+                return;
+            }
+        };
+        let official_agent_sha256 = match fusion_resilience::compute_file_sha256(&official_agent_jar) {
+            Ok((_, sha)) => sha,
+            Err(err) => {
+                eprintln!("[Fusion][Agent] Fail-closed: failed to hash agent {}: {err}", official_agent_jar.display());
+                return;
+            }
+        };
         let runtime_cfg = fusion_resilience::FusionRuntimeConfig::load_or_default(&config_path);
         let _ = resilience.apply_config(runtime_cfg);
         let restored_journal = resilience.restore_journal_from_disk(&journal_path);
@@ -5581,7 +5660,7 @@ fn main() {
             );
         }
 
-        let spawn_fusion_fabric = |log_hub: &std::sync::Arc<log_hub::LogHub>| -> Result<(std::process::Child, u32), String> {
+        let spawn_fusion_fabric = |session_id: &str, authority_epoch: u64, log_hub: &std::sync::Arc<log_hub::LogHub>| -> Result<(std::process::Child, u32), String> {
             let mut cmd = std::process::Command::new(&executable);
             cmd.arg("--mode")
                 .arg("fabric")
@@ -5591,6 +5670,8 @@ fn main() {
                     "JVM_COMBINER_BUS_SOCKET",
                     data_bus_socket_path().map_err(|e| format!("[DataBus] socket path unavailable: {e}"))?,
                 )
+                .env("JVM_COMBINER_SESSION_ID", session_id)
+                .env("JVM_COMBINER_AUTHORITY_EPOCH", authority_epoch.to_string())
                 .env("JVM_COMBINER_WINDOW_EXTERNAL", "1")
                 .env("JVM_COMBINER_WINDOW_SOCKET", &window_socket_path)
                 .stdout(std::process::Stdio::piped())
@@ -5623,13 +5704,23 @@ fn main() {
             Ok((child, pid))
         };
 
-        let spawn_fusion_neoforge = |log_hub: &std::sync::Arc<log_hub::LogHub>| -> Result<(std::process::Child, u32), String> {
-            let mut cmd = build_neoforge_command(&sandbox_dir, &current_dir, &window_runtime)?;
+        let spawn_fusion_neoforge = |session_id: &str, authority_epoch: u64, log_hub: &std::sync::Arc<log_hub::LogHub>| -> Result<(std::process::Child, u32, String, String), String> {
+            let (manifest, manifest_sha256) = fusion_resilience::verify_generation_manifest(&sandbox_dir.join("neoforge_env"))
+                .map_err(|e| format!("[Fusion] NeoForge generation verification failed: {e}"))?;
+            let bus_socket = data_bus_socket_path()
+                .map_err(|e| format!("[Fusion] NeoForge bus socket unavailable: {e}"))?;
+            let mut cmd = build_neoforge_command(
+                &sandbox_dir,
+                &current_dir,
+                &window_runtime,
+                &bus_socket,
+                session_id,
+                authority_epoch,
+            )?;
             cmd.env("JVM_COMBINER_BUS_EXTERNAL", "1")
-                .env(
-                    "JVM_COMBINER_BUS_SOCKET",
-                    data_bus_socket_path().map_err(|e| format!("[Fusion] NeoForge bus socket unavailable: {e}"))?,
-                )
+                .env("JVM_COMBINER_BUS_SOCKET", &bus_socket)
+                .env("JVM_COMBINER_SESSION_ID", session_id)
+                .env("JVM_COMBINER_AUTHORITY_EPOCH", authority_epoch.to_string())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
             let mut child = cmd.spawn().map_err(|e| format!("NeoForge spawn failed: {e}"))?;
@@ -5644,7 +5735,26 @@ fn main() {
                 let stderr = child.stderr.take().ok_or_else(|| "NeoForge stderr pipe missing".to_string())?;
                 spawn_log_reader(stdout, std::sync::Arc::clone(log_hub), "neoforge", "stdout")
                     .map_err(|e| format!("NeoForge stdout reader: {e}"))?;
-                spawn_log_reader(stderr, std::sync::Arc::clone(log_hub), "neoforge", "stderr")
+                let hub_err = std::sync::Arc::clone(log_hub);
+                std::thread::Builder::new()
+                    .name("fusion-log-neoforge-stderr".to_string())
+                    .spawn(move || {
+                        use std::io::BufRead;
+                        let reader = std::io::BufReader::new(stderr);
+                        for line in reader.lines().map_while(Result::ok) {
+                            if line.contains("[CombinerBusAgent]") {
+                                eprintln!("{line}");
+                            }
+                            let level = if line.contains("ERROR") || line.contains("FATAL") {
+                                "ERROR"
+                            } else if line.contains("WARN") {
+                                "WARN"
+                            } else {
+                                "INFO"
+                            };
+                            hub_err.push("neoforge", "stderr", level, &line);
+                        }
+                    })
                     .map_err(|e| format!("NeoForge stderr reader: {e}"))?;
                 Ok(())
             })();
@@ -5654,16 +5764,21 @@ fn main() {
                 let _ = child.wait();
                 return Err(e);
             }
-            eprintln!("[Fusion] NeoForge Java child started: pid={pid}");
+            eprintln!(
+                "[Fusion] NeoForge Java child started: pid={pid} expected_generation={}",
+                manifest.generation_id
+            );
             log_hub.push("fusion", "stdout", "INFO", &format!("NeoForge child started: pid={pid}"));
-            Ok((child, pid))
+            Ok((child, pid, manifest.generation_id, manifest_sha256))
         };
 
         // Shared cleanup state exists before either Minecraft child starts.
         let mut last_registered_windows = Vec::new();
         let mut neoforge_child: Option<std::process::Child> = None;
 
-        let (mut fabric_child, mut fabric_pid) = match spawn_fusion_fabric(&log_hub) {
+        let init_session_id = resilience.lifecycle.session_id.clone();
+        let init_epoch = resilience.lifecycle.authority_epoch.max(1);
+        let (mut fabric_child, mut fabric_pid) = match spawn_fusion_fabric(&init_session_id, init_epoch, &log_hub) {
             Ok((child, pid)) => (Some(child), pid),
             Err(error) => {
                 eprintln!("[Fusion] {error}");
@@ -5677,9 +5792,10 @@ fn main() {
             }
         };
 
-        let mut neoforge_pid = match spawn_fusion_neoforge(&log_hub) {
-            Ok((child, pid)) => {
+        let mut neoforge_pid = match spawn_fusion_neoforge(&init_session_id, init_epoch, &log_hub) {
+            Ok((child, pid, exp_gen, exp_msha)) => {
                 neoforge_child = Some(child);
+                resilience.set_expected_neoforge_generation(exp_gen, exp_msha);
                 pid
             }
             Err(error) => {
@@ -5796,7 +5912,9 @@ fn main() {
                             eprintln!("[Fusion][Resilience] Fabric restart budget exhausted");
                         }
                     } else if resilience.should_restart_fabric(now) {
-                        match spawn_fusion_fabric(&log_hub) {
+                        let next_epoch = resilience.lifecycle.authority_epoch.saturating_add(1);
+                        let sess = resilience.lifecycle.session_id.clone();
+                        match spawn_fusion_fabric(&sess, next_epoch, &log_hub) {
                             Ok((child, new_pid)) => {
                                 fabric_child = Some(child);
                                 fabric_pid = new_pid;
@@ -5863,11 +5981,14 @@ fn main() {
                             eprintln!("[Fusion][Resilience] NeoForge restart budget exhausted; continuing in Degraded mode if Fabric is alive");
                         }
                     } else if resilience.should_restart_neoforge(now) {
-                        match spawn_fusion_neoforge(&log_hub) {
-                            Ok((child, new_pid)) => {
+                        let epoch = resilience.lifecycle.authority_epoch;
+                        let sess = resilience.lifecycle.session_id.clone();
+                        match spawn_fusion_neoforge(&sess, epoch, &log_hub) {
+                            Ok((child, new_pid, exp_gen, exp_msha)) => {
                                 neoforge_child = Some(child);
                                 neoforge_pid = new_pid;
                                 live_child_pids.insert(new_pid);
+                                resilience.set_expected_neoforge_generation(exp_gen, exp_msha);
                                 resilience.on_neoforge_restarted(new_pid);
                                 resilience.write_session_snapshot(&session_snapshot_path);
                                 eprintln!(
@@ -6241,6 +6362,10 @@ fn main() {
                                 match fusion_resilience::prepare_isolated_neoforge_env(&sandbox_dir, &refreshed) {
                                     Ok(env) if env.verified => {
                                         resilience.mod_plan = Some(refreshed);
+                                        resilience.set_active_neoforge_generation(
+                                            env.generation_id.clone(),
+                                            env.manifest_sha256.clone(),
+                                        );
                                         resilience.record_event("user_cmd:rescan_mods_staged");
                                         resilience.complete_control_command(
                                             &req_id,
@@ -6322,6 +6447,85 @@ fn main() {
                                     format!("unknown_action:{other}"),
                                 );
                             }
+                        }
+                    }
+                }
+                let (fabric_conn, neoforge_conn) = data_bus::connected_roles();
+                resilience.record_databus_connected("fabric", fabric_conn);
+                resilience.record_databus_connected("neoforge", neoforge_conn);
+                for role in ["fabric", "neoforge"] {
+                    if let Some(hello) = data_bus::verified_agent_hello(role) {
+                        let identity = fusion_resilience::AgentHelloIdentity {
+                            loader: hello.loader,
+                            pid: hello.pid,
+                            pid_version: Some(hello.pid_version as u64),
+                            agent_version: hello.agent_version,
+                            build_id: hello.build_id,
+                            agent_sha256: hello.agent_sha256,
+                            protocol_version: hello.protocol_version,
+                            session_id: hello.session_id,
+                            authority_epoch: hello.authority_epoch,
+                            generation_id: hello.generation_id,
+                            manifest_sha256: hello.manifest_sha256,
+                        };
+                        let already_registered = match role {
+                            "fabric" => resilience.fabric_agent_hello.as_ref() == Some(&identity),
+                            "neoforge" => resilience.neoforge_agent_hello.as_ref() == Some(&identity),
+                            _ => true,
+                        };
+                        if !already_registered {
+                            match resilience.register_agent_hello(identity, Some(&official_agent_sha256)) {
+                                Ok(()) => {
+                                    eprintln!("[Fusion][Agent] Registered verified HELLO from {role}");
+                                    resilience.record_event(format!("agent_hello_verified:{role}"));
+                                }
+                                Err(err) => {
+                                    eprintln!("[Fusion][Agent][SECURITY] Rejected HELLO from {role}: {err}");
+                                    resilience.record_event(format!("agent_hello_rejected:{role}:{err}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                let (ps_sent, ps_ack, fabric_wid, neoforge_wid) = data_bus::player_sync_stats();
+                let same_world = match (&fabric_wid, &neoforge_wid) {
+                    (Some(fw), Some(nw)) if !fw.is_empty() && fw == nw => true,
+                    _ => false,
+                };
+                if ps_sent > 0 && (resilience.player_sync_received_count == 0 || ps_sent.saturating_sub(resilience.player_sync_received_count) >= 20 || (ps_ack > resilience.player_sync_received_count && ps_ack % 20 == 0)) {
+                    eprintln!(
+                        "[Fusion][PlayerSync] sent={ps_sent} ack={ps_ack} same_world={same_world} fabric_world={fabric_wid:?} neoforge_world={neoforge_wid:?}"
+                    );
+                }
+                if ps_ack > resilience.player_sync_received_count {
+                    if let Some(fpid) = resilience.databus.fabric_authorized_pid {
+                        let sess = resilience.lifecycle.session_id.clone();
+                        let auth_ep = resilience.databus.authority_epoch;
+                        let world_ep = resilience.world_epoch;
+                        let _ = resilience.record_player_sync_event(
+                            &sess,
+                            auth_ep,
+                            world_ep,
+                            fpid,
+                            ps_ack,
+                        );
+                    }
+                }
+                let (es_sent, es_ack) = data_bus::entity_sync_stats();
+                if es_ack > resilience.entity_sync_ack_count {
+                    if let Some(nfpid) = resilience.databus.neoforge_authorized_pid {
+                        let sess = resilience.lifecycle.session_id.clone();
+                        let auth_ep = resilience.databus.authority_epoch;
+                        let world_ep = resilience.world_epoch;
+                        let _ = resilience.record_entity_sync_ack_event(
+                            &sess,
+                            auth_ep,
+                            world_ep,
+                            nfpid,
+                            es_ack,
+                        );
+                        if es_ack == 1 || es_ack % 20 == 0 {
+                            eprintln!("[Fusion][EntitySync] sent={es_sent} ack={es_ack}");
                         }
                     }
                 }
@@ -6432,16 +6636,32 @@ fn main() {
             .bridge_agent_arg("fabric")
             .expect("[WindowIntegration] 无法生成 Fabric Bridge 参数"),
     );
-    let agent_jar = resolve_agent_jar_strict(&project_root, false)
-        .expect("[Agent] Strict resolution failed in Fabric-Sandbox mode");
-    if agent_jar.exists() {
-        jvm_args.push(format!(
-            "-javaagent:{}={}",
-            agent_jar.display(),
-            "Fabric-Sandbox"
-        ));
-        println!("[Rust] 强行注入 -javaagent: {}", agent_jar.display());
-    }
+    let allow_test_fallback = env::var_os("JVM_COMBINER_TEST_AGENT").is_some();
+    let agent_jar = resolve_agent_jar_strict(&project_root, allow_test_fallback)
+        .expect("[Agent] Strict resolution failed in Fabric/Forge Sandbox mode");
+    let bus_socket = if env::var_os("JVM_COMBINER_BUS_EXTERNAL").is_some() {
+        PathBuf::from(env::var_os("JVM_COMBINER_BUS_SOCKET").expect("[DataBus] missing JVM_COMBINER_BUS_SOCKET"))
+    } else {
+        data_bus_socket_path().expect("[DataBus] socket path unavailable")
+    };
+    let session_id = env::var("JVM_COMBINER_SESSION_ID")
+        .unwrap_or_else(|_| format!("{}-{}", if is_forge { "forge" } else { "fabric" }, std::process::id()));
+    let authority_epoch = env::var("JVM_COMBINER_AUTHORITY_EPOCH")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1);
+    let agent_arg = format_java_agent_arg(
+        &agent_jar,
+        if is_forge { "forge" } else { "fabric" },
+        &session_id,
+        &bus_socket,
+        "fusion",
+        authority_epoch,
+        None,
+        None,
+    );
+    jvm_args.push(agent_arg);
+    println!("[Rust] 强行注入 -javaagent: {}", agent_jar.display());
 
     let mut builder = InitArgsBuilder::new().version(JNIVersion::V1_8);
     for arg in &jvm_args {

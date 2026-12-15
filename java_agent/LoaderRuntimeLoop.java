@@ -151,10 +151,7 @@ public final class LoaderRuntimeLoop {
                 }
             }, "combiner-agent-shutdown"));
 
-            sendLine(writer, String.format(
-                "{\"kind\":\"agent_handshake\",\"loader\":\"%s\",\"session_id\":\"%s\",\"pid\":%d}",
-                loader, sessionId, ProcessHandle.current().pid()
-            ));
+            sendLine(writer, CombinerBusAgent.buildHelloJson(loader, sessionId));
             sendLine(writer, binding.toLoaderBoundJson());
 
             String line;

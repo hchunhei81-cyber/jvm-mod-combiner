@@ -14,7 +14,7 @@ use std::time::Duration;
 
 const MAX_CLIENTS: usize = 8;
 const MAX_MESSAGE: usize = 64 * 1024;
-const OUT_QUEUE: usize = 128;
+const OUT_QUEUE: usize = 1024;
 
 enum WriterCommand {
     Message(String),
@@ -31,6 +31,23 @@ struct Registration {
     generation: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct VerifiedAgentHello {
+    pub role: String,
+    pub pid: u32,
+    pub pid_version: i32,
+    pub loader: String,
+    pub session_id: String,
+    pub authority_epoch: u64,
+    pub agent_version: String,
+    pub build_id: String,
+    pub agent_sha256: String,
+    pub protocol_version: u32,
+    pub generation_id: Option<String>,
+    pub manifest_sha256: Option<String>,
+    pub auth_generation: u64,
+}
+
 #[derive(Clone)]
 struct Authorization {
     pid: u32,
@@ -42,6 +59,13 @@ struct Authorization {
 struct State {
     authorizations: HashMap<String, Authorization>,
     registrations: HashMap<String, Registration>,
+    agent_hellos: HashMap<String, VerifiedAgentHello>,
+    player_sync_count: u64,
+    player_sync_ack_count: u64,
+    fabric_world_id: Option<String>,
+    neoforge_world_id: Option<String>,
+    entity_sync_count: u64,
+    entity_sync_ack_count: u64,
 }
 
 struct Server {
@@ -194,6 +218,13 @@ pub fn start() -> io::Result<()> {
         let state = Arc::new(Mutex::new(State {
             authorizations: HashMap::new(),
             registrations: HashMap::new(),
+            agent_hellos: HashMap::new(),
+            player_sync_count: 0,
+            player_sync_ack_count: 0,
+            fabric_world_id: None,
+            neoforge_world_id: None,
+            entity_sync_count: 0,
+            entity_sync_ack_count: 0,
         }));
         let stopping = Arc::new(AtomicBool::new(false));
         let clients = Arc::new(AtomicUsize::new(0));
@@ -340,11 +371,61 @@ fn revoke_from_state(state: &mut State, role: &str, pid: u32) -> io::Result<Opti
     }
 
     state.authorizations.remove(role);
+    state.agent_hellos.remove(role);
 
     Ok(state
         .registrations
         .remove(role)
         .map(|registration| registration.sender))
+}
+
+pub fn connected_roles() -> (bool, bool) {
+    let Some(server) = SERVER.get() else {
+        return (false, false);
+    };
+    let Ok(state) = server.state.lock() else {
+        return (false, false);
+    };
+    let fabric = state.registrations.contains_key("fabric") && state.authorizations.contains_key("fabric");
+    let neoforge = state.registrations.contains_key("neoforge") && state.authorizations.contains_key("neoforge");
+    (fabric, neoforge)
+}
+
+pub fn verified_agent_hello(role: &str) -> Option<VerifiedAgentHello> {
+    let server = SERVER.get()?;
+    let state = server.state.lock().ok()?;
+    let hello = state.agent_hellos.get(role)?;
+    let auth = state.authorizations.get(role)?;
+    if auth.generation == hello.auth_generation && auth.pid == hello.pid {
+        Some(hello.clone())
+    } else {
+        None
+    }
+}
+
+pub fn player_sync_stats() -> (u64, u64, Option<String>, Option<String>) {
+    let Some(server) = SERVER.get() else {
+        return (0, 0, None, None);
+    };
+    let Ok(guard) = server.state.lock() else {
+        return (0, 0, None, None);
+    };
+    (
+        guard.player_sync_count,
+        guard.player_sync_ack_count,
+        guard.fabric_world_id.clone(),
+        guard.neoforge_world_id.clone(),
+    )
+}
+
+pub fn entity_sync_stats() -> (u64, u64) {
+    let Some(server) = SERVER.get() else {
+        return (0, 0);
+    };
+    let Ok(guard) = server.state.lock() else {
+        return (0, 0);
+    };
+    (guard.entity_sync_count, guard.entity_sync_ack_count)
 }
 
 fn revoke_registration(state: &Arc<Mutex<State>>, role: &str, pid: u32) -> io::Result<()> {
@@ -650,7 +731,96 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             continue;
         }
 
-        let kind = message.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = message
+            .get("type")
+            .or_else(|| message.get("kind"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        if matches!(kind, "agent_hello" | "agent_handshake") {
+            let claimed_loader = message
+                .get("loader")
+                .and_then(|v| v.as_str())
+                .unwrap_or(role.as_str());
+            if claimed_loader != role {
+                send_error(&tx, "agent_loader_mismatch");
+                continue;
+            }
+            if let Some(claimed_pid) = message.get("pid").and_then(|v| v.as_u64()) {
+                if claimed_pid != u64::from(identity.pid) {
+                    send_error(&tx, "agent_pid_mismatch");
+                    continue;
+                }
+            }
+            let hello = VerifiedAgentHello {
+                role: role.clone(),
+                pid: identity.pid,
+                pid_version: identity.pid_version,
+                loader: claimed_loader.to_string(),
+                session_id: message
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                authority_epoch: message
+                    .get("authority_epoch")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0),
+                agent_version: message
+                    .get("agent_version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                build_id: message
+                    .get("build_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                agent_sha256: message
+                    .get("agent_sha256")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                protocol_version: message
+                    .get("protocol_version")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+                generation_id: message
+                    .get("generation_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                manifest_sha256: message
+                    .get("manifest_sha256")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string()),
+                auth_generation: generation,
+            };
+            if let Ok(mut st) = state.lock() {
+                let still_auth = st.authorizations.get(&role).is_some_and(|a| {
+                    a.pid == identity.pid && a.generation == generation
+                });
+                if !still_auth {
+                    send_error(&tx, "authorization_revoked");
+                    break;
+                }
+                st.agent_hellos.insert(role.clone(), hello);
+            }
+            eprintln!(
+                "[DataBus] Verified Agent HELLO: role={role} pid={} pid_version={}",
+                identity.pid, identity.pid_version
+            );
+            let ack = serde_json::json!({
+                "agent_hello_ack": true,
+                "role": role,
+                "pid": identity.pid,
+                "pid_version": identity.pid_version,
+            })
+            .to_string();
+            let _ = tx.try_send(WriterCommand::Message(ack));
+            continue;
+        }
         let to = message
             .get("to")
             .and_then(|v| v.as_str())
@@ -664,9 +834,14 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
         let authoritative = matches!(
             kind,
             "player_move"
+                | "player_sync"
+                | "player_leave"
                 | "entity_spawn"
                 | "entity_update"
                 | "entity_remove"
+                | "monster_spawn"
+                | "monster_update"
+                | "monster_remove"
                 | "mechanical_state"
                 | "mechanical_snapshot"
                 | "mechanical_operation_result"
@@ -675,6 +850,53 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
         if authoritative && role != "fabric" {
             send_error(&tx, "state_authority_violation");
             continue;
+        }
+
+        if kind == "player_sync" && role == "fabric" {
+            if let Ok(mut st) = state.lock() {
+                st.player_sync_count = st.player_sync_count.saturating_add(1);
+                if let Some(wid) = message.get("world_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    st.fabric_world_id = Some(wid.to_string());
+                }
+                if st.player_sync_count == 1 || st.player_sync_count % 40 == 0 {
+                    eprintln!("[DataBus][PlayerSync] fabric->bus count={}", st.player_sync_count);
+                }
+            }
+        } else if kind == "player_leave" && role == "fabric" {
+            if let Ok(mut st) = state.lock() {
+                st.fabric_world_id = None;
+                eprintln!("[DataBus][PlayerSync] fabric left world");
+            }
+        } else if kind == "player_sync_ack" && role == "neoforge" {
+            let applied = message.get("applied").and_then(|v| v.as_bool()).unwrap_or(true);
+            if applied {
+                if let Ok(mut st) = state.lock() {
+                    st.player_sync_ack_count = st.player_sync_ack_count.saturating_add(1);
+                    if let Some(wid) = message.get("neoforge_world_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        st.neoforge_world_id = Some(wid.to_string());
+                    }
+                    if st.player_sync_ack_count == 1 || st.player_sync_ack_count % 40 == 0 {
+                        eprintln!("[DataBus][PlayerSync] neoforge->bus ack_count={}", st.player_sync_ack_count);
+                    }
+                }
+            }
+        } else if matches!(kind, "monster_spawn" | "monster_update" | "monster_remove") && role == "fabric" {
+            if let Ok(mut st) = state.lock() {
+                st.entity_sync_count = st.entity_sync_count.saturating_add(1);
+                if st.entity_sync_count == 1 || st.entity_sync_count % 40 == 0 {
+                    eprintln!("[DataBus][EntitySync] fabric->bus kind={kind} count={}", st.entity_sync_count);
+                }
+            }
+        } else if kind == "monster_ack" && role == "neoforge" {
+            let applied = message.get("applied").and_then(|v| v.as_bool()).unwrap_or(true);
+            if applied {
+                if let Ok(mut st) = state.lock() {
+                    st.entity_sync_ack_count = st.entity_sync_ack_count.saturating_add(1);
+                    if st.entity_sync_ack_count == 1 || st.entity_sync_ack_count % 40 == 0 {
+                        eprintln!("[DataBus][EntitySync] neoforge->bus ack_count={}", st.entity_sync_ack_count);
+                    }
+                }
+            }
         }
 
         // Attack execution requires a separately authenticated server-side
@@ -804,6 +1026,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
 
         if owns_registration {
             state.registrations.remove(&role);
+            state.agent_hellos.remove(&role);
         }
     }
 
@@ -902,6 +1125,13 @@ mod revocation_tests {
         State {
             authorizations,
             registrations: HashMap::new(),
+            agent_hellos: HashMap::new(),
+            player_sync_count: 0,
+            player_sync_ack_count: 0,
+            fabric_world_id: None,
+            neoforge_world_id: None,
+            entity_sync_count: 0,
+            entity_sync_ack_count: 0,
         }
     }
 
@@ -1133,6 +1363,13 @@ mod integration_tests {
         let state = Arc::new(Mutex::new(State {
             authorizations: HashMap::new(),
             registrations: HashMap::new(),
+            agent_hellos: HashMap::new(),
+            player_sync_count: 0,
+            player_sync_ack_count: 0,
+            fabric_world_id: None,
+            neoforge_world_id: None,
+            entity_sync_count: 0,
+            entity_sync_ack_count: 0,
         }));
         let stopping = Arc::new(AtomicBool::new(false));
 
@@ -1367,6 +1604,77 @@ mod integration_tests {
         drop(fabric);
         drop(neoforge);
 
+        stop_test_server(&path, &stopping, accept_thread);
+    }
+
+    #[test]
+    fn real_java_agent_hello_verified_and_mismatched_loader_rejected() {
+        let agent_jar = std::path::Path::new("target/combiner-agent.jar");
+        if !agent_jar.is_file() {
+            panic!("target/combiner-agent.jar must exist before running real_java_agent_hello test");
+        }
+        let (_, expected_sha) = crate::fusion_resilience::compute_file_sha256(agent_jar).unwrap();
+        let (path, state, stopping, accept_thread) = start_test_server();
+
+        // 1. Forged loader claim over authorized socket must be rejected fail-closed.
+        let mut forged = ChildClient::spawn(&path, true);
+        add_authorization(&state, "neoforge", forged.child.id());
+        forged.connect();
+        wait_registered(&state, "neoforge", &mut forged);
+        let err = response_json(&forged.send_json(
+            r#"{"type":"agent_hello","broadcast":true,"loader":"fabric","session_id":"sess-real","authority_epoch":7}"#,
+        ));
+        assert_eq!(err["error"], "agent_loader_mismatch");
+        assert!(state.lock().unwrap().agent_hellos.get("neoforge").is_none());
+        revoke_registration(&state, "neoforge", forged.child.id()).unwrap();
+        drop(forged);
+
+        // 2. Real JVM executing CombinerBusAgent sends real HELLO with JAR SHA-256 and Generation.
+        let java_arg = format!(
+            "loader=neoforge,bus={},session=sess-real,mode=fusion,epoch=7,generation=gen-real-1,manifest_sha256=msha-1",
+            path.display()
+        );
+        let mut child = std::process::Command::new("java")
+            .arg(format!("-javaagent:{}={}", agent_jar.display(), java_arg))
+            .arg("-cp")
+            .arg(agent_jar)
+            .arg("com.jvmcombiner.agent.CombinerBusAgent")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn java with CombinerBusAgent");
+
+        // wait briefly while loop prints main if needed; authorize PID immediately just like Fusion does.
+        let pid = child.id();
+        add_authorization(&state, "neoforge", pid);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut verified = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(h) = state.lock().unwrap().agent_hellos.get("neoforge").cloned() {
+                verified = Some(h);
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let hello = verified.expect("expected real Java Agent HELLO in DataBus state");
+        assert_eq!(hello.role, "neoforge");
+        assert_eq!(hello.pid, pid);
+        assert_eq!(hello.loader, "neoforge");
+        assert_eq!(hello.session_id, "sess-real");
+        assert_eq!(hello.authority_epoch, 7);
+        assert_eq!(hello.agent_version, "1.2.0");
+        assert_eq!(hello.build_id, "jvm-combiner-agent-v2");
+        assert_eq!(hello.protocol_version, 2);
+        assert_eq!(hello.agent_sha256, expected_sha);
+        assert_eq!(hello.generation_id.as_deref(), Some("gen-real-1"));
+        assert_eq!(hello.manifest_sha256.as_deref(), Some("msha-1"));
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = revoke_registration(&state, "neoforge", pid);
         stop_test_server(&path, &stopping, accept_thread);
     }
 }

@@ -56,6 +56,91 @@ struct Authorization {
     generation: u64,
 }
 
+#[derive(Default)]
+struct RegistryCompatState {
+    fabric_reported: bool,
+    neoforge_reported: bool,
+    fabric_mod_ids: std::collections::HashSet<String>,
+    neoforge_mod_ids: std::collections::HashSet<String>,
+    fabric_mod_items: std::collections::HashSet<String>,
+    neoforge_mod_items: std::collections::HashSet<String>,
+    fabric_mod_blocks: std::collections::HashSet<String>,
+    neoforge_mod_blocks: std::collections::HashSet<String>,
+    item_sync_count: u64,
+    block_sync_count: u64,
+    interact_intent_count: u64,
+    interact_ack_count: u64,
+}
+
+impl RegistryCompatState {
+    fn record(
+        &mut self,
+        role: &str,
+        mod_ids: Vec<String>,
+        mod_items: Vec<String>,
+        mod_blocks: Vec<String>,
+    ) {
+        if role == "fabric" {
+            self.fabric_reported = true;
+            self.fabric_mod_ids = mod_ids.into_iter().collect();
+            self.fabric_mod_items = mod_items.into_iter().collect();
+            self.fabric_mod_blocks = mod_blocks.into_iter().collect();
+        } else if role == "neoforge" {
+            self.neoforge_reported = true;
+            self.neoforge_mod_ids = mod_ids.into_iter().collect();
+            self.neoforge_mod_items = mod_items.into_iter().collect();
+            self.neoforge_mod_blocks = mod_blocks.into_iter().collect();
+        }
+        if self.fabric_reported && self.neoforge_reported {
+            let common: Vec<&String> = self
+                .fabric_mod_ids
+                .intersection(&self.neoforge_mod_ids)
+                .collect();
+            let fabric_only: Vec<&String> = self
+                .fabric_mod_ids
+                .difference(&self.neoforge_mod_ids)
+                .collect();
+            let neoforge_only: Vec<&String> = self
+                .neoforge_mod_ids
+                .difference(&self.fabric_mod_ids)
+                .collect();
+            eprintln!(
+                "[DataBus][RegistryCompat] common_mods={:?} fabric_only_mods={:?} neoforge_only_mods={:?}",
+                common, fabric_only, neoforge_only
+            );
+        }
+    }
+
+    fn map_item_for_neoforge(&self, item_id: &str) -> (String, bool) {
+        if item_id.is_empty() || item_id.starts_with("minecraft:") {
+            return (item_id.to_string(), false);
+        }
+        if self.neoforge_mod_items.contains(item_id) {
+            (item_id.to_string(), false)
+        } else {
+            ("minecraft:barrier".to_string(), true)
+        }
+    }
+
+    fn map_block_for_neoforge(&self, block_id: &str) -> (String, bool) {
+        if block_id.is_empty() || block_id.starts_with("minecraft:") {
+            return (block_id.to_string(), false);
+        }
+        if self.neoforge_mod_blocks.contains(block_id) {
+            (block_id.to_string(), false)
+        } else {
+            ("minecraft:stone".to_string(), true)
+        }
+    }
+
+    fn fabric_has_target(&self, target_id: &str) -> bool {
+        if target_id.is_empty() || target_id.starts_with("minecraft:") {
+            return true;
+        }
+        self.fabric_mod_items.contains(target_id) || self.fabric_mod_blocks.contains(target_id)
+    }
+}
+
 struct State {
     authorizations: HashMap<String, Authorization>,
     registrations: HashMap<String, Registration>,
@@ -66,6 +151,7 @@ struct State {
     neoforge_world_id: Option<String>,
     entity_sync_count: u64,
     entity_sync_ack_count: u64,
+    registry_compat: RegistryCompatState,
 }
 
 struct Server {
@@ -225,6 +311,7 @@ pub fn start() -> io::Result<()> {
             neoforge_world_id: None,
             entity_sync_count: 0,
             entity_sync_ack_count: 0,
+            registry_compat: RegistryCompatState::default(),
         }));
         let stopping = Arc::new(AtomicBool::new(false));
         let clients = Arc::new(AtomicUsize::new(0));
@@ -512,13 +599,42 @@ fn read_bounded_line(stream: &mut UnixStream) -> io::Result<BoundedLine> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "message is not UTF-8"))
 }
 
+fn write_all_resilient(stream: &mut UnixStream, mut data: &[u8]) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !data.is_empty() {
+        match stream.write(data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => data = &data[n..],
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn writer_loop(mut stream: UnixStream, rx: mpsc::Receiver<WriterCommand>) {
     while let Ok(command) = rx.recv() {
         match command {
             WriterCommand::Message(message) => {
-                if stream.write_all(message.as_bytes()).is_err()
-                    || stream.write_all(b"\n").is_err()
-                    || stream.flush().is_err()
+                if write_all_resilient(&mut stream, message.as_bytes()).is_err()
+                    || write_all_resilient(&mut stream, b"\n").is_err()
                 {
                     break;
                 }
@@ -735,9 +851,10 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             .get("type")
             .or_else(|| message.get("kind"))
             .and_then(|v| v.as_str())
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_string();
 
-        if matches!(kind, "agent_hello" | "agent_handshake") {
+        if matches!(kind.as_str(), "agent_hello" | "agent_handshake") {
             let claimed_loader = message
                 .get("loader")
                 .and_then(|v| v.as_str())
@@ -832,7 +949,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             .unwrap_or(false);
 
         let authoritative = matches!(
-            kind,
+            kind.as_str(),
             "player_move"
                 | "player_sync"
                 | "player_leave"
@@ -845,6 +962,9 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                 | "mechanical_state"
                 | "mechanical_snapshot"
                 | "mechanical_operation_result"
+                | "item_sync"
+                | "block_sync"
+                | "interact_ack"
         );
 
         if authoritative && role != "fabric" {
@@ -880,7 +1000,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                     }
                 }
             }
-        } else if matches!(kind, "monster_spawn" | "monster_update" | "monster_remove") && role == "fabric" {
+        } else if matches!(kind.as_str(), "monster_spawn" | "monster_update" | "monster_remove") && role == "fabric" {
             if let Ok(mut st) = state.lock() {
                 st.entity_sync_count = st.entity_sync_count.saturating_add(1);
                 if st.entity_sync_count == 1 || st.entity_sync_count % 40 == 0 {
@@ -897,6 +1017,111 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                     }
                 }
             }
+        } else if kind == "registry_sync" {
+            let vanilla_items = message.get("vanilla_items").and_then(|v| v.as_u64()).unwrap_or(0);
+            let vanilla_blocks = message.get("vanilla_blocks").and_then(|v| v.as_u64()).unwrap_or(0);
+            let mod_ids: Vec<String> = message
+                .get("mod_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let mod_items: Vec<String> = message
+                .get("mod_items")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let mod_blocks: Vec<String> = message
+                .get("mod_blocks")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            eprintln!(
+                "[DataBus][RegistrySync] role={} vanilla_items={} vanilla_blocks={} mod_ids={:?} mod_items={} mod_blocks={}",
+                role, vanilla_items, vanilla_blocks, mod_ids, mod_items.len(), mod_blocks.len()
+            );
+            if let Ok(mut st) = state.lock() {
+                st.registry_compat.record(&role, mod_ids, mod_items, mod_blocks);
+            }
+        } else if kind == "item_sync" && role == "fabric" {
+            let main_item = message.get("main_hand_item").and_then(|v| v.as_str()).unwrap_or("minecraft:air").to_string();
+            let off_item = message.get("off_hand_item").and_then(|v| v.as_str()).unwrap_or("minecraft:air").to_string();
+            if let Ok(mut st) = state.lock() {
+                st.registry_compat.item_sync_count = st.registry_compat.item_sync_count.saturating_add(1);
+                let (mapped_main, deg_main) = st.registry_compat.map_item_for_neoforge(&main_item);
+                let (mapped_off, deg_off) = st.registry_compat.map_item_for_neoforge(&off_item);
+                let degraded = deg_main || deg_off;
+                message["mapped_main_hand_item"] = serde_json::Value::String(mapped_main.clone());
+                message["mapped_off_hand_item"] = serde_json::Value::String(mapped_off.clone());
+                message["degraded"] = serde_json::Value::Bool(degraded);
+                if st.registry_compat.item_sync_count <= 5 || st.registry_compat.item_sync_count % 20 == 0 {
+                    eprintln!(
+                        "[DataBus][ItemSync] count={} main={}->{} off={}->{} degraded={}",
+                        st.registry_compat.item_sync_count, main_item, mapped_main, off_item, mapped_off, degraded
+                    );
+                }
+            }
+        } else if kind == "block_sync" && role == "fabric" {
+            let block_id = message.get("block_id").and_then(|v| v.as_str()).unwrap_or("minecraft:air").to_string();
+            if let Ok(mut st) = state.lock() {
+                st.registry_compat.block_sync_count = st.registry_compat.block_sync_count.saturating_add(1);
+                let (mapped_block, degraded) = st.registry_compat.map_block_for_neoforge(&block_id);
+                message["mapped_block_id"] = serde_json::Value::String(mapped_block.clone());
+                message["degraded"] = serde_json::Value::Bool(degraded);
+                if st.registry_compat.block_sync_count <= 5 || st.registry_compat.block_sync_count % 20 == 0 {
+                    eprintln!(
+                        "[DataBus][BlockSync] count={} block={}->{} degraded={}",
+                        st.registry_compat.block_sync_count, block_id, mapped_block, degraded
+                    );
+                }
+            }
+        } else if kind == "interact_intent" && role == "neoforge" {
+            let req_id = message.get("request_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let target_id = message.get("target_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if req_id.is_empty() {
+                send_error(&tx, "missing_request_id");
+                continue;
+            }
+            let allowed = if let Ok(mut st) = state.lock() {
+                st.registry_compat.interact_intent_count = st.registry_compat.interact_intent_count.saturating_add(1);
+                st.registry_compat.fabric_has_target(&target_id)
+            } else {
+                false
+            };
+            if !allowed {
+                let reject = serde_json::json!({
+                    "type": "interact_ack",
+                    "request_id": req_id,
+                    "target_id": target_id,
+                    "accepted": false,
+                    "reason": "unknown_mod_id_on_authority"
+                })
+                .to_string();
+                let _ = tx.try_send(WriterCommand::Message(reject));
+                continue;
+            }
+        } else if kind == "interact_ack" && role == "fabric" {
+            if let Ok(mut st) = state.lock() {
+                st.registry_compat.interact_ack_count = st.registry_compat.interact_ack_count.saturating_add(1);
+            }
+        } else if kind == "mechanical_probe" && role == "fabric" {
+            let present = message
+                .get("create_runtime_present")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            eprintln!(
+                "[DataBus][MechanicalProbe] role=fabric create_runtime_present={}",
+                present
+            );
+        } else if kind == "mechanical_state" && role == "fabric" {
+            let sid = message.get("structure_id").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let rpm = message.get("rpm").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let stress = message.get("stress_su").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cap = message.get("capacity_su").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let over = message.get("overstressed").and_then(|v| v.as_bool()).unwrap_or(false);
+            eprintln!(
+                "[DataBus][MechanicalState] id={} rpm={:.2} stress={:.2} capacity={:.2} overstressed={}",
+                sid, rpm, stress, cap, over
+            );
         }
 
         // Attack execution requires a separately authenticated server-side
@@ -1132,6 +1357,7 @@ mod revocation_tests {
             neoforge_world_id: None,
             entity_sync_count: 0,
             entity_sync_ack_count: 0,
+            registry_compat: RegistryCompatState::default(),
         }
     }
 
@@ -1269,7 +1495,7 @@ mod integration_tests {
             let _ = writeln!(self.input, "EXIT");
             let _ = self.input.flush();
 
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
             loop {
                 match self.child.try_wait() {
                     Ok(Some(_)) => break,
@@ -1370,6 +1596,7 @@ mod integration_tests {
             neoforge_world_id: None,
             entity_sync_count: 0,
             entity_sync_ack_count: 0,
+            registry_compat: RegistryCompatState::default(),
         }));
         let stopping = Arc::new(AtomicBool::new(false));
 

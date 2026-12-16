@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 mod diagnostics;
 mod display_geometry;
 mod display_topology;
@@ -5733,7 +5735,26 @@ fn main() {
             let pipe_res = (|| -> Result<(), String> {
                 let stdout = child.stdout.take().ok_or_else(|| "NeoForge stdout pipe missing".to_string())?;
                 let stderr = child.stderr.take().ok_or_else(|| "NeoForge stderr pipe missing".to_string())?;
-                spawn_log_reader(stdout, std::sync::Arc::clone(log_hub), "neoforge", "stdout")
+                let hub_out = std::sync::Arc::clone(log_hub);
+                std::thread::Builder::new()
+                    .name("fusion-log-neoforge-stdout".to_string())
+                    .spawn(move || {
+                        use std::io::BufRead;
+                        let reader = std::io::BufReader::new(stdout);
+                        for line in reader.lines().map_while(Result::ok) {
+                            if line.contains("[CombinerBusAgent]") {
+                                eprintln!("{line}");
+                            }
+                            let level = if line.contains("ERROR") || line.contains("FATAL") {
+                                "ERROR"
+                            } else if line.contains("WARN") {
+                                "WARN"
+                            } else {
+                                "INFO"
+                            };
+                            hub_out.push("neoforge", "stdout", level, &line);
+                        }
+                    })
                     .map_err(|e| format!("NeoForge stdout reader: {e}"))?;
                 let hub_err = std::sync::Arc::clone(log_hub);
                 std::thread::Builder::new()

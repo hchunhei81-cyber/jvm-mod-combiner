@@ -378,6 +378,7 @@ mod macos {
                 active_displays: *mut u32,
                 display_count: *mut u32,
             ) -> i32;
+            #[allow(clashing_extern_declarations)]
             fn CGDisplayBounds(display: u32) -> CGRect;
         }
 

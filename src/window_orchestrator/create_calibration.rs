@@ -288,7 +288,7 @@ pub fn inspect_create_jar_archive_read_only(
     let mut parsed_recipe_types = Vec::new();
 
     for idx in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| format!("zip entry error: {e}"))?;
         let name = entry

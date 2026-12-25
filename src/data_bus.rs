@@ -70,6 +70,8 @@ struct RegistryCompatState {
     block_sync_count: u64,
     interact_intent_count: u64,
     interact_ack_count: u64,
+    create_runtime_present: Option<bool>,
+    latest_mech_summary: Option<String>,
 }
 
 impl RegistryCompatState {
@@ -112,7 +114,7 @@ impl RegistryCompatState {
     }
 
     fn map_item_for_neoforge(&self, item_id: &str) -> (String, bool) {
-        if item_id.is_empty() || item_id.starts_with("minecraft:") {
+        if item_id.is_empty() || item_id.starts_with("minecraft:") || !self.neoforge_reported {
             return (item_id.to_string(), false);
         }
         if self.neoforge_mod_items.contains(item_id) {
@@ -123,7 +125,7 @@ impl RegistryCompatState {
     }
 
     fn map_block_for_neoforge(&self, block_id: &str) -> (String, bool) {
-        if block_id.is_empty() || block_id.starts_with("minecraft:") {
+        if block_id.is_empty() || block_id.starts_with("minecraft:") || !self.neoforge_reported {
             return (block_id.to_string(), false);
         }
         if self.neoforge_mod_blocks.contains(block_id) {
@@ -1045,11 +1047,29 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
         } else if kind == "item_sync" && role == "fabric" {
             let main_item = message.get("main_hand_item").and_then(|v| v.as_str()).unwrap_or("minecraft:air").to_string();
             let off_item = message.get("off_hand_item").and_then(|v| v.as_str()).unwrap_or("minecraft:air").to_string();
+            let raw_hotbar = message.get("hotbar").and_then(|v| v.as_str()).unwrap_or("").to_string();
             if let Ok(mut st) = state.lock() {
                 st.registry_compat.item_sync_count = st.registry_compat.item_sync_count.saturating_add(1);
                 let (mapped_main, deg_main) = st.registry_compat.map_item_for_neoforge(&main_item);
                 let (mapped_off, deg_off) = st.registry_compat.map_item_for_neoforge(&off_item);
-                let degraded = deg_main || deg_off;
+                let mut degraded = deg_main || deg_off;
+                if !raw_hotbar.is_empty() {
+                    let mapped_slots: Vec<String> = raw_hotbar
+                        .split(',')
+                        .map(|slot| {
+                            if let Some((id, count)) = slot.split_once('#') {
+                                let (mapped_id, deg) = st.registry_compat.map_item_for_neoforge(id);
+                                if deg {
+                                    degraded = true;
+                                }
+                                format!("{mapped_id}#{count}")
+                            } else {
+                                slot.to_string()
+                            }
+                        })
+                        .collect();
+                    message["hotbar"] = serde_json::Value::String(mapped_slots.join(","));
+                }
                 message["mapped_main_hand_item"] = serde_json::Value::String(mapped_main.clone());
                 message["mapped_off_hand_item"] = serde_json::Value::String(mapped_off.clone());
                 message["degraded"] = serde_json::Value::Bool(degraded);
@@ -1108,6 +1128,9 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                 .get("create_runtime_present")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            if let Ok(mut st) = state.lock() {
+                st.registry_compat.create_runtime_present = Some(present);
+            }
             eprintln!(
                 "[DataBus][MechanicalProbe] role=fabric create_runtime_present={}",
                 present
@@ -1118,6 +1141,17 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             let stress = message.get("stress_su").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let cap = message.get("capacity_su").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let over = message.get("overstressed").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Ok(mut st) = state.lock() {
+                st.registry_compat.create_runtime_present = Some(true);
+                st.registry_compat.latest_mech_summary = Some(format!(
+                    "{} {:.0}RPM {:.0}/{:.0}SU{}",
+                    sid,
+                    rpm,
+                    stress,
+                    cap,
+                    if over { " OVER" } else { "" }
+                ));
+            }
             eprintln!(
                 "[DataBus][MechanicalState] id={} rpm={:.2} stress={:.2} capacity={:.2} overstressed={}",
                 sid, rpm, stress, cap, over
@@ -1280,6 +1314,28 @@ impl Drop for Server {
         }
         let _ = &self.clients;
     }
+}
+
+pub fn live_hud_summary() -> String {
+    let Some(server) = SERVER.get() else {
+        return "Fusion HUD: DataBus offline".to_string();
+    };
+    let Ok(st) = server.state.lock() else {
+        return "Fusion HUD: lock busy".to_string();
+    };
+    let rc = &st.registry_compat;
+    let common = rc.fabric_mod_ids.intersection(&rc.neoforge_mod_ids).count();
+    let f_only = rc.fabric_mod_ids.difference(&rc.neoforge_mod_ids).count();
+    let nf_only = rc.neoforge_mod_ids.difference(&rc.fabric_mod_ids).count();
+    let create_part = match (&rc.latest_mech_summary, rc.create_runtime_present) {
+        (Some(summary), _) => format!("Create: {summary}"),
+        (None, Some(true)) => "Create: ON (idle)".to_string(),
+        (None, Some(false)) => "Create: OFF".to_string(),
+        (None, None) => "Create: ...".to_string(),
+    };
+    format!(
+        "Mods c={common} f={f_only} nf={nf_only} | {create_part}"
+    )
 }
 
 #[cfg(test)]

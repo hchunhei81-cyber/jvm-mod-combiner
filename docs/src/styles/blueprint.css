@@ -101,21 +101,11 @@ body {
     visibility var(--dur-short) var(--ease-out);
 }
 
-.bp-nav.is-open .bp-nav-drawer,
-.bp-nav:focus-within .bp-nav-drawer {
+.bp-nav.is-open .bp-nav-drawer {
   transform: translateY(0);
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
-}
-
-@media (hover: hover) {
-  .bp-nav:hover .bp-nav-drawer {
-    transform: translateY(0);
-    opacity: 1;
-    visibility: visible;
-    pointer-events: auto;
-  }
 }
 
 .bp-nav-links {
@@ -190,6 +180,8 @@ body {
 
 .bp-select,
 .bp-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
   height: 36px;
   padding: 0 var(--space-sm);
   background: var(--color-paper-2);
@@ -198,6 +190,7 @@ body {
   border-radius: var(--radius-card);
   font-size: var(--text-sm);
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
   transition: background-color var(--dur-micro) var(--ease-out);
 }
@@ -657,8 +650,6 @@ a.bp-btn-primary:hover,
 .bp-arch-list {
   display: flex;
   flex-direction: column;
-  max-height: 360px;
-  overflow-y: auto;
   border-right: var(--rule-heavy) solid var(--color-rule);
 }
 
@@ -864,6 +855,13 @@ a.bp-btn-primary:hover,
   width: 100%;
   height: 320px;
   display: block;
+  touch-action: none;
+}
+
+.bp-num,
+.bp-meta,
+.bp-game-stat strong {
+  font-variant-numeric: tabular-nums;
 }
 
 /* Subpage Document Grids & Checklists */

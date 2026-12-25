@@ -6,7 +6,7 @@ use std::thread;
 
 use crate::window_orchestrator::data_bus_reliability::{
     DataBusApplyResult, DataBusAuthority, DataBusEntityOp, DataBusEntityState,
-    DataBusRejectReason, DataBusReliabilityRouter,
+    DataBusReliabilityRouter,
 };
 use crate::window_peer::peer_identity;
 

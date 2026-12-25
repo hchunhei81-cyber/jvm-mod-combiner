@@ -6337,6 +6337,21 @@ fn main() {
                                         last_motion_at = Some(std::time::Instant::now());
                                     }
                                 }
+
+                                let hud_text = data_bus::live_hud_summary();
+                                static LAST_HUD: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+                                let cache = LAST_HUD.get_or_init(|| std::sync::Mutex::new(String::new()));
+                                let changed = cache.lock().map(|mut prev| {
+                                    if *prev != hud_text {
+                                        *prev = hud_text.clone();
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }).unwrap_or(false);
+                                if changed {
+                                    let _ = overlay_supervisor.set_text("fusion-hud", &hud_text);
+                                }
                             }
                         } else if fusion_overlay_registered && last_overlay_visible {
                             if overlay_supervisor.set_visible("fusion-hud", false).is_ok() {

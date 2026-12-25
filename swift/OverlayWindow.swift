@@ -209,6 +209,14 @@ final class OverlayNativeWindowHost {
         }
     }
 
+    func setText(_ text: String) {
+        let clamped = String(text.prefix(160))
+        if canvas.labelText != clamped {
+            canvas.labelText = clamped
+            canvas.needsDisplay = true
+        }
+    }
+
     func syncInto(_ model: inout OverlayWindow) {
         let frame = window.frame
         let cg = Self.fromAppKitFrame(frame)

@@ -3,38 +3,53 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#004541" />
-    <title>确认订阅 - JVM Mod Combiner</title>
+    <meta name="theme-color" content="#ffffff" />
+    <meta
+      name="description"
+      content="确认 JVM Mod Combiner 内测候补名单订阅。"
+    />
+    <title>确认订阅 — JVM Mod Combiner</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500&family=IBM+Plex+Sans:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <div class="confirm-page">
+    <main class="confirm-page" aria-live="polite">
       <div class="confirm-card">
-        <div id="loadingState">
-          <div class="spinner"></div>
-          <h2>正在验证您的邮箱...</h2>
-          <p>请稍候，我们正在确认您的订阅。</p>
+        <a class="brand confirm-brand" href="index.html">
+          <span>JVM <b>Mod</b> Combiner</span>
+        </a>
+
+        <div id="loadingState" class="confirm-state">
+          <div class="spinner" aria-hidden="true"></div>
+          <h1>正在确认订阅</h1>
+          <p>请稍候，正在校验你的验证链接。</p>
         </div>
 
-        <div id="successState" hidden>
-          <div class="status-icon">✅</div>
-          <h2 class="success-text">验证成功！</h2>
-          <p>您已成功加入内测候补名单。有新版本发布时我们会通知您。</p>
+        <div id="successState" class="confirm-state" hidden>
+          <span class="doc-status done">已确认</span>
+          <h1>订阅已生效</h1>
+          <p>你已加入内测候补名单。新版本发布时我们会通过邮件通知。</p>
           <div class="confirm-actions">
             <a href="index.html" class="button button-primary">返回首页</a>
           </div>
         </div>
 
-        <div id="errorState" hidden>
-          <div class="status-icon">❌</div>
-          <h2 class="error-text">验证失败</h2>
-          <p id="errorMessage">链接无效或已过期，请重新提交表单。</p>
+        <div id="errorState" class="confirm-state" hidden>
+          <span class="doc-status open">验证失败</span>
+          <h1>链接无效或已过期</h1>
+          <p id="errorMessage">请返回首页重新提交邮箱。</p>
           <div class="confirm-actions">
             <a href="index.html#waitlist" class="button button-secondary">重新提交</a>
+            <a href="index.html" class="button button-ghost">返回首页</a>
           </div>
         </div>
       </div>
-    </div>
+    </main>
 
     <script>
       document.addEventListener("DOMContentLoaded", async () => {
@@ -49,13 +64,15 @@
         if (!token) {
           loading.hidden = true;
           error.hidden = false;
-          errorMsg.textContent = "缺少验证凭证 (Token)。";
+          errorMsg.textContent = "链接中缺少验证凭证（token）。";
           return;
         }
 
         try {
           const SUPABASE_URL = "https://wjsvxiovxsnfmjkfyxne.supabase.co";
-          const res = await fetch(`${SUPABASE_URL}/functions/v1/confirm-waitlist?token=${token}`);
+          const res = await fetch(
+            `${SUPABASE_URL}/functions/v1/confirm-waitlist?token=${encodeURIComponent(token)}`
+          );
           const data = await res.json();
 
           loading.hidden = true;
@@ -63,12 +80,12 @@
             success.hidden = false;
           } else {
             error.hidden = false;
-            errorMsg.textContent = data.error || "验证失败，可能是链接已过期。";
+            errorMsg.textContent = data.error || "验证失败，链接可能已过期。";
           }
-        } catch (err) {
+        } catch {
           loading.hidden = true;
           error.hidden = false;
-          errorMsg.textContent = "网络错误，请稍后再试。";
+          errorMsg.textContent = "网络请求失败，请稍后重试。";
         }
       });
     </script>

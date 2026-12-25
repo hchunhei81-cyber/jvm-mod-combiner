@@ -22,6 +22,7 @@ struct OverlayIPCRequest: Codable, Sendable {
     let y: Double?
     let level: String?
     let visible: Bool?
+    let text: String?
 
     init(
         version: Int,
@@ -38,7 +39,8 @@ struct OverlayIPCRequest: Codable, Sendable {
         x: Double? = nil,
         y: Double? = nil,
         level: String? = nil,
-        visible: Bool? = nil
+        visible: Bool? = nil,
+        text: String? = nil
     ) {
         self.version = version
         self.requestID = requestID
@@ -55,6 +57,7 @@ struct OverlayIPCRequest: Codable, Sendable {
         self.y = y
         self.level = level
         self.visible = visible
+        self.text = text
     }
 }
 

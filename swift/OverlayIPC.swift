@@ -197,6 +197,16 @@ final class OverlayIPC {
 
             return .setVisible(id: id, visible: visible)
 
+        case "set_text":
+            guard
+                let id = request.id,
+                let text = request.text
+            else {
+                throw OverlayIPCError.invalidArguments
+            }
+
+            return .setText(id: id, text: text)
+
         case "get_state":
             guard let id = request.id else {
                 throw OverlayIPCError.invalidArguments

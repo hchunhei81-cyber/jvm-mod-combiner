@@ -539,6 +539,15 @@ impl OverlaySupervisor {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn set_text(&mut self, id: &str, text: &str) -> io::Result<OverlayWindowSnapshot> {
+        self.send_command(
+            "set_text",
+            serde_json::json!({ "id": id, "text": text }),
+        )?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing window snapshot"))
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn set_visible(
         &mut self,
         id: &str,

@@ -6912,7 +6912,7 @@ mod execution_tests {
 
     #[test]
     fn b8_ax_outcome_unknown_with_oscillation_aborts_and_requires_repreflight() {
-        let (_, plan, mut windows, _) = build_valid_b5_plan();
+        let (_, plan, windows, _) = build_valid_b5_plan();
         let (f_jvm, _) = b8_live_jvms(&plan);
         let fp = capture_display_topology_fingerprint(&dual_displays());
         let outcome = IndeterminateAxOutcome::OutcomeUnknown {

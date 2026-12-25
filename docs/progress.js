@@ -261,12 +261,16 @@
   function renderStats() {
     const commits = state.commits;
     elements.count.textContent = String(commits.length);
-    elements.first.textContent = commits.length
-      ? formatDate(commits[0].date)
-      : "—";
-    elements.latest.textContent = commits.length
-      ? formatDate(commits[commits.length - 1].date)
-      : "—";
+    if (!commits.length) {
+      elements.first.textContent = "—";
+      elements.latest.textContent = "—";
+      return;
+    }
+    const sorted = [...commits].sort(
+      (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
+    );
+    elements.first.textContent = formatDate(sorted[0].date);
+    elements.latest.textContent = formatDate(sorted[sorted.length - 1].date);
   }
 
   function renderTimeline() {

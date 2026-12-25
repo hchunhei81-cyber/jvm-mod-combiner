@@ -101,6 +101,15 @@ final class OverlayWindowManager {
             windows[id] = window
             return window.snapshot
 
+        case let .setText(id, text):
+            guard let window = windows[id] else {
+                throw OverlayManagerError.windowNotFound
+            }
+            if let host = nativeHosts[id] {
+                host.setText(text)
+            }
+            return window.snapshot
+
         case let .setVisible(id, visible):
             guard var window = windows[id] else {
                 throw OverlayManagerError.windowNotFound

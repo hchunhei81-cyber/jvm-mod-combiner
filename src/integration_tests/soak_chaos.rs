@@ -7,7 +7,7 @@ use super::fixtures::default_displays;
 use crate::window_discovery::{DiscoveredWindow, WindowBounds};
 use crate::window_orchestrator::coordinator::ConcurrentWindowOrchestrator;
 use crate::window_orchestrator::lifecycle::{LoaderKind, OrchestratorWindowCandidate};
-use crate::window_peer::{PeerIdentity, ProcessStartTime, peer_identity, process_start_time};
+use crate::window_peer::{PeerIdentity, peer_identity, process_start_time};
 use crate::window_transaction_adapter::JvmProcessLiveness;
 
 #[derive(Debug, Clone)]

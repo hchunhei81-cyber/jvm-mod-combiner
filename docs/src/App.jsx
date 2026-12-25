@@ -16,7 +16,7 @@ export default function App() {
     return saved === "en" ? "en" : "zh";
   });
   const [isWhiteprint, setIsWhiteprint] = useState(
-    () => localStorage.getItem("jvm-combiner-theme") === "light",
+    () => localStorage.getItem("jvm-combiner-theme") !== "dark",
   );
   const [menuOpen, setMenuOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -36,6 +36,7 @@ export default function App() {
   }, [lang]);
 
   useEffect(() => {
+    document.body.classList.toggle("dark", !isWhiteprint);
     document.body.classList.toggle("light", isWhiteprint);
     localStorage.setItem("jvm-combiner-theme", isWhiteprint ? "light" : "dark");
   }, [isWhiteprint]);
@@ -260,7 +261,7 @@ export default function App() {
                       <span className="bp-num">{step.index}</span>
                       <Badge
                         label={step.status}
-                        variant={step.active ? "info" : "neutral"}
+                        variant="neutral"
                       />
                     </div>
                     <h3 className="bp-h3">{step.title}</h3>

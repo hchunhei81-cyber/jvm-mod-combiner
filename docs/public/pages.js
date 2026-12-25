@@ -544,18 +544,19 @@
   });
 
   function setTheme(theme) {
-    const light = theme === "light";
+    const light = theme !== "dark";
+    document.body.classList.toggle("dark", !light);
     document.body.classList.toggle("light", light);
     themeToggle.textContent = light ? common[languageSelect.value].dark : common[languageSelect.value].light;
     localStorage.setItem("jvm-combiner-theme", light ? "light" : "dark");
     window.dispatchEvent(new CustomEvent("jmc:theme", { detail: { light } }));
   }
 
-  setTheme(localStorage.getItem("jvm-combiner-theme") || "dark");
+  setTheme(localStorage.getItem("jvm-combiner-theme") || "light");
   themeToggle.addEventListener("click", () => {
-    setTheme(document.body.classList.contains("light") ? "dark" : "light");
+    setTheme(document.body.classList.contains("dark") ? "light" : "dark");
   });
-  languageSelect.addEventListener("change", () => setTheme(document.body.classList.contains("light") ? "light" : "dark"));
+  languageSelect.addEventListener("change", () => setTheme(document.body.classList.contains("dark") ? "dark" : "light"));
 
   menuToggle.addEventListener("click", () => {
     const open = nav.classList.toggle("is-open");

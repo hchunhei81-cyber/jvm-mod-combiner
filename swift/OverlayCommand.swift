@@ -36,6 +36,7 @@ enum OverlayCommand: Sendable {
     )
     case setLevel(id: String, level: OverlayWindowLevel)
     case setVisible(id: String, visible: Bool)
+    case setText(id: String, text: String)
     case getState(id: String)
     case heartbeat
     case cleanupAll
@@ -90,6 +91,9 @@ enum OverlayCommand: Sendable {
             try validateID(id)
 
         case let .setVisible(id, _):
+            try validateID(id)
+
+        case let .setText(id, _):
             try validateID(id)
 
         case let .getState(id):

@@ -2443,8 +2443,18 @@ mod playable_tests {
         assert!(verify_generation_manifest(&prep2.path).is_ok());
 
         // OS flock exclusion: holding lock blocks concurrent prepare_isolated_neoforge_env; dropping releases it.
+        // In parallel `cargo test`, a sibling test's fork-before-exec can transiently hold an inherited fd,
+        // so retry briefly before acquiring the initial lock.
+        let mut initial_lock = None;
+        for _ in 0..20 {
+            if let Ok(guard) = acquire_cross_process_rescan_lock(&prep2.path) {
+                initial_lock = Some(guard);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         {
-            let _held = acquire_cross_process_rescan_lock(&prep2.path).unwrap();
+            let _held = initial_lock.expect("failed to acquire initial rescan flock");
             assert!(acquire_cross_process_rescan_lock(&prep2.path).is_err());
         }
         assert!(acquire_cross_process_rescan_lock(&prep2.path).is_ok());

@@ -1,10 +1,13 @@
 #![allow(dead_code)]
 
+mod combat_drop_sync;
+mod container_sync;
 mod diagnostics;
 mod display_geometry;
 mod display_topology;
 mod fusion_resilience;
 mod log_hub;
+mod mechanical_gui_mirror;
 mod mod_detect;
 mod overlay_ipc;
 mod placement_apply;
@@ -5837,10 +5840,7 @@ fn main() {
         // Read-only window monitoring. The Fusion parent owns the
         // Window Manager and is therefore the authoritative registry reader.
         let mut discovery_failed = false;
-        let mut fusion_overlay_registered = false;
-        let mut last_overlay_bounds: Option<window_discovery::WindowBounds> = None;
-        let mut last_overlay_fullscreen = false;
-        let mut last_overlay_visible = false;
+        let mut overlay_hud = FusionOverlayHudState::default();
         let mut last_motion_at: Option<std::time::Instant> = None;
         let mut last_session_sync_at = std::time::Instant::now();
 
@@ -5858,10 +5858,7 @@ fn main() {
                     match overlay_ipc::OverlaySupervisor::start() {
                         Ok(new_sup) => {
                             overlay_supervisor = new_sup;
-                            fusion_overlay_registered = false;
-                            last_overlay_bounds = None;
-                            last_overlay_visible = false;
-                            last_overlay_fullscreen = false;
+                            overlay_hud.reset_for_reconnect();
                             resilience.write_session_snapshot(&session_snapshot_path);
                             eprintln!(
                                 "[Fusion][Resilience] Overlay backend restarted (attempt {}/{})",
@@ -5917,10 +5914,9 @@ fn main() {
                             eprintln!("[Fusion][SECURITY] Fabric DataBus revoke failed: {error}");
                         }
                         #[cfg(target_os = "macos")]
-                        if fusion_overlay_registered && last_overlay_visible {
+                        if overlay_hud.registered && overlay_hud.last_visible {
                             let _ = overlay_supervisor.set_visible("fusion-hud", false);
-                            last_overlay_visible = false;
-                            last_overlay_bounds = None;
+                            overlay_hud.on_hidden(true);
                         }
                         let scheduled = resilience.on_fabric_exit(1, now);
                         resilience.write_session_snapshot(&session_snapshot_path);
@@ -6282,7 +6278,7 @@ fn main() {
                                 resilience.write_session_snapshot(&session_snapshot_path);
                             }
 
-                            if !fusion_overlay_registered {
+                            if !overlay_hud.registered {
                                 match overlay_supervisor.register_window(
                                     "fusion-hud",
                                     "status",
@@ -6292,7 +6288,7 @@ fn main() {
                                     Ok(_) => {
                                         let _ = overlay_supervisor
                                             .set_mouse_passthrough("fusion-hud", true);
-                                        fusion_overlay_registered = true;
+                                        overlay_hud.on_registered();
                                         eprintln!(
                                             "[Fusion][Overlay] Registered fusion-hud ({}x{})",
                                             b.width, b.height
@@ -6304,26 +6300,26 @@ fn main() {
                                 }
                             }
 
-                            if fusion_overlay_registered {
-                                if !last_overlay_visible {
+                            if overlay_hud.registered {
+                                if !overlay_hud.last_visible {
                                     if overlay_supervisor.set_visible("fusion-hud", true).is_ok() {
-                                        last_overlay_visible = true;
+                                        overlay_hud.last_visible = true;
                                     }
                                 }
 
-                                if is_fullscreen != last_overlay_fullscreen
-                                    || last_overlay_bounds.is_none()
+                                if is_fullscreen != overlay_hud.last_fullscreen
+                                    || overlay_hud.last_bounds.is_none()
                                 {
                                     let level = if is_fullscreen { "fullscreen" } else { "floating" };
                                     if overlay_supervisor.set_level("fusion-hud", level).is_ok() {
-                                        last_overlay_fullscreen = is_fullscreen;
+                                        overlay_hud.last_fullscreen = is_fullscreen;
                                         eprintln!(
                                             "[Fusion][Overlay] Level -> {level} (fullscreen={is_fullscreen})"
                                         );
                                     }
                                 }
 
-                                if last_overlay_bounds.as_ref() != Some(&b) {
+                                if overlay_hud.last_bounds.as_ref() != Some(&b) {
                                     if let Err(err) = overlay_supervisor.set_frame(
                                         "fusion-hud",
                                         b.x as f64,
@@ -6333,29 +6329,24 @@ fn main() {
                                     ) {
                                         eprintln!("[Fusion][Overlay] set_frame failed: {err}");
                                     } else {
-                                        last_overlay_bounds = Some(b);
+                                        overlay_hud.last_bounds = Some(b);
                                         last_motion_at = Some(std::time::Instant::now());
                                     }
                                 }
 
                                 let hud_text = data_bus::live_hud_summary();
-                                static LAST_HUD: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
-                                let cache = LAST_HUD.get_or_init(|| std::sync::Mutex::new(String::new()));
-                                let changed = cache.lock().map(|mut prev| {
-                                    if *prev != hud_text {
-                                        *prev = hud_text.clone();
-                                        true
-                                    } else {
-                                        false
+                                if overlay_hud.should_push_hud_text(&hud_text) {
+                                    match overlay_supervisor.set_text("fusion-hud", &hud_text) {
+                                        Ok(_) => overlay_hud.record_hud_text_pushed(hud_text),
+                                        Err(err) => {
+                                            eprintln!("[Fusion][Overlay] set_text failed: {err}");
+                                        }
                                     }
-                                }).unwrap_or(false);
-                                if changed {
-                                    let _ = overlay_supervisor.set_text("fusion-hud", &hud_text);
                                 }
                             }
-                        } else if fusion_overlay_registered && last_overlay_visible {
+                        } else if overlay_hud.registered && overlay_hud.last_visible {
                             if overlay_supervisor.set_visible("fusion-hud", false).is_ok() {
-                                last_overlay_visible = false;
+                                overlay_hud.on_hidden(false);
                             }
                         }
                     }
@@ -7872,5 +7863,102 @@ mod fabric_b2_cli_tests {
             "5962",
         ]))
         .is_err());
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct FusionOverlayHudState {
+    registered: bool,
+    last_bounds: Option<window_discovery::WindowBounds>,
+    last_fullscreen: bool,
+    last_visible: bool,
+    last_hud_text: Option<String>,
+}
+
+impl FusionOverlayHudState {
+    fn reset_for_reconnect(&mut self) {
+        self.registered = false;
+        self.last_bounds = None;
+        self.last_fullscreen = false;
+        self.last_visible = false;
+        self.last_hud_text = None;
+    }
+
+    fn on_registered(&mut self) {
+        self.registered = true;
+        // Always force an immediate HUD text push to a freshly registered overlay window.
+        self.last_hud_text = None;
+    }
+
+    fn on_hidden(&mut self, clear_bounds: bool) {
+        self.last_visible = false;
+        if clear_bounds {
+            self.last_bounds = None;
+        }
+    }
+
+    fn should_push_hud_text(&self, hud_text: &str) -> bool {
+        self.last_hud_text.as_deref() != Some(hud_text)
+    }
+
+    fn record_hud_text_pushed(&mut self, hud_text: String) {
+        self.last_hud_text = Some(hud_text);
+    }
+}
+
+#[cfg(test)]
+mod overlay_hud_sync_tests {
+    use super::FusionOverlayHudState;
+    use crate::window_discovery::WindowBounds;
+
+    #[test]
+    fn pushes_initial_and_skips_identical_hud_text() {
+        let mut hud = FusionOverlayHudState::default();
+        hud.on_registered();
+        assert!(hud.should_push_hud_text("Fusion: OK | Sync: 10"));
+        hud.record_hud_text_pushed("Fusion: OK | Sync: 10".to_string());
+        assert!(!hud.should_push_hud_text("Fusion: OK | Sync: 10"));
+        assert!(hud.should_push_hud_text("Fusion: OK | Sync: 11"));
+    }
+
+    #[test]
+    fn reconnect_resets_hud_cache_and_forces_immediate_repush_when_text_unchanged() {
+        let mut hud = FusionOverlayHudState::default();
+        hud.on_registered();
+        hud.last_visible = true;
+        hud.last_fullscreen = true;
+        hud.last_bounds = Some(WindowBounds {
+            x: 10.0,
+            y: 20.0,
+            width: 800.0,
+            height: 600.0,
+        });
+        hud.record_hud_text_pushed("Fusion: OK | Sync: 42".to_string());
+        assert!(!hud.should_push_hud_text("Fusion: OK | Sync: 42"));
+
+        // Overlay backend restarts
+        hud.reset_for_reconnect();
+        assert!(!hud.registered);
+        assert!(!hud.last_visible);
+        assert!(!hud.last_fullscreen);
+        assert!(hud.last_bounds.is_none());
+        assert!(hud.should_push_hud_text("Fusion: OK | Sync: 42"));
+
+        // Re-registering still forces immediate push of unchanged HUD text
+        hud.on_registered();
+        assert!(hud.registered);
+        assert!(hud.should_push_hud_text("Fusion: OK | Sync: 42"));
+    }
+
+    #[test]
+    fn failed_push_does_not_update_cache_and_retries() {
+        let mut hud = FusionOverlayHudState::default();
+        hud.on_registered();
+        assert!(hud.should_push_hud_text("Fusion: OK"));
+        // Simulate set_text returning Err: record_hud_text_pushed is NOT called.
+        assert!(hud.should_push_hud_text("Fusion: OK"));
+        // Simulate retry succeeding:
+        hud.record_hud_text_pushed("Fusion: OK".to_string());
+        assert!(!hud.should_push_hud_text("Fusion: OK"));
     }
 }

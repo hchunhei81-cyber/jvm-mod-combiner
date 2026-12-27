@@ -1,3 +1,8 @@
+use crate::combat_drop_sync::{CombatEntity, CombatSyncState, DropEntity, DropSyncState, Vec3};
+use crate::container_sync::{ContainerDelta, ContainerSnapshot, ContainerSyncState};
+use crate::mechanical_gui_mirror::{
+    MechanicalGuiMirrorState, MechanicalGuiSnapshot, MechanicalRenderState,
+};
 use crate::window_manager;
 use crate::window_peer::{self, PeerIdentity};
 
@@ -10,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_CLIENTS: usize = 8;
 const MAX_MESSAGE: usize = 64 * 1024;
@@ -56,6 +61,46 @@ struct Authorization {
     generation: u64,
 }
 
+#[derive(Clone, Debug)]
+struct PendingInteractIntent {
+    request_id: String,
+    action: String,
+    target_id: String,
+    item_id: String,
+    session_id: Option<String>,
+    authority_epoch: Option<u64>,
+    created_at: Instant,
+}
+
+const INTERACT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn build_fail_closed_interact_ack(
+    request_id: &str,
+    action: &str,
+    target_id: &str,
+    item_id: &str,
+    session_id: Option<&str>,
+    authority_epoch: Option<u64>,
+    reason: &str,
+) -> String {
+    let mut payload = serde_json::json!({
+        "type": "interact_ack",
+        "request_id": request_id,
+        "action": action,
+        "target_id": target_id,
+        "item_id": item_id,
+        "accepted": false,
+        "reason": reason
+    });
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+        payload["session_id"] = serde_json::Value::String(sid.to_string());
+    }
+    if let Some(epoch) = authority_epoch {
+        payload["authority_epoch"] = serde_json::Value::Number(epoch.into());
+    }
+    payload.to_string()
+}
+
 #[derive(Default)]
 struct RegistryCompatState {
     fabric_reported: bool,
@@ -70,11 +115,24 @@ struct RegistryCompatState {
     block_sync_count: u64,
     interact_intent_count: u64,
     interact_ack_count: u64,
+    pending_interacts: HashMap<String, PendingInteractIntent>,
     create_runtime_present: Option<bool>,
     latest_mech_summary: Option<String>,
+    mechanical_mirror: MechanicalGuiMirrorState,
+    container_sync: ContainerSyncState,
+    drop_sync: DropSyncState,
+    combat_sync: CombatSyncState,
 }
 
 impl RegistryCompatState {
+    fn reset_fabric_mechanical_state(&mut self) {
+        self.create_runtime_present = None;
+        self.latest_mech_summary = None;
+        self.mechanical_mirror.reset();
+        self.container_sync.reset();
+        self.drop_sync.reset();
+        self.combat_sync.reset();
+    }
     fn record(
         &mut self,
         role: &str,
@@ -140,6 +198,90 @@ impl RegistryCompatState {
             return true;
         }
         self.fabric_mod_items.contains(target_id) || self.fabric_mod_blocks.contains(target_id)
+    }
+
+    fn evaluate_interact_intent(
+        &self,
+        _action: &str,
+        target_id: &str,
+        item_id: &str,
+        authority_online: bool,
+    ) -> Result<(), &'static str> {
+        if !authority_online {
+            return Err("authority_offline");
+        }
+        if target_id.is_empty() && item_id.is_empty() {
+            return Err("missing_interaction_target");
+        }
+        if !target_id.is_empty() && !self.fabric_has_target(target_id) {
+            return Err("unknown_mod_id_on_authority");
+        }
+        if !item_id.is_empty() && !self.fabric_has_target(item_id) {
+            return Err("unknown_mod_item_on_authority");
+        }
+        Ok(())
+    }
+
+    fn track_pending_interact(&mut self, pending: PendingInteractIntent) {
+        self.pending_interacts
+            .insert(pending.request_id.clone(), pending);
+    }
+
+    fn resolve_pending_interact(&mut self, request_id: &str) -> bool {
+        self.pending_interacts.remove(request_id).is_some()
+    }
+
+    fn drain_expired_interacts(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<PendingInteractIntent> {
+        let expired_keys: Vec<String> = self
+            .pending_interacts
+            .iter()
+            .filter(|(_, p)| now.saturating_duration_since(p.created_at) >= timeout)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut expired = Vec::with_capacity(expired_keys.len());
+        for key in expired_keys {
+            if let Some(item) = self.pending_interacts.remove(&key) {
+                expired.push(item);
+            }
+        }
+        expired
+    }
+
+    fn drain_all_pending_interacts(&mut self) -> Vec<PendingInteractIntent> {
+        self.pending_interacts.drain().map(|(_, v)| v).collect()
+    }
+}
+
+fn send_fail_closed_interacts_to_neoforge(
+    state: &mut State,
+    pending: Vec<PendingInteractIntent>,
+    reason: &str,
+) {
+    if pending.is_empty() {
+        return;
+    }
+    let Some(neoforge_tx) = state
+        .registrations
+        .get("neoforge")
+        .map(|reg| reg.sender.clone())
+    else {
+        return;
+    };
+    for item in pending {
+        let ack = build_fail_closed_interact_ack(
+            &item.request_id,
+            &item.action,
+            &item.target_id,
+            &item.item_id,
+            item.session_id.as_deref(),
+            item.authority_epoch,
+            reason,
+        );
+        let _ = neoforge_tx.try_send(WriterCommand::Message(ack));
     }
 }
 
@@ -461,6 +603,12 @@ fn revoke_from_state(state: &mut State, role: &str, pid: u32) -> io::Result<Opti
 
     state.authorizations.remove(role);
     state.agent_hellos.remove(role);
+    if role == "fabric" {
+        state.fabric_world_id = None;
+        state.registry_compat.reset_fabric_mechanical_state();
+        let pending = state.registry_compat.drain_all_pending_interacts();
+        send_fail_closed_interacts_to_neoforge(state, pending, "authority_disconnected");
+    }
 
     Ok(state
         .registrations
@@ -940,7 +1088,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             let _ = tx.try_send(WriterCommand::Message(ack));
             continue;
         }
-        let to = message
+        let mut to = message
             .get("to")
             .and_then(|v| v.as_str())
             .unwrap_or("")
@@ -966,6 +1114,13 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                 | "mechanical_operation_result"
                 | "item_sync"
                 | "block_sync"
+                | "container_snapshot"
+                | "container_delta"
+                | "container_close"
+                | "drop_spawn"
+                | "drop_update"
+                | "drop_despawn"
+                | "drop_pickup_ack"
                 | "interact_ack"
         );
 
@@ -987,6 +1142,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
         } else if kind == "player_leave" && role == "fabric" {
             if let Ok(mut st) = state.lock() {
                 st.fabric_world_id = None;
+                st.registry_compat.reset_fabric_mechanical_state();
                 eprintln!("[DataBus][PlayerSync] fabric left world");
             }
         } else if kind == "player_sync_ack" && role == "neoforge" {
@@ -1005,8 +1161,131 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
         } else if matches!(kind.as_str(), "monster_spawn" | "monster_update" | "monster_remove") && role == "fabric" {
             if let Ok(mut st) = state.lock() {
                 st.entity_sync_count = st.entity_sync_count.saturating_add(1);
+                if let Some(eid) = message
+                    .get("entity_id")
+                    .or_else(|| message.get("id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if kind == "monster_remove" {
+                        st.registry_compat.combat_sync.remove_entity(eid);
+                    } else {
+                        let hp = message.get("hp").and_then(|v| v.as_f64()).unwrap_or(20.0) as f32;
+                        let max_hp = message.get("max_hp").and_then(|v| v.as_f64()).unwrap_or(20.0) as f32;
+                        let x = message.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let y = message.get("y").and_then(|v| v.as_f64()).unwrap_or(64.0);
+                        let z = message.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let epoch = message.get("authority_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let _ = st.registry_compat.combat_sync.upsert_entity(
+                            CombatEntity {
+                                entity_id: eid.to_string(),
+                                hp,
+                                max_hp,
+                                alive: hp > 0.0,
+                                pos: Vec3 { x, y, z },
+                                death_drop_item: None,
+                            },
+                            epoch,
+                        );
+                    }
+                }
                 if st.entity_sync_count == 1 || st.entity_sync_count % 40 == 0 {
                     eprintln!("[DataBus][EntitySync] fabric->bus kind={kind} count={}", st.entity_sync_count);
+                }
+            }
+        } else if matches!(kind.as_str(), "drop_spawn" | "drop_update") && role == "fabric" {
+            let drop = DropEntity {
+                drop_id: message.get("drop_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                item_id: message.get("item_id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                count: message.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
+                pos: Vec3 {
+                    x: message.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    y: message.get("y").and_then(|v| v.as_f64()).unwrap_or(64.0),
+                    z: message.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                },
+                vel: Vec3 {
+                    x: message.get("vx").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    y: message.get("vy").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    z: message.get("vz").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                },
+                authority_epoch: message.get("authority_epoch").and_then(|v| v.as_u64()).unwrap_or(0),
+                seq: message.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+                claimed_by: None,
+            };
+            let mapped = if let Ok(mut st) = state.lock() {
+                match st.registry_compat.drop_sync.upsert_drop(drop.clone()) {
+                    Ok(()) => Some(st.registry_compat.map_item_for_neoforge(&drop.item_id)),
+                    Err(err) => {
+                        eprintln!("[DataBus][DropSync] rejected {kind} id={}: {:?}", drop.drop_id, err);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let Some((mapped_item_id, degraded)) = mapped else {
+                continue;
+            };
+            message["mapped_item_id"] = serde_json::Value::String(mapped_item_id);
+            message["degraded"] = serde_json::Value::Bool(degraded);
+        } else if kind == "drop_despawn" && role == "fabric" {
+            let drop_id = message.get("drop_id").and_then(|v| v.as_str()).unwrap_or("");
+            let epoch = message.get("authority_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+            let seq = message.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            let ok = state
+                .lock()
+                .ok()
+                .is_some_and(|mut st| st.registry_compat.drop_sync.despawn_drop(drop_id, epoch, seq).is_ok());
+            if !ok {
+                eprintln!("[DataBus][DropSync] rejected drop_despawn id={drop_id} epoch={epoch} seq={seq}");
+                continue;
+            }
+        } else if kind == "drop_pickup_intent" && role == "neoforge" {
+            let drop_id = message.get("drop_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let claimant = role.clone();
+            message["claimant"] = serde_json::Value::String(claimant.clone());
+            let epoch = message.get("authority_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+            let result = if let Ok(mut st) = state.lock() {
+                let fabric_online = st.registrations.get("fabric").zip(st.authorizations.get("fabric")).is_some_and(|(r, a)| r.generation == a.generation);
+                if !fabric_online {
+                    Err("authority_offline")
+                } else {
+                    match st.registry_compat.drop_sync.claim_pickup(&drop_id, &claimant, epoch) {
+                        Ok(_) => Ok(()),
+                        Err(_) => Err("drop_claim_rejected"),
+                    }
+                }
+            } else {
+                Err("bus_lock_busy")
+            };
+            if let Err(reason) = result {
+                let reject = serde_json::json!({
+                    "type": "drop_pickup_ack",
+                    "drop_id": drop_id,
+                    "claimant": claimant,
+                    "authority_epoch": epoch,
+                    "accepted": false,
+                    "reason": reason
+                })
+                .to_string();
+                let _ = tx.try_send(WriterCommand::Message(reject));
+                continue;
+            }
+            if to.is_empty() && !broadcast {
+                to = "fabric".to_string();
+            }
+        } else if kind == "drop_pickup_ack" && role == "fabric" {
+            let accepted = message.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
+            let drop_id = message.get("drop_id").and_then(|v| v.as_str()).unwrap_or("");
+            let item_id = message.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
+            if let Ok(mut st) = state.lock() {
+                if accepted && !drop_id.is_empty() {
+                    st.registry_compat.drop_sync.confirm_pickup_tombstone(drop_id);
+                }
+                if !item_id.is_empty() {
+                    let (mapped_item_id, degraded) = st.registry_compat.map_item_for_neoforge(item_id);
+                    message["mapped_item_id"] = serde_json::Value::String(mapped_item_id);
+                    message["degraded"] = serde_json::Value::Bool(degraded);
                 }
             }
         } else if kind == "monster_ack" && role == "neoforge" {
@@ -1094,68 +1373,274 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                     );
                 }
             }
+        } else if kind == "container_snapshot" && role == "fabric" {
+            let snapshot = match ContainerSnapshot::from_databus_message(&message) {
+                Ok(snap) => snap,
+                Err(err) => {
+                    eprintln!("[DataBus][ContainerSync] rejected invalid snapshot: {:?}", err);
+                    continue;
+                }
+            };
+            let normalized = if let Ok(mut st) = state.lock() {
+                let neoforge_reported = st.registry_compat.neoforge_reported;
+                let neoforge_items = st.registry_compat.neoforge_mod_items.clone();
+                st.registry_compat.container_sync.apply_snapshot(snapshot, |id| {
+                    if id.is_empty() || id.starts_with("minecraft:") || !neoforge_reported {
+                        (id.to_string(), false)
+                    } else if neoforge_items.contains(id) {
+                        (id.to_string(), false)
+                    } else {
+                        ("minecraft:barrier".to_string(), true)
+                    }
+                })
+            } else {
+                continue;
+            };
+            match normalized {
+                Ok(norm) => {
+                    let slots_json: Vec<serde_json::Value> = norm
+                        .slots
+                        .values()
+                        .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
+                        .collect();
+                    message["slots"] = serde_json::Value::Array(slots_json);
+                    message["read_only_to_fabric_world"] = serde_json::Value::Bool(true);
+                }
+                Err(err) => {
+                    eprintln!("[DataBus][ContainerSync] rejected snapshot: {:?}", err);
+                    continue;
+                }
+            }
+        } else if kind == "container_delta" && role == "fabric" {
+            let delta = match ContainerDelta::from_databus_message(&message) {
+                Ok(d) => d,
+                Err(err) => {
+                    eprintln!("[DataBus][ContainerSync] rejected invalid delta: {:?}", err);
+                    continue;
+                }
+            };
+            let normalized = if let Ok(mut st) = state.lock() {
+                let neoforge_reported = st.registry_compat.neoforge_reported;
+                let neoforge_items = st.registry_compat.neoforge_mod_items.clone();
+                st.registry_compat.container_sync.apply_delta(delta, |id| {
+                    if id.is_empty() || id.starts_with("minecraft:") || !neoforge_reported {
+                        (id.to_string(), false)
+                    } else if neoforge_items.contains(id) {
+                        (id.to_string(), false)
+                    } else {
+                        ("minecraft:barrier".to_string(), true)
+                    }
+                })
+            } else {
+                continue;
+            };
+            match normalized {
+                Ok(norm) => {
+                    let changes_json: Vec<serde_json::Value> = norm
+                        .changes
+                        .iter()
+                        .map(|s| serde_json::to_value(s).unwrap_or(serde_json::Value::Null))
+                        .collect();
+                    message["changes"] = serde_json::Value::Array(changes_json);
+                    message["read_only_to_fabric_world"] = serde_json::Value::Bool(true);
+                }
+                Err(err) => {
+                    eprintln!("[DataBus][ContainerSync] rejected delta: {:?}", err);
+                    continue;
+                }
+            }
+        } else if kind == "container_close" && role == "fabric" {
+            let cid = message
+                .get("container_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let epoch = message
+                .get("authority_epoch")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let seq = message.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            if let Ok(mut st) = state.lock() {
+                if let Err(err) = st.registry_compat.container_sync.close_container(cid, epoch, seq) {
+                    eprintln!("[DataBus][ContainerSync] rejected close: {:?}", err);
+                    continue;
+                }
+            }
+        } else if matches!(kind.as_str(), "container_mutate" | "cmd_container_mutate") {
+            let reason = match ContainerSyncState::attempt_client_container_mutation() {
+                Err(crate::container_sync::ContainerSyncError::MutationRejected(r)) => r,
+                _ => "real_cross_process_container_mutation_disabled",
+            };
+            send_error(&tx, reason);
+            continue;
         } else if kind == "interact_intent" && role == "neoforge" {
             let req_id = message.get("request_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let action = message
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("right_click_block")
+                .to_string();
             let target_id = message.get("target_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let item_id = message.get("item_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let session_id = message
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let authority_epoch = message.get("authority_epoch").and_then(|v| v.as_u64());
             if req_id.is_empty() {
                 send_error(&tx, "missing_request_id");
                 continue;
             }
-            let allowed = if let Ok(mut st) = state.lock() {
+            let decision = if let Ok(mut st) = state.lock() {
+                let expired = st
+                    .registry_compat
+                    .drain_expired_interacts(Instant::now(), INTERACT_ACK_TIMEOUT);
+                send_fail_closed_interacts_to_neoforge(&mut st, expired, "interact_ack_timeout");
+
                 st.registry_compat.interact_intent_count = st.registry_compat.interact_intent_count.saturating_add(1);
-                st.registry_compat.fabric_has_target(&target_id)
+                let authority_online = match (
+                    st.registrations.get("fabric"),
+                    st.authorizations.get("fabric"),
+                ) {
+                    (Some(reg), Some(auth)) => reg.generation == auth.generation,
+                    _ => false,
+                };
+                let res = st.registry_compat.evaluate_interact_intent(
+                    &action,
+                    &target_id,
+                    &item_id,
+                    authority_online,
+                );
+                if res.is_ok() {
+                    st.registry_compat.track_pending_interact(PendingInteractIntent {
+                        request_id: req_id.clone(),
+                        action: action.clone(),
+                        target_id: target_id.clone(),
+                        item_id: item_id.clone(),
+                        session_id: session_id.clone(),
+                        authority_epoch,
+                        created_at: Instant::now(),
+                    });
+                }
+                res
             } else {
-                false
+                Err("state_lock_poisoned")
             };
-            if !allowed {
-                let reject = serde_json::json!({
-                    "type": "interact_ack",
-                    "request_id": req_id,
-                    "target_id": target_id,
-                    "accepted": false,
-                    "reason": "unknown_mod_id_on_authority"
-                })
-                .to_string();
+            if let Err(reason) = decision {
+                eprintln!(
+                    "[DataBus][Interact] rejected req={} action={} target={} item={} reason={}",
+                    req_id, action, target_id, item_id, reason
+                );
+                let reject = build_fail_closed_interact_ack(
+                    &req_id,
+                    &action,
+                    &target_id,
+                    &item_id,
+                    session_id.as_deref(),
+                    authority_epoch,
+                    reason,
+                );
                 let _ = tx.try_send(WriterCommand::Message(reject));
                 continue;
             }
+            if to.is_empty() && !broadcast {
+                to = "fabric".to_string();
+            }
+            eprintln!(
+                "[DataBus][Interact] routed req={} action={} target={} item={}",
+                req_id, action, target_id, item_id
+            );
         } else if kind == "interact_ack" && role == "fabric" {
+            let req_id = message.get("request_id").and_then(|v| v.as_str()).unwrap_or("");
+            let target_id = message.get("target_id").and_then(|v| v.as_str()).unwrap_or("");
+            let accepted = message.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
+            let reason = message.get("reason").and_then(|v| v.as_str()).unwrap_or("");
             if let Ok(mut st) = state.lock() {
                 st.registry_compat.interact_ack_count = st.registry_compat.interact_ack_count.saturating_add(1);
+                st.registry_compat.resolve_pending_interact(req_id);
             }
+            eprintln!(
+                "[DataBus][Interact] ack req={} target={} accepted={} reason={}",
+                req_id, target_id, accepted, reason
+            );
         } else if kind == "mechanical_probe" && role == "fabric" {
             let present = message
                 .get("create_runtime_present")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let epoch = message
+                .get("authority_epoch")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             if let Ok(mut st) = state.lock() {
                 st.registry_compat.create_runtime_present = Some(present);
+                st.registry_compat
+                    .mechanical_mirror
+                    .apply_probe(present, epoch);
             }
             eprintln!(
-                "[DataBus][MechanicalProbe] role=fabric create_runtime_present={}",
-                present
+                "[DataBus][MechanicalProbe] role=fabric create_runtime_present={} epoch={}",
+                present, epoch
             );
         } else if kind == "mechanical_state" && role == "fabric" {
-            let sid = message.get("structure_id").and_then(|v| v.as_str()).unwrap_or("unknown");
-            let rpm = message.get("rpm").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let stress = message.get("stress_su").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let cap = message.get("capacity_su").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let over = message.get("overstressed").and_then(|v| v.as_bool()).unwrap_or(false);
-            if let Ok(mut st) = state.lock() {
-                st.registry_compat.create_runtime_present = Some(true);
-                st.registry_compat.latest_mech_summary = Some(format!(
-                    "{} {:.0}RPM {:.0}/{:.0}SU{}",
-                    sid,
-                    rpm,
-                    stress,
-                    cap,
-                    if over { " OVER" } else { "" }
-                ));
+            let snapshot = match MechanicalGuiSnapshot::from_databus_mechanical_state(&message) {
+                Ok(snap) => snap,
+                Err(reason) => {
+                    eprintln!(
+                        "[DataBus][MechanicalState] rejected invalid payload: {:?}",
+                        reason
+                    );
+                    continue;
+                }
+            };
+            let normalized = {
+                let Ok(mut st) = state.lock() else {
+                    continue;
+                };
+                if let Err(reason) = st.registry_compat.mechanical_mirror.apply_snapshot(snapshot.clone()) {
+                    eprintln!(
+                        "[DataBus][MechanicalState] rejected frame id={} epoch={} seq={}: {:?}",
+                        snapshot.structure_id, snapshot.authority_epoch, snapshot.seq, reason
+                    );
+                    continue;
+                }
+                st.registry_compat.create_runtime_present = Some(snapshot.create_runtime_present);
+                st.registry_compat.latest_mech_summary = Some(
+                    st.registry_compat
+                        .mechanical_mirror
+                        .to_hud_summary()
+                        .strip_prefix("Create: ")
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                snapshot.to_databus_payload()
+            };
+            if let Some(obj) = message.as_object_mut() {
+                if let Some(norm_obj) = normalized.as_object() {
+                    for (k, v) in norm_obj {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
             }
             eprintln!(
-                "[DataBus][MechanicalState] id={} rpm={:.2} stress={:.2} capacity={:.2} overstressed={}",
-                sid, rpm, stress, cap, over
+                "[DataBus][MechanicalState] id={} rpm={:.2} stress={:.2} capacity={:.2} overstressed={} epoch={} seq={}",
+                snapshot.structure_id,
+                snapshot.rpm,
+                snapshot.stress_su,
+                snapshot.capacity_su,
+                snapshot.overstressed,
+                snapshot.authority_epoch,
+                snapshot.seq
             );
+        } else if matches!(kind.as_str(), "mechanical_control" | "cmd_mech_mutate") {
+            let action = message.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let rejected = state
+                .lock()
+                .ok()
+                .is_some_and(|st| st.registry_compat.mechanical_mirror.attempt_control_mutation(action).is_err());
+            if rejected {
+                send_error(&tx, "real_cross_process_mech_exec_disabled");
+            }
+            continue;
         }
 
         // Attack execution requires a separately authenticated server-side
@@ -1286,6 +1771,12 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
         if owns_registration {
             state.registrations.remove(&role);
             state.agent_hellos.remove(&role);
+            if role == "fabric" {
+                state.fabric_world_id = None;
+                state.registry_compat.reset_fabric_mechanical_state();
+                let pending = state.registry_compat.drain_all_pending_interacts();
+                send_fail_closed_interacts_to_neoforge(&mut state, pending, "authority_disconnected");
+            }
         }
     }
 
@@ -1316,6 +1807,12 @@ impl Drop for Server {
     }
 }
 
+pub fn mechanical_mirror_render_state() -> Option<MechanicalRenderState> {
+    let server = SERVER.get()?;
+    let st = server.state.lock().ok()?;
+    Some(st.registry_compat.mechanical_mirror.to_render_state())
+}
+
 pub fn live_hud_summary() -> String {
     let Some(server) = SERVER.get() else {
         return "Fusion HUD: DataBus offline".to_string();
@@ -1327,11 +1824,15 @@ pub fn live_hud_summary() -> String {
     let common = rc.fabric_mod_ids.intersection(&rc.neoforge_mod_ids).count();
     let f_only = rc.fabric_mod_ids.difference(&rc.neoforge_mod_ids).count();
     let nf_only = rc.neoforge_mod_ids.difference(&rc.fabric_mod_ids).count();
-    let create_part = match (&rc.latest_mech_summary, rc.create_runtime_present) {
-        (Some(summary), _) => format!("Create: {summary}"),
-        (None, Some(true)) => "Create: ON (idle)".to_string(),
-        (None, Some(false)) => "Create: OFF".to_string(),
-        (None, None) => "Create: ...".to_string(),
+    let create_part = if rc.mechanical_mirror.latest_snapshot.is_some() {
+        rc.mechanical_mirror.to_hud_summary()
+    } else {
+        match (&rc.latest_mech_summary, rc.create_runtime_present) {
+            (Some(summary), _) => format!("Create: {summary}"),
+            (None, Some(true)) => "Create: ON (idle)".to_string(),
+            (None, Some(false)) => "Create: OFF".to_string(),
+            (None, None) => "Create: ...".to_string(),
+        }
     };
     format!(
         "Mods c={common} f={f_only} nf={nf_only} | {create_part}"
@@ -1959,5 +2460,339 @@ mod integration_tests {
         let _ = child.wait();
         let _ = revoke_registration(&state, "neoforge", pid);
         stop_test_server(&path, &stopping, accept_thread);
+    }
+}
+
+#[cfg(test)]
+mod registry_compat_interact_tests {
+    use super::RegistryCompatState;
+
+    #[test]
+    fn allows_vanilla_block_and_item_when_authority_online() {
+        let compat = RegistryCompatState::default();
+        assert_eq!(
+            compat.evaluate_interact_intent(
+                "right_click_block",
+                "minecraft:oak_door",
+                "minecraft:stick",
+                true
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rejects_when_authority_offline() {
+        let compat = RegistryCompatState::default();
+        assert_eq!(
+            compat.evaluate_interact_intent(
+                "right_click_block",
+                "minecraft:oak_door",
+                "",
+                false
+            ),
+            Err("authority_offline")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_mod_block_and_item_fail_closed() {
+        let mut compat = RegistryCompatState::default();
+        compat.record(
+            "fabric",
+            vec!["create".to_string()],
+            vec!["create:wrench".to_string()],
+            vec!["create:cogwheel".to_string()],
+        );
+        assert_eq!(
+            compat.evaluate_interact_intent(
+                "right_click_block",
+                "unknownmod:mystery_block",
+                "minecraft:air",
+                true
+            ),
+            Err("unknown_mod_id_on_authority")
+        );
+        assert_eq!(
+            compat.evaluate_interact_intent(
+                "use_item",
+                "minecraft:stone",
+                "unknownmod:magic_wand",
+                true
+            ),
+            Err("unknown_mod_item_on_authority")
+        );
+    }
+
+    #[test]
+    fn allows_known_mod_block_and_item_after_registry_sync() {
+        let mut compat = RegistryCompatState::default();
+        compat.record(
+            "fabric",
+            vec!["create".to_string()],
+            vec!["create:wrench".to_string()],
+            vec!["create:cogwheel".to_string()],
+        );
+        assert_eq!(
+            compat.evaluate_interact_intent(
+                "right_click_block",
+                "create:cogwheel",
+                "create:wrench",
+                true
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rejects_empty_target_and_item() {
+        let compat = RegistryCompatState::default();
+        assert_eq!(
+            compat.evaluate_interact_intent("use_item", "", "", true),
+            Err("missing_interaction_target")
+        );
+    }
+
+    #[test]
+    fn item_and_block_fallback_mapping_degrades_unknown_mod_ids() {
+        let mut compat = RegistryCompatState::default();
+        compat.record(
+            "neoforge",
+            vec!["create".to_string()],
+            vec!["create:wrench".to_string()],
+            vec!["create:cogwheel".to_string()],
+        );
+        assert_eq!(
+            compat.map_item_for_neoforge("create:wrench"),
+            ("create:wrench".to_string(), false)
+        );
+        assert_eq!(
+            compat.map_item_for_neoforge("fabricmod:custom_sword"),
+            ("minecraft:barrier".to_string(), true)
+        );
+        assert_eq!(
+            compat.map_block_for_neoforge("create:cogwheel"),
+            ("create:cogwheel".to_string(), false)
+        );
+        assert_eq!(
+            compat.map_block_for_neoforge("fabricmod:custom_ore"),
+            ("minecraft:stone".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn pending_interact_times_out_with_fail_closed_ack() {
+        use super::{build_fail_closed_interact_ack, PendingInteractIntent};
+        use std::time::{Duration, Instant};
+
+        let mut compat = RegistryCompatState::default();
+        let start = Instant::now();
+        compat.track_pending_interact(PendingInteractIntent {
+            request_id: "req-timeout-1".to_string(),
+            action: "right_click_block".to_string(),
+            target_id: "minecraft:oak_door".to_string(),
+            item_id: "".to_string(),
+            session_id: Some("sess-1".to_string()),
+            authority_epoch: Some(3),
+            created_at: start,
+        });
+
+        assert!(compat
+            .drain_expired_interacts(start + Duration::from_secs(1), Duration::from_secs(3))
+            .is_empty());
+
+        let expired =
+            compat.drain_expired_interacts(start + Duration::from_secs(3), Duration::from_secs(3));
+        assert_eq!(expired.len(), 1);
+        let ack_str = build_fail_closed_interact_ack(
+            &expired[0].request_id,
+            &expired[0].action,
+            &expired[0].target_id,
+            &expired[0].item_id,
+            expired[0].session_id.as_deref(),
+            expired[0].authority_epoch,
+            "interact_ack_timeout",
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&ack_str).unwrap();
+        assert_eq!(parsed["type"], "interact_ack");
+        assert_eq!(parsed["request_id"], "req-timeout-1");
+        assert_eq!(parsed["accepted"], false);
+        assert_eq!(parsed["reason"], "interact_ack_timeout");
+        assert_eq!(parsed["session_id"], "sess-1");
+        assert_eq!(parsed["authority_epoch"], 3);
+    }
+
+    #[test]
+    fn pending_interact_resolved_before_timeout_does_not_expire() {
+        use super::PendingInteractIntent;
+        use std::time::{Duration, Instant};
+
+        let mut compat = RegistryCompatState::default();
+        let start = Instant::now();
+        compat.track_pending_interact(PendingInteractIntent {
+            request_id: "req-ok-1".to_string(),
+            action: "use_item".to_string(),
+            target_id: "".to_string(),
+            item_id: "minecraft:ender_pearl".to_string(),
+            session_id: None,
+            authority_epoch: None,
+            created_at: start,
+        });
+        assert!(compat.resolve_pending_interact("req-ok-1"));
+        assert!(!compat.resolve_pending_interact("req-ok-1"));
+        assert!(compat
+            .drain_expired_interacts(start + Duration::from_secs(10), Duration::from_secs(3))
+            .is_empty());
+    }
+
+    #[test]
+    fn pending_interact_drains_on_fabric_disconnect() {
+        use super::PendingInteractIntent;
+        use std::time::Instant;
+
+        let mut compat = RegistryCompatState::default();
+        compat.track_pending_interact(PendingInteractIntent {
+            request_id: "req-disc-1".to_string(),
+            action: "right_click_block".to_string(),
+            target_id: "minecraft:oak_door".to_string(),
+            item_id: "".to_string(),
+            session_id: Some("sess-2".to_string()),
+            authority_epoch: Some(5),
+            created_at: Instant::now(),
+        });
+        let drained = compat.drain_all_pending_interacts();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].request_id, "req-disc-1");
+        assert!(compat.drain_all_pending_interacts().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mechanical_mirror_bus_tests {
+    use super::*;
+    use crate::mechanical_gui_mirror::{MechanicalMirrorSource, MechanicalRenderStatus, MirrorRejectReason};
+
+    #[test]
+    fn mechanical_probe_false_sets_degraded_mock_and_reset_clears_it() {
+        let mut compat = RegistryCompatState::default();
+        compat.create_runtime_present = Some(false);
+        compat.mechanical_mirror.apply_probe(false, 2);
+
+        let rs = compat.mechanical_mirror.to_render_state();
+        assert_eq!(rs.status, MechanicalRenderStatus::Degraded);
+        assert_eq!(rs.source, MechanicalMirrorSource::Mock);
+        assert_eq!(compat.mechanical_mirror.to_hud_summary(), "Create: OFF (Mock)");
+
+        compat.reset_fabric_mechanical_state();
+        assert_eq!(compat.create_runtime_present, None);
+        assert_eq!(compat.latest_mech_summary, None);
+        assert_eq!(
+            compat.mechanical_mirror.to_render_state().status,
+            MechanicalRenderStatus::Offline
+        );
+    }
+
+    #[test]
+    fn mechanical_state_validates_epoch_seq_and_normalizes_payload() {
+        let mut compat = RegistryCompatState::default();
+        let msg = serde_json::json!({
+            "type": "mechanical_state",
+            "authority_epoch": 4,
+            "seq": 7,
+            "structure_id": "create@2,64,8",
+            "rpm": 32.0,
+            "stress_su": 100.0,
+            "capacity_su": 256.0,
+            "overstressed": false
+        });
+        let snap = MechanicalGuiSnapshot::from_databus_mechanical_state(&msg).unwrap();
+        assert!(compat.mechanical_mirror.apply_snapshot(snap.clone()).is_ok());
+
+        let normalized = snap.to_databus_payload();
+        assert_eq!(normalized["block_id"], "create:kinetic_unknown");
+        assert_eq!(normalized["read_only_to_fabric_world"], true);
+        assert_eq!(normalized["create_runtime_present"], true);
+
+        // Duplicate seq rejected
+        assert_eq!(
+            compat.mechanical_mirror.apply_snapshot(snap.clone()),
+            Err(MirrorRejectReason::DuplicateSeq { seq: 7 })
+        );
+
+        // Stale epoch rejected
+        let mut stale = snap;
+        stale.authority_epoch = 3;
+        stale.seq = 99;
+        assert_eq!(
+            compat.mechanical_mirror.apply_snapshot(stale),
+            Err(MirrorRejectReason::StaleEpoch {
+                incoming: 3,
+                current: 4
+            })
+        );
+    }
+
+    #[test]
+    fn mechanical_control_mutation_is_always_rejected() {
+        let compat = RegistryCompatState::default();
+        assert_eq!(
+            compat
+                .mechanical_mirror
+                .attempt_control_mutation("set_target_rpm"),
+            Err(MirrorRejectReason::MutationRejected)
+        );
+    }
+}
+
+#[cfg(test)]
+mod combat_drop_bus_tests {
+    use super::*;
+    use crate::combat_drop_sync::SyncRejectReason;
+
+    #[test]
+    fn drop_sync_integrates_with_registry_compat_and_resets_on_leave() {
+        let mut compat = RegistryCompatState::default();
+        compat.record(
+            "neoforge",
+            vec![],
+            vec![],
+            vec![],
+        );
+        let drop = DropEntity {
+            drop_id: "drop-1".to_string(),
+            item_id: "fabricmod:ruby".to_string(),
+            count: 2,
+            pos: Vec3 { x: 0.0, y: 64.0, z: 0.0 },
+            vel: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            authority_epoch: 1,
+            seq: 1,
+            claimed_by: None,
+        };
+        assert!(compat.drop_sync.upsert_drop(drop).is_ok());
+        assert_eq!(
+            compat.map_item_for_neoforge("fabricmod:ruby"),
+            ("minecraft:barrier".to_string(), true)
+        );
+
+        // Cross-epoch pickup rejected
+        assert_eq!(
+            compat.drop_sync.claim_pickup("drop-1", "neoforge", 2),
+            Err(SyncRejectReason::EpochMismatch {
+                incoming: 2,
+                current: 1
+            })
+        );
+
+        // Valid pickup succeeds once
+        assert!(compat.drop_sync.claim_pickup("drop-1", "neoforge", 1).is_ok());
+        assert_eq!(
+            compat.drop_sync.claim_pickup("drop-1", "fabric", 1),
+            Err(SyncRejectReason::DropNotFound)
+        );
+
+        compat.reset_fabric_mechanical_state();
+        assert_eq!(compat.drop_sync.authority_epoch, 0);
+        assert!(compat.drop_sync.drops.is_empty());
+        assert!(compat.combat_sync.entities.is_empty());
     }
 }

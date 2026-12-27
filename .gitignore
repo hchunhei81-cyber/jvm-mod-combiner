@@ -38,7 +38,6 @@ bus_test/bus-agent.jar
 
 # --- Ai markdown and generated files ---
 # Keep AI-generated markdown and other files out of version control.
-agent.md
 
 # --- Temporary and editor-created backups ---
 # Cover common backup suffixes without excluding ordinary source files.
@@ -121,9 +120,10 @@ docs/dist/
 # --- Ai generated files ---
 # Keep AI-generated files out of version control.
 docs/AGENTS.md
+docs/AGENTS.md
 docs/GEMINI.md
 .hallmark/salt
-CLAUDE.md
+
 
 # --- tar.gz and zip files ---
 # These are compressed archives that can be recreated from source files.
@@ -148,4 +148,5 @@ minecraft-twilight*.*
 # --- Unknown or unclassified files ---
 # These files are not classified into any of the above categories.
 moocw7okywmj9be/
+
 

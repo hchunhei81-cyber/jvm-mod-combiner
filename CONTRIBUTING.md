@@ -81,7 +81,7 @@ credentials, private world data, or unauthorized third-party assets.
 JVM Mod Combiner has benefited from AI-assisted research, implementation,
 debugging, and documentation. The project gratefully acknowledges:
 
-- **ChatGPT** , **Antigravity**  and **Claude** - core implementation and feature development
+- **ChatGPT** and **Antigravity** — core implementation and feature development
 - **DeepSeek** and **Gemini** — debugging and problem-solving
 - **GitHub Copilot (Copilot SDK in VS Code)** — HTML, Markdown, and code assistance
 

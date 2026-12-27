@@ -2,7 +2,6 @@
 
 This file gives AI coding agents the repository layout, build/test commands, architectural invariants, and safety rules for **JVM Mod Combiner**.
 
-> You may also refer to other files like [CLAUDE.md](CLAUDE.md) and [GEMINI.md](GEMINI.md).
 
 ---
 

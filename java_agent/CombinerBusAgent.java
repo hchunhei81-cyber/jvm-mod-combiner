@@ -53,8 +53,12 @@ public final class CombinerBusAgent {
     private static volatile boolean registrySynced = false;
     private static volatile String lastItemSyncKey = "";
     private static volatile String lastBlockSyncKey = "";
-    private static volatile long itemBlockSeq = 0;
-    private static final java.util.Map<String, String> fabricBlockCache = new java.util.HashMap<>();
+    private static final java.util.concurrent.atomic.AtomicLong itemBlockSeq = new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.atomic.AtomicBoolean fabricItemBlockSampling = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.Map<String, String> fabricBlockCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.Map<String, Object> fabricBlockStateCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int PENDING_BLOCK_SYNC_MAX = 1024;
+    private static final java.util.LinkedHashMap<String, String[]> pendingNeoForgeBlockSyncs = new java.util.LinkedHashMap<>(128, 0.75f, true);
     private static volatile String latestMirrorMainItem = "";
     private static volatile int latestMirrorMainCount = 0;
     private static volatile String latestMirrorOffItem = "";
@@ -70,7 +74,12 @@ public final class CombinerBusAgent {
     private static volatile long latestMirrorDayTime = -1L;
     private static volatile String latestMirrorHotbar = "";
     private static volatile boolean createProbeReported = false;
-    private static volatile long mechanicalSeq = 0;
+    private static final java.util.concurrent.atomic.AtomicLong mechanicalSeq =
+        new java.util.concurrent.atomic.AtomicLong(0L);
+    private static final java.util.concurrent.atomic.AtomicBoolean fabricEntitySampling =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicBoolean fabricMechSampling =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
     private static volatile long neoforgeRecvPlayerCount = 0L;
     private static volatile ClassLoader gameClassLoader = null;
     private static final java.util.Set<ClassLoader> CANDIDATE_CLASSLOADERS = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
@@ -98,7 +107,7 @@ public final class CombinerBusAgent {
     private static final java.util.concurrent.atomic.AtomicLong neoforgeMechRecvCount =
         new java.util.concurrent.atomic.AtomicLong(0L);
 
-    private static void ensureModuleAccess(Class<?> targetClass) {
+    static void ensureModuleAccess(Class<?> targetClass) {
         if (targetClass == null) return;
         Instrumentation inst = savedInst;
         if (inst == null) return;
@@ -293,7 +302,7 @@ public final class CombinerBusAgent {
         );
     }
 
-    private static String escapeJson(String s) {
+    static String escapeJson(String s) {
         if (s == null) return "";
         return s.replace("\\", "\\\\").replace("\"", "\\\"");
     }
@@ -335,7 +344,7 @@ public final class CombinerBusAgent {
                         long lastPlayerSeq = 0L;
                         long tickCount = 0L;
                         boolean fabricInWorld = false;
-                        Map<String, String> fabricTrackedEntities = new HashMap<>();
+                        Map<String, String> fabricTrackedEntities = new java.util.concurrent.ConcurrentHashMap<>();
                         Map<String, Long> neoforgeEntityLastSeq = new java.util.concurrent.ConcurrentHashMap<>();
                         Map<String, Integer> neoforgeMirrorEntityIds = new java.util.concurrent.ConcurrentHashMap<>();
                         int[] nextMirrorEntityId = new int[]{-1000001};
@@ -427,15 +436,18 @@ public final class CombinerBusAgent {
                                 agentLog("[CombinerBusAgent] Sent registry_sync for loader=" + activeLoader);
                             }
                         }
-                        if ("neoforge".equals(activeLoader) && neoforgeInWorld && (latestMirrorItemSeq > appliedMirrorItemSeq || (tickCount % 20 == 0 && latestMirrorItemSeq > 0))) {
-                            appliedMirrorItemSeq = latestMirrorItemSeq;
-                            applyNeoForgeMirrorItems(
-                                latestMirrorMainItem,
-                                latestMirrorMainCount,
-                                latestMirrorOffItem,
-                                latestMirrorOffCount,
-                                latestMirrorSlot
-                            );
+                        if ("neoforge".equals(activeLoader) && neoforgeInWorld) {
+                            flushPendingNeoForgeBlockSyncs();
+                            if (latestMirrorItemSeq > appliedMirrorItemSeq || (tickCount % 20 == 0 && latestMirrorItemSeq > 0)) {
+                                appliedMirrorItemSeq = latestMirrorItemSeq;
+                                applyNeoForgeMirrorItems(
+                                    latestMirrorMainItem,
+                                    latestMirrorMainCount,
+                                    latestMirrorOffItem,
+                                    latestMirrorOffCount,
+                                    latestMirrorSlot
+                                );
+                            }
                         }
                         if ("fabric".equals(activeLoader)) {
                             long nextPlayerSeq = fabricPlayerSeq.incrementAndGet();
@@ -444,15 +456,17 @@ public final class CombinerBusAgent {
                                 fabricInWorld = true;
                                 fabricInWorldFlag = true;
                                 writeLine(ch, syncMsg);
+                                BlockEventSyncBridge.sampleHotspotBlock(
+                                    ch, activeSessionId, activeEpoch, fabricBlockStateCache, fabricBlockCache, itemBlockSeq::incrementAndGet
+                                );
                                 if (tickCount % 4 == 0) {
-                                    if (tickCount % 60 == 0) {
-                                        fabricTrackedEntities.clear();
-                                    }
-                                    long nextEntitySeq = sampleAndSendFabricEntities(ch, fabricEntitySeq.get(), fabricTrackedEntities);
-                                    fabricEntitySeq.set(nextEntitySeq);
+                                    boolean forceRefresh = (tickCount % 60 == 0);
+                                    sampleAndSendFabricEntities(ch, fabricTrackedEntities, forceRefresh);
+                                }
+                                if (tickCount % 4 == 0) {
+                                    sampleAndSendFabricItemAndBlock(ch);
                                 }
                                 if (tickCount % 10 == 0) {
-                                    sampleAndSendFabricItemAndBlock(ch);
                                     ContainerSyncBridge.sampleFabricContainerSync(ch, activeSessionId, activeEpoch);
                                     CombatDropSyncBridge.sampleFabricDrops(ch, activeSessionId, activeEpoch);
                                 }
@@ -466,10 +480,13 @@ public final class CombinerBusAgent {
                                     fabricInWorldFlag = false;
                                     fabricTrackedEntities.clear();
                                     fabricBlockCache.clear();
+                                    fabricBlockStateCache.clear();
+                                    BlockEventSyncBridge.reset();
                                     lastItemSyncKey = "";
                                     lastBlockSyncKey = "";
                                     ContainerSyncBridge.reset();
                                     CombatDropSyncBridge.reset();
+                                    WorldBlockReconcileHelper.reset("fabric_player_leave");
                                     long leaveSeq = fabricPlayerSeq.incrementAndGet();
                                     String leaveMsg = String.format(
                                         "{\"type\":\"player_leave\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"seq\":%d}\n",
@@ -493,7 +510,28 @@ public final class CombinerBusAgent {
                             fabricInWorldFlag = false;
                             registrySynced = false;
                             createProbeReported = false;
+                            if ("neoforge".equals(activeLoader)) {
+                                neoforgeInWorld = false;
+                                latestPlayerSeq = 0L;
+                                appliedMirrorItemSeq = 0L;
+                                latestMirrorItemSeq = 0L;
+                                latestMirrorMainItem = "";
+                                latestMirrorMainCount = 0;
+                                latestMirrorOffItem = "";
+                                latestMirrorOffCount = 0;
+                                latestMirrorSlot = 0;
+                                latestMirrorHotbar = "";
+                                latestMirrorCreatePresent = false;
+                                latestMirrorMechSummary = "";
+                                synchronized (pendingNeoForgeBlockSyncs) {
+                                    pendingNeoForgeBlockSyncs.clear();
+                                }
+                                clearNeoForgeMirrorEntities(neoforgeMirrorEntityIds);
+                            }
+                            WorldBlockReconcileHelper.reset("fabric_disconnect");
                             fabricBlockCache.clear();
+                            fabricBlockStateCache.clear();
+                            BlockEventSyncBridge.reset();
                             lastItemSyncKey = "";
                             lastBlockSyncKey = "";
                             ContainerSyncBridge.reset();
@@ -645,6 +683,10 @@ public final class CombinerBusAgent {
             latestMirrorMechSummary = "";
             ContainerSyncBridge.reset();
             CombatDropSyncBridge.reset();
+            synchronized (pendingNeoForgeBlockSyncs) {
+                pendingNeoForgeBlockSyncs.clear();
+            }
+            WorldBlockReconcileHelper.reset("neoforge_epoch_advance");
         }
 
         if (inbound.contains("\"type\":\"player_sync\"")) {
@@ -681,6 +723,10 @@ public final class CombinerBusAgent {
             latestMirrorMechSummary = "";
             ContainerSyncBridge.reset();
             CombatDropSyncBridge.reset();
+            synchronized (pendingNeoForgeBlockSyncs) {
+                pendingNeoForgeBlockSyncs.clear();
+            }
+            WorldBlockReconcileHelper.reset("neoforge_player_leave");
             agentLog("[CombinerBusAgent][NeoForgeMirror] Handled player_leave: cleared mirror entities, items & mechanical state");
             return lastPlayerSeq;
         } else if (inbound.contains("\"type\":\"monster_spawn\"")
@@ -765,10 +811,13 @@ public final class CombinerBusAgent {
             long bz = extractJsonLong(inbound, "bz", 0);
             boolean degraded = inbound.contains("\"degraded\":true");
             String props = extractJsonString(inbound, "props");
+            String effectiveProps = degraded ? "" : props;
             boolean applied = false;
             if (neoforgeInWorld) {
-                applyNeoForgeMirrorBlock((int) bx, (int) by, (int) bz, blockId, degraded ? "" : props);
+                applyNeoForgeMirrorBlock((int) bx, (int) by, (int) bz, blockId, effectiveProps);
                 applied = true;
+            } else {
+                queuePendingNeoForgeBlockSync((int) bx, (int) by, (int) bz, blockId, effectiveProps);
             }
             agentLog("[CombinerBusAgent][NeoForgeMirror] Applied block_sync seq=" + seq + " pos=(" + bx + "," + by + "," + bz + ") block=" + blockId + (props.isEmpty() || degraded ? "" : "[" + props + "]") + " degraded=" + degraded + " applied=" + applied);
             String ack = String.format(
@@ -891,98 +940,121 @@ public final class CombinerBusAgent {
         }
     }
 
-    private static long sampleAndSendFabricEntities(SocketChannel ch, long entitySeq, Map<String, String> tracked) {
+    private static void sampleAndSendFabricEntities(SocketChannel ch, Map<String, String> tracked, boolean forceRefresh) {
+        if (ch == null || !fabricEntitySampling.compareAndSet(false, true)) {
+            return;
+        }
         try {
             Class<?> mcClass = findLoadedClass("net.minecraft.client.Minecraft", "net.minecraft.class_310");
-            if (mcClass == null) return entitySeq;
+            if (mcClass == null) {
+                fabricEntitySampling.set(false);
+                return;
+            }
             Object mc = invokeStaticNoArg(mcClass, "getInstance", "method_1551");
-            if (mc == null) return entitySeq;
-            Object player = getFieldValue(mc, "player", "field_1724");
-            Object level = getFieldValue(mc, "level", "field_1687");
-            if (player == null || level == null) return entitySeq;
-
-            Class<?> livingClass = findLoadedClass("net.minecraft.world.entity.LivingEntity", "net.minecraft.class_1309");
-            if (livingClass == null) return entitySeq;
-            Object entitiesObj = invokeNoArg(level, "entitiesForRendering", "method_18112");
-            if (!(entitiesObj instanceof Iterable<?> iterable)) return entitySeq;
-
-            double px = toDouble(invokeNoArg(player, "getX", "method_23317"));
-            double py = toDouble(invokeNoArg(player, "getY", "method_23318"));
-            double pz = toDouble(invokeNoArg(player, "getZ", "method_23321"));
-            String worldId = extractWorldId(mc, level);
-
-            java.util.List<Object[]> candidates = new java.util.ArrayList<>();
-            for (Object e : iterable) {
-                if (e == null || e == player || !livingClass.isInstance(e)) continue;
-                if (Boolean.FALSE.equals(invokeNoArg(e, "isAlive", "method_5805"))) continue;
-                double ex = toDouble(invokeNoArg(e, "getX", "method_23317"));
-                double ey = toDouble(invokeNoArg(e, "getY", "method_23318"));
-                double ez = toDouble(invokeNoArg(e, "getZ", "method_23321"));
-                double dx = ex - px, dy = ey - py, dz = ez - pz;
-                double distSq = dx * dx + dy * dy + dz * dz;
-                if (distSq > 64.0 * 64.0) continue;
-                candidates.add(new Object[]{distSq, e, ex, ey, ez});
+            if (mc == null) {
+                fabricEntitySampling.set(false);
+                return;
             }
-            candidates.sort((a, b) -> Double.compare((Double) a[0], (Double) b[0]));
+            Runnable task = () -> {
+                try {
+                    if (forceRefresh) {
+                        tracked.clear();
+                    }
+                    Object player = getFieldValue(mc, "player", "field_1724");
+                    Object level = getFieldValue(mc, "level", "field_1687");
+                    if (player == null || level == null) return;
 
-            Map<String, String> current = new HashMap<>();
-            int count = 0;
-            for (Object[] cand : candidates) {
-                if (++count > 48) break;
-                Object e = cand[1];
-                double ex = (Double) cand[2];
-                double ey = (Double) cand[3];
-                double ez = (Double) cand[4];
+                    Class<?> livingClass = findLoadedClass("net.minecraft.world.entity.LivingEntity", "net.minecraft.class_1309");
+                    if (livingClass == null) return;
+                    Object entitiesObj = invokeNoArg(level, "entitiesForRendering", "method_18112");
+                    if (!(entitiesObj instanceof Iterable<?> iterable)) return;
 
-                Object uuidObj = invokeNoArg(e, "getStringUUID", "method_5845");
-                if (uuidObj == null) {
-                    Object u = invokeNoArg(e, "getUUID", "method_5667");
-                    if (u == null) continue;
-                    uuidObj = u.toString();
+                    double px = toDouble(invokeNoArg(player, "getX", "method_23317"));
+                    double py = toDouble(invokeNoArg(player, "getY", "method_23318"));
+                    double pz = toDouble(invokeNoArg(player, "getZ", "method_23321"));
+                    String worldId = extractWorldId(mc, level);
+
+                    java.util.List<Object[]> candidates = new java.util.ArrayList<>();
+                    for (Object e : iterable) {
+                        if (e == null || e == player || !livingClass.isInstance(e)) continue;
+                        if (Boolean.FALSE.equals(invokeNoArg(e, "isAlive", "method_5805"))) continue;
+                        double ex = toDouble(invokeNoArg(e, "getX", "method_23317"));
+                        double ey = toDouble(invokeNoArg(e, "getY", "method_23318"));
+                        double ez = toDouble(invokeNoArg(e, "getZ", "method_23321"));
+                        double dx = ex - px, dy = ey - py, dz = ez - pz;
+                        double distSq = dx * dx + dy * dy + dz * dz;
+                        if (distSq > 64.0 * 64.0) continue;
+                        candidates.add(new Object[]{distSq, e, ex, ey, ez});
+                    }
+                    candidates.sort((a, b) -> Double.compare((Double) a[0], (Double) b[0]));
+
+                    Map<String, String> current = new HashMap<>();
+                    int count = 0;
+                    for (Object[] cand : candidates) {
+                        if (++count > 48) break;
+                        Object e = cand[1];
+                        double ex = (Double) cand[2];
+                        double ey = (Double) cand[3];
+                        double ez = (Double) cand[4];
+
+                        Object uuidObj = invokeNoArg(e, "getStringUUID", "method_5845");
+                        if (uuidObj == null) {
+                            Object u = invokeNoArg(e, "getUUID", "method_5667");
+                            if (u == null) continue;
+                            uuidObj = u.toString();
+                        }
+                        String eid = String.valueOf(uuidObj);
+                        String etype = resolveEntityTypeId(e);
+                        float yaw = toFloat(invokeNoArg(e, "getYRot", "method_36454"));
+                        float pitch = toFloat(invokeNoArg(e, "getXRot", "method_36455"));
+                        float hp = toFloat(invokeNoArg(e, "getHealth", "method_6032"));
+                        float maxHp = toFloat(invokeNoArg(e, "getMaxHealth", "method_6063"));
+                        String sig = String.format(java.util.Locale.ROOT, "%.1f,%.1f,%.1f,%.0f,%.0f,%.1f", ex, ey, ez, yaw, pitch, hp);
+                        current.put(eid, sig);
+
+                        String prevSig = tracked.get(eid);
+                        if (prevSig == null) {
+                            long seq = fabricEntitySeq.incrementAndGet();
+                            String msg = String.format(java.util.Locale.ROOT,
+                                "{\"type\":\"monster_spawn\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"world_id\":\"%s\",\"entity_id\":\"%s\",\"entity_type\":\"%s\",\"x\":%.4f,\"y\":%.4f,\"z\":%.4f,\"yaw\":%.2f,\"pitch\":%.2f,\"hp\":%.2f,\"max_hp\":%.2f,\"seq\":%d}\n",
+                                escapeJson(activeSessionId), activeEpoch, escapeJson(worldId), escapeJson(eid), escapeJson(etype),
+                                ex, ey, ez, yaw, pitch, hp, maxHp, seq
+                            );
+                            writeLine(ch, msg);
+                        } else if (!prevSig.equals(sig)) {
+                            long seq = fabricEntitySeq.incrementAndGet();
+                            String msg = String.format(java.util.Locale.ROOT,
+                                "{\"type\":\"monster_update\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"world_id\":\"%s\",\"entity_id\":\"%s\",\"entity_type\":\"%s\",\"x\":%.4f,\"y\":%.4f,\"z\":%.4f,\"yaw\":%.2f,\"pitch\":%.2f,\"hp\":%.2f,\"max_hp\":%.2f,\"seq\":%d}\n",
+                                escapeJson(activeSessionId), activeEpoch, escapeJson(worldId), escapeJson(eid), escapeJson(etype),
+                                ex, ey, ez, yaw, pitch, hp, maxHp, seq
+                            );
+                            writeLine(ch, msg);
+                        }
+                    }
+                    for (String oldId : new java.util.ArrayList<>(tracked.keySet())) {
+                        if (!current.containsKey(oldId)) {
+                            long seq = fabricEntitySeq.incrementAndGet();
+                            String msg = String.format(java.util.Locale.ROOT,
+                                "{\"type\":\"monster_remove\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"entity_id\":\"%s\",\"seq\":%d}\n",
+                                escapeJson(activeSessionId), activeEpoch, escapeJson(oldId), seq
+                            );
+                            writeLine(ch, msg);
+                        }
+                    }
+                    tracked.clear();
+                    tracked.putAll(current);
+                } catch (Throwable ignored) {
+                } finally {
+                    fabricEntitySampling.set(false);
                 }
-                String eid = String.valueOf(uuidObj);
-                String etype = resolveEntityTypeId(e);
-                float yaw = toFloat(invokeNoArg(e, "getYRot", "method_36454"));
-                float pitch = toFloat(invokeNoArg(e, "getXRot", "method_36455"));
-                float hp = toFloat(invokeNoArg(e, "getHealth", "method_6032"));
-                float maxHp = toFloat(invokeNoArg(e, "getMaxHealth", "method_6063"));
-                String sig = String.format(java.util.Locale.ROOT, "%.1f,%.1f,%.1f,%.0f,%.0f,%.1f", ex, ey, ez, yaw, pitch, hp);
-                current.put(eid, sig);
-
-                String prevSig = tracked.get(eid);
-                if (prevSig == null) {
-                    entitySeq++;
-                    String msg = String.format(java.util.Locale.ROOT,
-                        "{\"type\":\"monster_spawn\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"world_id\":\"%s\",\"entity_id\":\"%s\",\"entity_type\":\"%s\",\"x\":%.4f,\"y\":%.4f,\"z\":%.4f,\"yaw\":%.2f,\"pitch\":%.2f,\"hp\":%.2f,\"max_hp\":%.2f,\"seq\":%d}\n",
-                        escapeJson(activeSessionId), activeEpoch, escapeJson(worldId), escapeJson(eid), escapeJson(etype),
-                        ex, ey, ez, yaw, pitch, hp, maxHp, entitySeq
-                    );
-                    writeLine(ch, msg);
-                } else if (!prevSig.equals(sig)) {
-                    entitySeq++;
-                    String msg = String.format(java.util.Locale.ROOT,
-                        "{\"type\":\"monster_update\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"world_id\":\"%s\",\"entity_id\":\"%s\",\"entity_type\":\"%s\",\"x\":%.4f,\"y\":%.4f,\"z\":%.4f,\"yaw\":%.2f,\"pitch\":%.2f,\"hp\":%.2f,\"max_hp\":%.2f,\"seq\":%d}\n",
-                        escapeJson(activeSessionId), activeEpoch, escapeJson(worldId), escapeJson(eid), escapeJson(etype),
-                        ex, ey, ez, yaw, pitch, hp, maxHp, entitySeq
-                    );
-                    writeLine(ch, msg);
-                }
+            };
+            Object dispatched = invokeOneArg(mc, task, "execute", "method_40000");
+            if (dispatched == null) {
+                fabricEntitySampling.set(false);
             }
-            for (String oldId : new java.util.ArrayList<>(tracked.keySet())) {
-                if (!current.containsKey(oldId)) {
-                    entitySeq++;
-                    String msg = String.format(java.util.Locale.ROOT,
-                        "{\"type\":\"monster_remove\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"entity_id\":\"%s\",\"seq\":%d}\n",
-                        escapeJson(activeSessionId), activeEpoch, escapeJson(oldId), entitySeq
-                    );
-                    writeLine(ch, msg);
-                }
-            }
-            tracked.clear();
-            tracked.putAll(current);
         } catch (Throwable ignored) {
+            fabricEntitySampling.set(false);
         }
-        return entitySeq;
     }
 
     private static String resolveEntityTypeId(Object entity) {
@@ -1767,20 +1839,304 @@ public final class CombinerBusAgent {
         sb.append(']');
     }
 
+    private static void queuePendingNeoForgeBlockSync(int bx, int by, int bz, String blockId, String props) {
+        String key = bx + "," + by + "," + bz;
+        synchronized (pendingNeoForgeBlockSyncs) {
+            pendingNeoForgeBlockSyncs.put(key, new String[]{blockId, props != null ? props : ""});
+            while (pendingNeoForgeBlockSyncs.size() > PENDING_BLOCK_SYNC_MAX) {
+                java.util.Iterator<String> it = pendingNeoForgeBlockSyncs.keySet().iterator();
+                if (!it.hasNext()) break;
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    private static void flushPendingNeoForgeBlockSyncs() {
+        java.util.List<java.util.Map.Entry<String, String[]>> batch;
+        synchronized (pendingNeoForgeBlockSyncs) {
+            if (pendingNeoForgeBlockSyncs.isEmpty()) return;
+            batch = new java.util.ArrayList<>(pendingNeoForgeBlockSyncs.entrySet());
+            pendingNeoForgeBlockSyncs.clear();
+        }
+        int replayed = 0;
+        for (java.util.Map.Entry<String, String[]> entry : batch) {
+            String[] parts = entry.getKey().split(",");
+            if (parts.length != 3) continue;
+            try {
+                int bx = Integer.parseInt(parts[0]);
+                int by = Integer.parseInt(parts[1]);
+                int bz = Integer.parseInt(parts[2]);
+                String[] val = entry.getValue();
+                applyNeoForgeMirrorBlock(bx, by, bz, val[0], val[1]);
+                replayed++;
+            } catch (Throwable ignored) {
+            }
+        }
+        if (replayed > 0) {
+            agentLog("[CombinerBusAgent][NeoForgeMirror] Replayed " + replayed + " buffered block_sync entries on world entry");
+        }
+    }
+
     private static void sampleAndSendFabricItemAndBlock(SocketChannel ch) {
+        if (!fabricItemBlockSampling.compareAndSet(false, true)) return;
         try {
             Class<?> mcClass = findLoadedClass("net.minecraft.client.Minecraft", "net.minecraft.class_310");
-            if (mcClass == null) return;
+            if (mcClass == null) {
+                fabricItemBlockSampling.set(false);
+                return;
+            }
             Object mc = invokeStaticNoArg(mcClass, "getInstance", "method_1551");
-            if (mc == null) return;
+            if (mc == null) {
+                fabricItemBlockSampling.set(false);
+                return;
+            }
+            Runnable sampleTask = () -> {
+                try {
+                    sampleAndSendFabricItemAndBlockOnMainThread(mc, ch);
+                } finally {
+                    fabricItemBlockSampling.set(false);
+                }
+            };
+            invokeOneArg(mc, sampleTask, "execute", "method_40000");
+        } catch (Throwable ignored) {
+            fabricItemBlockSampling.set(false);
+        }
+    }
+
+    // Cached reflection handles for hot-path block scanning (9x6x9) and NeoForge block mirroring.
+    private record CachedMethod(Class<?> targetClass, java.lang.reflect.Method method) {}
+    private record CachedCtor(Class<?> targetClass, java.lang.reflect.Constructor<?> ctor) {}
+
+    private static volatile Class<?> cachedRegClass;
+    private static volatile Object cachedItemReg;
+    private static volatile Object cachedBlockReg;
+    private static volatile Class<?> cachedRlClass;
+    private static volatile java.lang.reflect.Method cachedRlTryParse;
+    private static volatile CachedCtor cachedBlockPosCtor;
+    private static volatile CachedMethod cachedLevelGetBlockState;
+    private static volatile CachedMethod cachedStateGetBlock;
+    private static volatile CachedMethod cachedRegGetKey;
+    private static volatile CachedMethod cachedClientSetBlock;
+    private static volatile CachedMethod cachedServerSetBlock;
+
+    private static Class<?> getCachedRegClass() {
+        Class<?> cls = cachedRegClass;
+        if (cls == null) {
+            cls = findLoadedClass("net.minecraft.core.registries.BuiltInRegistries", "net.minecraft.class_7923");
+            if (cls != null) cachedRegClass = cls;
+        }
+        return cls;
+    }
+
+    private static Object getCachedItemReg(Class<?> regClass) {
+        Object reg = cachedItemReg;
+        if (reg == null && regClass != null) {
+            reg = getStaticField(regClass, "ITEM", "field_41178");
+            if (reg != null) cachedItemReg = reg;
+        }
+        return reg;
+    }
+
+    private static Object getCachedBlockReg(Class<?> regClass) {
+        Object reg = cachedBlockReg;
+        if (reg == null && regClass != null) {
+            reg = getStaticField(regClass, "BLOCK", "field_41175");
+            if (reg != null) cachedBlockReg = reg;
+        }
+        return reg;
+    }
+
+    private static java.lang.reflect.Method getCachedRlTryParse() {
+        java.lang.reflect.Method m = cachedRlTryParse;
+        if (m != null) return m;
+        Class<?> rlClass = cachedRlClass;
+        if (rlClass == null) {
+            rlClass = findLoadedClass("net.minecraft.resources.ResourceLocation", "net.minecraft.class_2960");
+            if (rlClass != null) cachedRlClass = rlClass;
+        }
+        if (rlClass == null) return null;
+        ensureModuleAccess(rlClass);
+        for (String name : new String[]{"tryParse", "method_12829"}) {
+            try {
+                m = rlClass.getMethod(name, String.class);
+                ensureModuleAccess(m.getDeclaringClass());
+                m.setAccessible(true);
+                cachedRlTryParse = m;
+                return m;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static java.lang.reflect.Constructor<?> getCachedBlockPosCtor(Object samplePos) {
+        if (samplePos == null) return null;
+        Class<?> cls = samplePos.getClass();
+        CachedCtor entry = cachedBlockPosCtor;
+        if (entry != null && entry.targetClass() == cls) return entry.ctor();
+        for (Class<?> cur = cls; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                ensureModuleAccess(cur);
+                java.lang.reflect.Constructor<?> ctor = cur.getConstructor(int.class, int.class, int.class);
+                ensureModuleAccess(ctor.getDeclaringClass());
+                ctor.setAccessible(true);
+                cachedBlockPosCtor = new CachedCtor(cls, ctor);
+                return ctor;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static java.lang.reflect.Method resolveOneArgMethod(Class<?> targetClass, Object arg, String... names) {
+        ensureModuleAccess(targetClass);
+        for (String name : names) {
+            try {
+                for (java.lang.reflect.Method m : targetClass.getMethods()) {
+                    if (m.getName().equals(name) && m.getParameterCount() == 1 && m.getParameterTypes()[0].isInstance(arg)) {
+                        ensureModuleAccess(m.getDeclaringClass());
+                        m.setAccessible(true);
+                        return m;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static java.lang.reflect.Method resolveNoArgMethod(Class<?> targetClass, String... names) {
+        ensureModuleAccess(targetClass);
+        for (String name : names) {
+            try {
+                java.lang.reflect.Method m = targetClass.getMethod(name);
+                ensureModuleAccess(m.getDeclaringClass());
+                m.setAccessible(true);
+                return m;
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static java.lang.reflect.Method resolveSetBlockMethod(Class<?> targetClass, Object pos, Object state) {
+        ensureModuleAccess(targetClass);
+        for (String name : new String[]{"setBlock", "method_8652"}) {
+            try {
+                for (java.lang.reflect.Method m : targetClass.getMethods()) {
+                    if (m.getName().equals(name) && m.getParameterCount() == 3) {
+                        Class<?>[] ps = m.getParameterTypes();
+                        if (ps[0].isInstance(pos) && ps[1].isInstance(state) && (ps[2] == int.class || ps[2].isInstance(Integer.valueOf(18)))) {
+                            ensureModuleAccess(m.getDeclaringClass());
+                            m.setAccessible(true);
+                            return m;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static Object getBlockStateFast(Object level, Object pos) {
+        if (level == null || pos == null) return null;
+        Class<?> cls = level.getClass();
+        CachedMethod entry = cachedLevelGetBlockState;
+        java.lang.reflect.Method m = (entry != null && entry.targetClass() == cls) ? entry.method() : null;
+        if (m == null) {
+            m = resolveOneArgMethod(cls, pos, "getBlockState", "method_8320");
+            if (m != null) {
+                cachedLevelGetBlockState = new CachedMethod(cls, m);
+            }
+        }
+        if (m != null) {
+            try {
+                return m.invoke(level, pos);
+            } catch (Throwable ignored) {
+            }
+        }
+        return invokeOneArg(level, pos, "getBlockState", "method_8320");
+    }
+
+    private static Object getBlockFast(Object blockState) {
+        if (blockState == null) return null;
+        Class<?> cls = blockState.getClass();
+        CachedMethod entry = cachedStateGetBlock;
+        java.lang.reflect.Method m = (entry != null && entry.targetClass() == cls) ? entry.method() : null;
+        if (m == null) {
+            m = resolveNoArgMethod(cls, "getBlock", "method_26204");
+            if (m != null) {
+                cachedStateGetBlock = new CachedMethod(cls, m);
+            }
+        }
+        if (m != null) {
+            try {
+                return m.invoke(blockState);
+            } catch (Throwable ignored) {
+            }
+        }
+        return invokeNoArg(blockState, "getBlock", "method_26204");
+    }
+
+    private static String resolveRegistryKeyFast(Object registry, Object entry, String fallback) {
+        if (registry == null || entry == null) return fallback;
+        Class<?> cls = registry.getClass();
+        CachedMethod cached = cachedRegGetKey;
+        java.lang.reflect.Method m = (cached != null && cached.targetClass() == cls) ? cached.method() : null;
+        if (m == null) {
+            m = resolveOneArgMethod(cls, entry, "getKey", "method_10221");
+            if (m != null) {
+                cachedRegGetKey = new CachedMethod(cls, m);
+            }
+        }
+        if (m != null) {
+            try {
+                Object key = m.invoke(registry, entry);
+                return key != null ? key.toString() : fallback;
+            } catch (Throwable ignored) {
+            }
+        }
+        return resolveRegistryKey(registry, entry, fallback);
+    }
+
+    private static void setBlockFast(Object level, Object pos, Object state, Integer flags, boolean isServerLevel) {
+        if (level == null || pos == null || state == null) return;
+        Class<?> cls = level.getClass();
+        CachedMethod entry = isServerLevel ? cachedServerSetBlock : cachedClientSetBlock;
+        java.lang.reflect.Method m = (entry != null && entry.targetClass() == cls) ? entry.method() : null;
+        if (m == null) {
+            m = resolveSetBlockMethod(cls, pos, state);
+            if (m != null) {
+                CachedMethod next = new CachedMethod(cls, m);
+                if (isServerLevel) {
+                    cachedServerSetBlock = next;
+                } else {
+                    cachedClientSetBlock = next;
+                }
+            }
+        }
+        if (m != null) {
+            try {
+                m.invoke(level, pos, state, flags);
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        invokeThreeArgs(level, pos, state, flags, "setBlock", "method_8652");
+    }
+
+    private static void sampleAndSendFabricItemAndBlockOnMainThread(Object mc, SocketChannel ch) {
+        try {
             Object player = getFieldValue(mc, "player", "field_1724");
             Object level = getFieldValue(mc, "level", "field_1687");
             if (player == null || level == null) return;
 
-            Class<?> regClass = findLoadedClass("net.minecraft.core.registries.BuiltInRegistries", "net.minecraft.class_7923");
+            Class<?> regClass = getCachedRegClass();
             if (regClass == null) return;
-            Object itemReg = getStaticField(regClass, "ITEM", "field_41178");
-            Object blockReg = getStaticField(regClass, "BLOCK", "field_41175");
+            Object itemReg = getCachedItemReg(regClass);
+            Object blockReg = getCachedBlockReg(regClass);
 
             // 1. Main-hand, off-hand item & selected hotbar slot
             Object mainStack = invokeNoArg(player, "getMainHandItem", "method_6047");
@@ -1807,7 +2163,7 @@ public final class CombinerBusAgent {
             String itemKey = selectedSlot + "@" + mainId + "#" + mainCount + "|" + offId + "#" + offCount + "|" + hotbarStr;
             if (!itemKey.equals(lastItemSyncKey)) {
                 lastItemSyncKey = itemKey;
-                long seq = ++itemBlockSeq;
+                long seq = itemBlockSeq.incrementAndGet();
                 String msg = String.format(
                     "{\"type\":\"item_sync\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"slot\":%d,\"main_hand_item\":\"%s\",\"main_hand_count\":%d,\"off_hand_item\":\"%s\",\"off_hand_count\":%d,\"hotbar\":\"%s\",\"seq\":%d}\n",
                     escapeJson(activeSessionId), activeEpoch, selectedSlot, escapeJson(mainId), mainCount, escapeJson(offId), offCount, escapeJson(hotbarStr), seq
@@ -1831,7 +2187,7 @@ public final class CombinerBusAgent {
                     String blockKey = bx + "," + by + "," + bz + ":" + blockId + "[" + bprops + "]";
                     if (!blockKey.equals(lastBlockSyncKey)) {
                         lastBlockSyncKey = blockKey;
-                        long seq = ++itemBlockSeq;
+                        long seq = itemBlockSeq.incrementAndGet();
                         String msg = String.format(
                             "{\"type\":\"block_sync\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"bx\":%d,\"by\":%d,\"bz\":%d,\"block_id\":\"%s\",\"props\":\"%s\",\"seq\":%d}\n",
                             escapeJson(activeSessionId), activeEpoch, bx, by, bz, escapeJson(blockId), escapeJson(bprops), seq
@@ -1843,38 +2199,80 @@ public final class CombinerBusAgent {
                 // Scan nearby 5x4x5 volume and only emit block_sync when an already-seen coord changes
                 if (fabricBlockCache.size() > 4096) {
                     fabricBlockCache.clear();
+                    fabricBlockStateCache.clear();
                 }
+                WorldBlockReconcileHelper.tickFabricReconcile(
+                    ch, activeSessionId, activeEpoch, level, blockReg, blockPos, fabricBlockCache, itemBlockSeq::incrementAndGet
+                );
                 int px = toInt(invokeNoArg(blockPos, "getX", "method_10263"));
                 int py = toInt(invokeNoArg(blockPos, "getY", "method_10264"));
                 int pz = toInt(invokeNoArg(blockPos, "getZ", "method_10260"));
                 try {
-                    java.lang.reflect.Constructor<?> bpCtor = blockPos.getClass().getConstructor(int.class, int.class, int.class);
+                    java.lang.reflect.Constructor<?> bpCtor = getCachedBlockPosCtor(blockPos);
+                    if (bpCtor == null) return;
+                    StringBuilder batch = new StringBuilder();
                     int emitted = 0;
-                    for (int dx = -2; dx <= 2 && emitted < 6; dx++) {
-                        for (int dy = -1; dy <= 2 && emitted < 6; dy++) {
-                            for (int dz = -2; dz <= 2 && emitted < 6; dz++) {
+                    // Scan full player interaction reach (9x6x9, radius 4 XZ, dy -2..3)
+                    // Fast path: skip unchanged BlockState singleton references before calling
+                    // getBlock / registry lookup / TreeMap property serialization.
+                    for (int dx = -4; dx <= 4 && emitted < 32; dx++) {
+                        for (int dy = -2; dy <= 3 && emitted < 32; dy++) {
+                            for (int dz = -4; dz <= 4 && emitted < 32; dz++) {
                                 int cx = px + dx, cy = py + dy, cz = pz + dz;
                                 String ckey = cx + "," + cy + "," + cz;
                                 Object cpos = bpCtor.newInstance(cx, cy, cz);
-                                Object cstate = invokeOneArg(level, cpos, "getBlockState", "method_8320");
+                                Object cstate = getBlockStateFast(level, cpos);
                                 if (cstate == null) continue;
-                                Object cblock = invokeNoArg(cstate, "getBlock", "method_26204");
-                                String cid = resolveRegistryKey(blockReg, cblock, "minecraft:air");
+                                Object prevState = fabricBlockStateCache.get(ckey);
+                                if (prevState == cstate && fabricBlockCache.containsKey(ckey)) {
+                                    continue;
+                                }
+                                Object cblock = getBlockFast(cstate);
+                                String cid = resolveRegistryKeyFast(blockReg, cblock, "minecraft:air");
                                 if ("minecraft:void_air".equals(cid)) continue;
                                 String cprops = serializeBlockStateProps(cstate);
                                 String cfull = cprops.isEmpty() ? cid : (cid + "[" + cprops + "]");
+                                fabricBlockStateCache.put(ckey, cstate);
                                 String prev = fabricBlockCache.put(ckey, cfull);
                                 if (prev != null && !prev.equals(cfull) && !prev.startsWith("minecraft:void_air")) {
                                     emitted++;
-                                    long seq = ++itemBlockSeq;
-                                    String msg = String.format(
-                                        "{\"type\":\"block_sync\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"bx\":%d,\"by\":%d,\"bz\":%d,\"block_id\":\"%s\",\"props\":\"%s\",\"seq\":%d}\n",
-                                        escapeJson(activeSessionId), activeEpoch, cx, cy, cz, escapeJson(cid), escapeJson(cprops), seq
-                                    );
-                                    writeLine(ch, msg);
+                                    long seq = itemBlockSeq.incrementAndGet();
+                                    appendBlockSyncJson(batch, activeSessionId, activeEpoch, cx, cy, cz, cid, cprops, seq);
+
+                                    // Atomic paired sync for beds/doors: immediately include the partner half
+                                    // in the same tick using either the new state or the previous cached state.
+                                    int[] pairOffset = resolvePairedTwoBlockOffset(cfull);
+                                    if (pairOffset == null) {
+                                        pairOffset = resolvePairedTwoBlockOffset(prev);
+                                    }
+                                    if (pairOffset != null) {
+                                        int nx = cx + pairOffset[0];
+                                        int ny = cy + pairOffset[1];
+                                        int nz = cz + pairOffset[2];
+                                        String nkey = nx + "," + ny + "," + nz;
+                                        Object npos = bpCtor.newInstance(nx, ny, nz);
+                                        Object nstate = getBlockStateFast(level, npos);
+                                        if (nstate != null) {
+                                            Object nblock = getBlockFast(nstate);
+                                            String nid = resolveRegistryKeyFast(blockReg, nblock, "minecraft:air");
+                                            if (!"minecraft:void_air".equals(nid)) {
+                                                String nprops = serializeBlockStateProps(nstate);
+                                                String nfull = nprops.isEmpty() ? nid : (nid + "[" + nprops + "]");
+                                                fabricBlockStateCache.put(nkey, nstate);
+                                                String nprev = fabricBlockCache.put(nkey, nfull);
+                                                if (nprev == null || !nprev.equals(nfull)) {
+                                                    long nseq = itemBlockSeq.incrementAndGet();
+                                                    appendBlockSyncJson(batch, activeSessionId, activeEpoch, nx, ny, nz, nid, nprops, nseq);
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
+                    }
+                    if (batch.length() > 0) {
+                        writeLine(ch, batch.toString());
                     }
                 } catch (Throwable ignored) {
                 }
@@ -1896,17 +2294,18 @@ public final class CombinerBusAgent {
                     Object player = getFieldValue(mc, "player", "field_1724");
                     if (level == null || player == null) return;
 
-                    Class<?> regClass = findLoadedClass("net.minecraft.core.registries.BuiltInRegistries", "net.minecraft.class_7923");
-                    Class<?> rlClass = findLoadedClass("net.minecraft.resources.ResourceLocation", "net.minecraft.class_2960");
-                    if (regClass == null || rlClass == null) return;
+                    Class<?> regClass = getCachedRegClass();
+                    if (regClass == null) return;
 
-                    Object blockReg = getStaticField(regClass, "BLOCK", "field_41175");
+                    Object blockReg = getCachedBlockReg(regClass);
                     if (blockReg == null) return;
 
                     Object rl = null;
                     try {
-                        java.lang.reflect.Method tryParse = rlClass.getMethod("tryParse", String.class);
-                        rl = tryParse.invoke(null, blockId);
+                        java.lang.reflect.Method tryParse = getCachedRlTryParse();
+                        if (tryParse != null) {
+                            rl = tryParse.invoke(null, blockId);
+                        }
                     } catch (Throwable ignored) {
                     }
                     if (rl == null) {
@@ -1938,29 +2337,49 @@ public final class CombinerBusAgent {
 
                     Object samplePos = invokeNoArg(player, "blockPosition", "method_24515");
                     if (samplePos == null) return;
-                    Object targetPos = samplePos.getClass()
-                        .getConstructor(int.class, int.class, int.class)
-                        .newInstance(bx, by, bz);
+                    java.lang.reflect.Constructor<?> bpCtor = getCachedBlockPosCtor(samplePos);
+                    if (bpCtor == null) return;
+                    Object targetPos = bpCtor.newInstance(bx, by, bz);
 
                     // Skip setBlock if client already has the exact same block ID and properties
-                    Object currentState = invokeOneArg(level, targetPos, "getBlockState", "method_8320");
+                    Object currentState = getBlockStateFast(level, targetPos);
+                    String currentId = null;
+                    String curProps = null;
                     if (currentState != null) {
-                        Object currentBlock = invokeNoArg(currentState, "getBlock", "method_26204");
-                        String currentId = resolveRegistryKey(blockReg, currentBlock, "");
+                        Object currentBlock = getBlockFast(currentState);
+                        currentId = resolveRegistryKeyFast(blockReg, currentBlock, "");
                         if (blockId.equals(currentId)) {
-                            String curProps = serializeBlockStateProps(currentState);
+                            curProps = serializeBlockStateProps(currentState);
                             if ((props == null || props.isEmpty()) || props.equals(curProps)) {
                                 return;
                             }
                         }
                     }
 
-                    // Use flag 2 (UPDATE_CLIENTS only, no neighbor physics update) so two-block-tall
-                    // mirrored blocks (doors, beds, tall plants) don't self-break on NeoForge.
-                    invokeThreeArgs(level, targetPos, blockState, Integer.valueOf(2), "setBlock", "method_8652");
+                    // If removing a bed/door half, also compute its partner half from the existing NeoForge state.
+                    Object pairedClearPos = null;
+                    if (currentState != null && ("minecraft:air".equals(blockId) || "minecraft:cave_air".equals(blockId))) {
+                        String curBlkId = currentId != null ? currentId : "";
+                        String curBlkProps = curProps != null ? curProps : serializeBlockStateProps(currentState);
+                        String curFull = curBlkProps.isEmpty() ? curBlkId : (curBlkId + "[" + curBlkProps + "]");
+                        int[] pairOffset = resolvePairedTwoBlockOffset(curFull);
+                        if (pairOffset != null) {
+                            pairedClearPos = bpCtor.newInstance(bx + pairOffset[0], by + pairOffset[1], bz + pairOffset[2]);
+                        }
+                    }
+
+                    // Use flag 18 (UPDATE_CLIENTS | UPDATE_KNOWN_SHAPE = 2 | 16) so two-block-tall
+                    // mirrored blocks (doors, beds, tall plants) don't self-break via updateShape
+                    // when their partner half hasn't been applied yet on NeoForge.
+                    final Integer setBlockFlags = Integer.valueOf(18);
+                    setBlockFast(level, targetPos, blockState, setBlockFlags, false);
+                    if (pairedClearPos != null) {
+                        setBlockFast(level, pairedClearPos, blockState, setBlockFlags, false);
+                    }
 
                     // Update integrated server level on the Server thread (not client thread)
                     final Object finalBlockState = blockState;
+                    final Object finalPairedClearPos = pairedClearPos;
                     Object server = invokeNoArg(mc, "getSingleplayerServer", "method_1576");
                     if (server != null) {
                         Runnable serverTask = () -> {
@@ -1971,7 +2390,10 @@ public final class CombinerBusAgent {
                                     Object sp = list.get(0);
                                     Object serverLevel = sp != null ? invokeNoArg(sp, "serverLevel", "method_51469") : null;
                                     if (serverLevel != null) {
-                                        invokeThreeArgs(serverLevel, targetPos, finalBlockState, Integer.valueOf(2), "setBlock", "method_8652");
+                                        setBlockFast(serverLevel, targetPos, finalBlockState, setBlockFlags, true);
+                                        if (finalPairedClearPos != null) {
+                                            setBlockFast(serverLevel, finalPairedClearPos, finalBlockState, setBlockFlags, true);
+                                        }
                                     }
                                 }
                             } catch (Throwable t) {
@@ -1993,11 +2415,71 @@ public final class CombinerBusAgent {
         }
     }
 
-    private static String serializeBlockStateProps(Object blockState) {
+    private static void appendBlockSyncJson(
+        StringBuilder out,
+        String sessionId,
+        long epoch,
+        int x,
+        int y,
+        int z,
+        String blockId,
+        String props,
+        long seq
+    ) {
+        out.append("{\"type\":\"block_sync\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"")
+            .append(escapeJson(sessionId))
+            .append("\",\"authority_epoch\":").append(epoch)
+            .append(",\"bx\":").append(x)
+            .append(",\"by\":").append(y)
+            .append(",\"bz\":").append(z)
+            .append(",\"block_id\":\"").append(escapeJson(blockId))
+            .append("\",\"props\":\"").append(escapeJson(props))
+            .append("\",\"seq\":").append(seq)
+            .append("}\n");
+    }
+
+    /**
+     * Computes the relative {dx, dy, dz} offset to the paired half of a bed or door
+     * from a full block descriptor like "minecraft:orange_bed[facing=north,occupied=false,part=foot]".
+     */
+    static int[] resolvePairedTwoBlockOffset(String fullDesc) {
+        if (fullDesc == null || fullDesc.isEmpty()) return null;
+        int bracket = fullDesc.indexOf('[');
+        if (bracket <= 0) return null;
+        String id = fullDesc.substring(0, bracket);
+        String props = fullDesc.substring(bracket + 1, fullDesc.endsWith("]") ? fullDesc.length() - 1 : fullDesc.length());
+        if (id.endsWith("_door")) {
+            if (props.contains("half=lower")) return new int[]{0, 1, 0};
+            if (props.contains("half=upper")) return new int[]{0, -1, 0};
+            return null;
+        }
+        if (id.endsWith("_bed")) {
+            int sign = 0;
+            if (props.contains("part=foot")) sign = 1;
+            else if (props.contains("part=head")) sign = -1;
+            if (sign == 0) return null;
+            if (props.contains("facing=north")) return new int[]{0, 0, -sign};
+            if (props.contains("facing=south")) return new int[]{0, 0, sign};
+            if (props.contains("facing=west")) return new int[]{-sign, 0, 0};
+            if (props.contains("facing=east")) return new int[]{sign, 0, 0};
+        }
+        return null;
+    }
+
+    private static final java.util.Map<Object, String> blockStatePropsCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    static String serializeBlockStateProps(Object blockState) {
         if (blockState == null) return "";
+        String cached = blockStatePropsCache.get(blockState);
+        if (cached != null) return cached;
         try {
             Object valuesObj = invokeNoArg(blockState, "getValues", "method_11656");
-            if (!(valuesObj instanceof java.util.Map<?, ?> map) || map.isEmpty()) return "";
+            if (!(valuesObj instanceof java.util.Map<?, ?> map) || map.isEmpty()) {
+                if (blockStatePropsCache.size() < 8192) {
+                    blockStatePropsCache.put(blockState, "");
+                }
+                return "";
+            }
             java.util.TreeMap<String, String> sorted = new java.util.TreeMap<>();
             for (java.util.Map.Entry<?, ?> e : map.entrySet()) {
                 Object prop = e.getKey();
@@ -2015,7 +2497,12 @@ public final class CombinerBusAgent {
                 if (sb.length() > 0) sb.append(',');
                 sb.append(e.getKey()).append('=').append(e.getValue());
             }
-            return sb.toString();
+            String result = sb.toString();
+            if (blockStatePropsCache.size() >= 8192) {
+                blockStatePropsCache.clear();
+            }
+            blockStatePropsCache.put(blockState, result);
+            return result;
         } catch (Throwable ignored) {
             return "";
         }
@@ -2085,7 +2572,7 @@ public final class CombinerBusAgent {
         return toInt(invokeNoArg(stack, "getCount", "method_7947"));
     }
 
-    private static String resolveRegistryKey(Object registry, Object entry, String fallback) {
+    static String resolveRegistryKey(Object registry, Object entry, String fallback) {
         if (registry == null || entry == null) return fallback;
         Object key = invokeOneArg(registry, entry, "getKey", "method_10221");
         return key != null ? key.toString() : fallback;
@@ -2297,6 +2784,7 @@ public final class CombinerBusAgent {
     }
 
     private static void sampleAndSendFabricCreateMechanical(SocketChannel ch) {
+        if (ch == null) return;
         try {
             Class<?> kbeClass = findLoadedClass(
                 "com.simibubi.create.content.kinetics.base.KineticBlockEntity",
@@ -2322,46 +2810,67 @@ public final class CombinerBusAgent {
                 writeLine(ch, probe);
             }
 
+            if (!fabricMechSampling.compareAndSet(false, true)) {
+                return;
+            }
             Class<?> mcClass = findLoadedClass("net.minecraft.client.Minecraft", "net.minecraft.class_310");
-            if (mcClass == null) return;
+            if (mcClass == null) {
+                fabricMechSampling.set(false);
+                return;
+            }
             Object mc = invokeStaticNoArg(mcClass, "getInstance", "method_1551");
-            if (mc == null) return;
-            Object player = getFieldValue(mc, "player", "field_1724");
-            Object level = getFieldValue(mc, "level", "field_1687");
-            if (player == null || level == null) return;
+            if (mc == null) {
+                fabricMechSampling.set(false);
+                return;
+            }
+            Runnable task = () -> {
+                try {
+                    Object player = getFieldValue(mc, "player", "field_1724");
+                    Object level = getFieldValue(mc, "level", "field_1687");
+                    if (player == null || level == null) return;
 
-            Object origin = invokeNoArg(player, "blockPosition", "method_24515");
-            if (origin == null) return;
-            int px = toInt(invokeNoArg(origin, "getX", "method_10263"));
-            int py = toInt(invokeNoArg(origin, "getY", "method_10264"));
-            int pz = toInt(invokeNoArg(origin, "getZ", "method_10260"));
-            Class<?> bpClass = origin.getClass();
-            java.lang.reflect.Constructor<?> bpCtor = bpClass.getConstructor(int.class, int.class, int.class);
+                    Object origin = invokeNoArg(player, "blockPosition", "method_24515");
+                    if (origin == null) return;
+                    int px = toInt(invokeNoArg(origin, "getX", "method_10263"));
+                    int py = toInt(invokeNoArg(origin, "getY", "method_10264"));
+                    int pz = toInt(invokeNoArg(origin, "getZ", "method_10260"));
+                    Class<?> bpClass = origin.getClass();
+                    java.lang.reflect.Constructor<?> bpCtor = bpClass.getConstructor(int.class, int.class, int.class);
 
-            int found = 0;
-            for (int dx = -6; dx <= 6 && found < 8; dx++) {
-                for (int dy = -3; dy <= 3 && found < 8; dy++) {
-                    for (int dz = -6; dz <= 6 && found < 8; dz++) {
-                        Object pos = bpCtor.newInstance(px + dx, py + dy, pz + dz);
-                        Object be = invokeOneArg(level, pos, "getBlockEntity", "method_8321");
-                        if (be != null && kbeClass.isInstance(be)) {
-                            found++;
-                            float rpm = toFloat(invokeNoArg(be, "getSpeed", "getSpeed"));
-                            float stress = toFloat(invokeNoArg(be, "calculateStressApplied", "calculateStressApplied"));
-                            float capacity = toFloat(invokeNoArg(be, "calculateAddedStressCapacity", "calculateAddedStressCapacity"));
-                            boolean overstressed = Boolean.TRUE.equals(invokeNoArg(be, "isOverStressed", "isOverStressed"));
-                            String sid = "create@" + (px + dx) + "," + (py + dy) + "," + (pz + dz);
-                            long seq = ++mechanicalSeq;
-                            String msg = String.format(java.util.Locale.ROOT,
-                                "{\"type\":\"mechanical_state\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"structure_id\":\"%s\",\"rpm\":%.2f,\"stress_su\":%.2f,\"capacity_su\":%.2f,\"overstressed\":%s,\"seq\":%d}\n",
-                                escapeJson(activeSessionId), activeEpoch, escapeJson(sid), rpm, stress, capacity, overstressed, seq
-                            );
-                            writeLine(ch, msg);
+                    int found = 0;
+                    for (int dx = -6; dx <= 6 && found < 8; dx++) {
+                        for (int dy = -3; dy <= 3 && found < 8; dy++) {
+                            for (int dz = -6; dz <= 6 && found < 8; dz++) {
+                                Object pos = bpCtor.newInstance(px + dx, py + dy, pz + dz);
+                                Object be = invokeOneArg(level, pos, "getBlockEntity", "method_8321");
+                                if (be != null && kbeClass.isInstance(be)) {
+                                    found++;
+                                    float rpm = toFloat(invokeNoArg(be, "getSpeed", "getSpeed"));
+                                    float stress = toFloat(invokeNoArg(be, "calculateStressApplied", "calculateStressApplied"));
+                                    float capacity = toFloat(invokeNoArg(be, "calculateAddedStressCapacity", "calculateAddedStressCapacity"));
+                                    boolean overstressed = Boolean.TRUE.equals(invokeNoArg(be, "isOverStressed", "isOverStressed"));
+                                    String sid = "create@" + (px + dx) + "," + (py + dy) + "," + (pz + dz);
+                                    long seq = mechanicalSeq.incrementAndGet();
+                                    String msg = String.format(java.util.Locale.ROOT,
+                                        "{\"type\":\"mechanical_state\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"structure_id\":\"%s\",\"rpm\":%.2f,\"stress_su\":%.2f,\"capacity_su\":%.2f,\"overstressed\":%s,\"seq\":%d}\n",
+                                        escapeJson(activeSessionId), activeEpoch, escapeJson(sid), rpm, stress, capacity, overstressed, seq
+                                    );
+                                    writeLine(ch, msg);
+                                }
+                            }
                         }
                     }
+                } catch (Throwable ignored) {
+                } finally {
+                    fabricMechSampling.set(false);
                 }
+            };
+            Object dispatched = invokeOneArg(mc, task, "execute", "method_40000");
+            if (dispatched == null) {
+                fabricMechSampling.set(false);
             }
         } catch (Throwable ignored) {
+            fabricMechSampling.set(false);
         }
     }
 }

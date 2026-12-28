@@ -29,6 +29,9 @@ public final class CombatDropSyncBridge {
     public static final long MIN_ATTACK_COOLDOWN_MS = 250L;
     public static final double PICKUP_INTENT_RADIUS = 1.75;
     public static final long PICKUP_INTENT_COOLDOWN_MS = 400L;
+    public static final int MAX_REMOVED_DROP_IDS = 2048;
+    public static final int MAX_PICKUP_INTENT_TIMESTAMPS = 2048;
+    public static final int MAX_ATTACK_TIMESTAMPS = 2048;
 
     public static final String MC_ITEM_ENTITY_CLASS = "net.minecraft.world.entity.item.ItemEntity";
     public static final String MC_ITEM_ENTITY_INTERMEDIARY = "net.minecraft.class_1542";
@@ -40,8 +43,9 @@ public final class CombatDropSyncBridge {
     private static final AtomicInteger nextMirrorEntityId = new AtomicInteger(-2_000_001);
     private static final AtomicBoolean fabricSampleInFlight = new AtomicBoolean(false);
 
+    private static final Object dropStateLock = new Object();
     private static final Set<String> activeDropIds = ConcurrentHashMap.newKeySet();
-    private static final Set<String> removedDropIds = ConcurrentHashMap.newKeySet();
+    private static final java.util.LinkedHashSet<String> removedDropIds = new java.util.LinkedHashSet<>();
     private static final ConcurrentHashMap<String, Integer> mirrorEntityIds = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, String> cachedDropItemIds = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> cachedDropCounts = new ConcurrentHashMap<>();
@@ -54,102 +58,160 @@ public final class CombatDropSyncBridge {
     }
 
     public static int allocateMirrorEntityId(String dropId) {
-        return mirrorEntityIds.computeIfAbsent(dropId, ignored -> nextMirrorEntityId.getAndDecrement());
+        synchronized (dropStateLock) {
+            return mirrorEntityIds.computeIfAbsent(dropId, ignored -> nextMirrorEntityId.getAndDecrement());
+        }
     }
 
     public static void reset() {
-        currentEpoch.set(0L);
-        lastAppliedDropSeq.set(0L);
-        fabricSampleInFlight.set(false);
-        for (Integer mirrorId : mirrorEntityIds.values()) {
-            scheduleNeoForgeMirrorRemove(mirrorId);
+        java.util.List<Integer> toRemove;
+        synchronized (dropStateLock) {
+            currentEpoch.set(0L);
+            lastAppliedDropSeq.set(0L);
+            fabricSampleInFlight.set(false);
+            toRemove = new java.util.ArrayList<>(mirrorEntityIds.values());
+            activeDropIds.clear();
+            removedDropIds.clear();
+            mirrorEntityIds.clear();
+            cachedDropItemIds.clear();
+            cachedDropCounts.clear();
+            cachedDropSignatures.clear();
+            lastPickupIntentMs.clear();
+            lastAttackMsByAttacker.clear();
         }
-        activeDropIds.clear();
-        removedDropIds.clear();
-        mirrorEntityIds.clear();
-        cachedDropItemIds.clear();
-        cachedDropCounts.clear();
-        cachedDropSignatures.clear();
-        lastPickupIntentMs.clear();
-        lastAttackMsByAttacker.clear();
+        for (Integer mirrorId : toRemove) {
+            if (mirrorId != null) {
+                scheduleNeoForgeMirrorRemove(mirrorId);
+            }
+        }
+    }
+
+    private static void addRemovedDropIdLocked(String dropId) {
+        if (dropId == null || dropId.isBlank()) {
+            return;
+        }
+        removedDropIds.remove(dropId);
+        removedDropIds.add(dropId);
+        while (removedDropIds.size() > MAX_REMOVED_DROP_IDS) {
+            java.util.Iterator<String> it = removedDropIds.iterator();
+            if (!it.hasNext()) break;
+            it.next();
+            it.remove();
+        }
+    }
+
+    private static void putBoundedTimestamp(ConcurrentHashMap<String, Long> map, String key, long nowMs, long staleAfterMs, int maxEntries) {
+        if (map.size() >= maxEntries) {
+            long cutoff = nowMs - staleAfterMs;
+            map.entrySet().removeIf(entry -> entry.getValue() < cutoff);
+            if (map.size() >= maxEntries) {
+                java.util.Iterator<String> it = map.keySet().iterator();
+                int toRemove = map.size() - maxEntries + 1;
+                while (it.hasNext() && toRemove > 0) {
+                    it.next();
+                    it.remove();
+                    toRemove--;
+                }
+            }
+        }
+        map.put(key, nowMs);
     }
 
     public static boolean recordDropSpawn(String dropId, long epoch, long seq) {
         if (dropId == null || dropId.isBlank() || seq <= 0L) {
             return false;
         }
-        if (removedDropIds.contains(dropId)) {
-            return false;
+        synchronized (dropStateLock) {
+            if (removedDropIds.contains(dropId)) {
+                return false;
+            }
+            if (!advanceEpochAndSeq(epoch, seq)) {
+                return false;
+            }
+            activeDropIds.add(dropId);
+            return true;
         }
-        if (!advanceEpochAndSeq(epoch, seq)) {
-            return false;
-        }
-        activeDropIds.add(dropId);
-        return true;
     }
 
     public static boolean recordDropUpdate(String dropId, long epoch, long seq) {
         if (dropId == null || dropId.isBlank() || seq <= 0L) {
             return false;
         }
-        if (removedDropIds.contains(dropId)) {
-            return false;
+        synchronized (dropStateLock) {
+            if (removedDropIds.contains(dropId)) {
+                return false;
+            }
+            if (!advanceEpochAndSeq(epoch, seq)) {
+                return false;
+            }
+            activeDropIds.add(dropId);
+            return true;
         }
-        if (!advanceEpochAndSeq(epoch, seq)) {
-            return false;
-        }
-        activeDropIds.add(dropId);
-        return true;
     }
 
     public static boolean recordDropDespawn(String dropId, long epoch, long seq) {
         if (dropId == null || dropId.isBlank() || seq <= 0L) {
             return false;
         }
-        if (!advanceEpochAndSeq(epoch, seq)) {
-            return false;
+        Integer removedMirrorId;
+        synchronized (dropStateLock) {
+            if (!advanceEpochAndSeq(epoch, seq)) {
+                return false;
+            }
+            activeDropIds.remove(dropId);
+            removedMirrorId = mirrorEntityIds.remove(dropId);
+            addRemovedDropIdLocked(dropId);
         }
-        activeDropIds.remove(dropId);
-        Integer removedMirrorId = mirrorEntityIds.remove(dropId);
         if (removedMirrorId != null) {
             scheduleNeoForgeMirrorRemove(removedMirrorId);
         }
-        removedDropIds.add(dropId);
         return true;
     }
 
     public static void handleDropPickupAck(String dropId, boolean accepted) {
         if (accepted && dropId != null && !dropId.isBlank()) {
-            activeDropIds.remove(dropId);
-            Integer removedMirrorId = mirrorEntityIds.remove(dropId);
+            Integer removedMirrorId;
+            synchronized (dropStateLock) {
+                activeDropIds.remove(dropId);
+                removedMirrorId = mirrorEntityIds.remove(dropId);
+                addRemovedDropIdLocked(dropId);
+            }
             if (removedMirrorId != null) {
                 scheduleNeoForgeMirrorRemove(removedMirrorId);
             }
-            removedDropIds.add(dropId);
         }
     }
 
     public static boolean canSendPickupIntent(String dropId, long nowMs) {
-        if (dropId == null || dropId.isBlank() || !activeDropIds.contains(dropId) || removedDropIds.contains(dropId)) {
+        if (dropId == null || dropId.isBlank()) {
             return false;
         }
-        Long prev = lastPickupIntentMs.get(dropId);
-        if (prev != null && (nowMs - prev) < PICKUP_INTENT_COOLDOWN_MS) {
-            return false;
+        synchronized (dropStateLock) {
+            if (!activeDropIds.contains(dropId) || removedDropIds.contains(dropId)) {
+                return false;
+            }
+            Long prev = lastPickupIntentMs.get(dropId);
+            if (prev != null && (nowMs - prev) < PICKUP_INTENT_COOLDOWN_MS) {
+                return false;
+            }
+            putBoundedTimestamp(lastPickupIntentMs, dropId, nowMs, PICKUP_INTENT_COOLDOWN_MS * 4L, MAX_PICKUP_INTENT_TIMESTAMPS);
+            return true;
         }
-        lastPickupIntentMs.put(dropId, nowMs);
-        return true;
     }
 
     public static boolean isDropActive(String dropId) {
-        return dropId != null && activeDropIds.contains(dropId);
+        synchronized (dropStateLock) {
+            return dropId != null && activeDropIds.contains(dropId);
+        }
     }
 
     public static boolean isDropTombstoned(String dropId) {
-        return dropId != null && removedDropIds.contains(dropId);
+        synchronized (dropStateLock) {
+            return dropId != null && removedDropIds.contains(dropId);
+        }
     }
 
-    private static synchronized boolean advanceEpochAndSeq(long epoch, long seq) {
+    private static boolean advanceEpochAndSeq(long epoch, long seq) {
         long curEpoch = currentEpoch.get();
         if (epoch < curEpoch) {
             return false;
@@ -239,10 +301,15 @@ public final class CombatDropSyncBridge {
                             }
                         }
                         String signature = String.format(Locale.ROOT, "%.2f,%.2f,%.2f,%d,%s", x, y, z, count, itemId);
-                        String prevSig = cachedDropSignatures.put(dropId, signature);
-                        boolean isNew = activeDropIds.add(dropId);
-                        cachedDropItemIds.put(dropId, itemId);
-                        cachedDropCounts.put(dropId, count);
+                        String prevSig;
+                        boolean isNew;
+                        synchronized (dropStateLock) {
+                            prevSig = cachedDropSignatures.put(dropId, signature);
+                            isNew = activeDropIds.add(dropId);
+                            removedDropIds.remove(dropId);
+                            cachedDropItemIds.put(dropId, itemId);
+                            cachedDropCounts.put(dropId, count);
+                        }
                         if (!isNew && signature.equals(prevSig)) {
                             continue;
                         }
@@ -262,13 +329,19 @@ public final class CombatDropSyncBridge {
                         }
                     }
 
-                    for (String existing : activeDropIds.toArray(new String[0])) {
+                    String[] existingIds;
+                    synchronized (dropStateLock) {
+                        existingIds = activeDropIds.toArray(new String[0]);
+                    }
+                    for (String existing : existingIds) {
                         if (!seen.contains(existing)) {
-                            activeDropIds.remove(existing);
-                            cachedDropItemIds.remove(existing);
-                            cachedDropCounts.remove(existing);
-                            cachedDropSignatures.remove(existing);
-                            removedDropIds.add(existing);
+                            synchronized (dropStateLock) {
+                                activeDropIds.remove(existing);
+                                cachedDropItemIds.remove(existing);
+                                cachedDropCounts.remove(existing);
+                                cachedDropSignatures.remove(existing);
+                                addRemovedDropIdLocked(existing);
+                            }
                             long seq = nextDropSeq();
                             try {
                                 CombinerBusAgent.writeLine(ch, buildDropDespawnJson(sessionId, existing, epoch, seq));
@@ -304,16 +377,13 @@ public final class CombatDropSyncBridge {
         if (claimant.isEmpty()) {
             claimant = "neoforge";
         }
-        boolean accepted = !dropId.isEmpty() && activeDropIds.contains(dropId) && !removedDropIds.contains(dropId);
-        String itemId = accepted ? cachedDropItemIds.getOrDefault(dropId, "") : "";
-        int count = accepted ? cachedDropCounts.getOrDefault(dropId, 0) : 0;
-        if (accepted) {
-            activeDropIds.remove(dropId);
-            cachedDropItemIds.remove(dropId);
-            cachedDropCounts.remove(dropId);
-            removedDropIds.add(dropId);
-            scheduleFabricDropDiscard(dropId);
-        }
+        // Fabric is the sole pickup authority; NeoForge's mirrored player stands at the
+        // exact same coordinates as Fabric's player, so proximity-based drop_pickup_intent
+        // from NeoForge would immediately discard newly dropped items on BOTH sides.
+        // Refuse mirror-side pickup claims here and let Fabric's real pickup drive drop_despawn.
+        boolean accepted = false;
+        String itemId = "";
+        int count = 0;
         String ack = buildDropPickupAckJson(
             sessionId,
             dropId,
@@ -322,7 +392,7 @@ public final class CombatDropSyncBridge {
             claimant,
             epoch,
             accepted,
-            accepted ? "ok" : "drop_not_available"
+            "fabric_authority_only"
         );
         try {
             CombinerBusAgent.writeLine(ch, ack);
@@ -480,6 +550,7 @@ public final class CombatDropSyncBridge {
             if (mc == null) return;
             Runnable task = () -> {
                 try {
+                    if (!isDropActive(dropId)) return;
                     Object level = CombinerBusAgent.getFieldValue(mc, "level", "field_1687");
                     Object player = CombinerBusAgent.getFieldValue(mc, "player", "field_1724");
                     if (player == null) return;
@@ -530,14 +601,11 @@ public final class CombatDropSyncBridge {
                             }
                         }
                     }
-                    double px = CombinerBusAgent.toDouble(CombinerBusAgent.invokeNoArg(player, "getX", "method_23317"));
-                    double py = CombinerBusAgent.toDouble(CombinerBusAgent.invokeNoArg(player, "getY", "method_23318"));
-                    double pz = CombinerBusAgent.toDouble(CombinerBusAgent.invokeNoArg(player, "getZ", "method_23321"));
-                    double dx = x - px, dy = y - py, dz = z - pz;
-                    if (dx * dx + dy * dy + dz * dz < PICKUP_INTENT_RADIUS * PICKUP_INTENT_RADIUS
-                        && canSendPickupIntent(dropId, System.currentTimeMillis())) {
-                        CombinerBusAgent.writeLine(ch, buildDropPickupIntentJson(sessionId, dropId, epoch));
-                    }
+                    // Do NOT auto-send drop_pickup_intent from NeoForge mirror proximity:
+                    // the mirrored player stands at Fabric's exact coordinates, and Rust
+                    // optimistically tombstones the drop on pickup intent, which freezes
+                    // subsequent drop_update packets (leaving the mirrored item floating mid-air).
+                    // Fabric is the sole pickup authority and drives drop_despawn on real pickup.
                 } catch (Throwable ignored) {
                 }
             };
@@ -568,12 +636,14 @@ public final class CombatDropSyncBridge {
         if (attackerId == null || attackerId.isBlank()) {
             return "invalid_attacker";
         }
-        Long prev = lastAttackMsByAttacker.get(attackerId);
-        if (prev != null && (timestampMs - prev) < MIN_ATTACK_COOLDOWN_MS) {
-            return "cooldown_active";
+        synchronized (dropStateLock) {
+            Long prev = lastAttackMsByAttacker.get(attackerId);
+            if (prev != null && (timestampMs - prev) < MIN_ATTACK_COOLDOWN_MS) {
+                return "cooldown_active";
+            }
+            putBoundedTimestamp(lastAttackMsByAttacker, attackerId, timestampMs, MIN_ATTACK_COOLDOWN_MS * 4L, MAX_ATTACK_TIMESTAMPS);
+            return "ok";
         }
-        lastAttackMsByAttacker.put(attackerId, timestampMs);
-        return "ok";
     }
 
     public static String buildDropSpawnJson(
@@ -736,6 +806,19 @@ public final class CombatDropSyncBridge {
         if (isDropTombstoned("d1")) {
             throw new AssertionError("reset must clear tombstones");
         }
+        // Verify FIFO tombstone eviction when exceeding MAX_REMOVED_DROP_IDS
+        long s = 1L;
+        for (int i = 0; i <= MAX_REMOVED_DROP_IDS; i++) {
+            String id = "evict-" + i;
+            recordDropDespawn(id, 1L, s++);
+        }
+        if (isDropTombstoned("evict-0")) {
+            throw new AssertionError("oldest tombstone evict-0 must be evicted when exceeding MAX_REMOVED_DROP_IDS");
+        }
+        if (!isDropTombstoned("evict-" + MAX_REMOVED_DROP_IDS)) {
+            throw new AssertionError("newest tombstone must remain after eviction");
+        }
+        reset();
         System.out.println("CombatDropSyncBridge self-test PASS");
     }
 }

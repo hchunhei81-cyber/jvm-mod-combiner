@@ -8,6 +8,7 @@ mod display_topology;
 mod fusion_resilience;
 mod log_hub;
 mod mechanical_gui_mirror;
+mod mechanical_panel;
 mod mod_detect;
 mod overlay_ipc;
 mod placement_apply;
@@ -6334,7 +6335,31 @@ fn main() {
                                     }
                                 }
 
-                                let hud_text = data_bus::live_hud_summary();
+                                let hud_summary = data_bus::live_hud_summary();
+                                let panel_state =
+                                    mechanical_panel::MechanicalPanelState::default_expanded();
+                                let mech_vm =
+                                    if let Some(rs) = data_bus::mechanical_mirror_render_state() {
+                                        mechanical_panel::build_panel_from_render_state(
+                                            &rs,
+                                            None,
+                                            &panel_state,
+                                        )
+                                    } else {
+                                        let mech_mirror =
+                                            mechanical_gui_mirror::MechanicalGuiMirrorState::new();
+                                        mechanical_panel::build_panel_view_model(
+                                            &mech_mirror,
+                                            &panel_state,
+                                        )
+                                    };
+                                let mech_payload = mechanical_panel::format_overlay_payload(&mech_vm);
+                                let mech_text = mech_payload["text"].as_str().unwrap_or("");
+                                let hud_text = if mech_text.is_empty() {
+                                    hud_summary
+                                } else {
+                                    format!("{hud_summary}\n{mech_text}")
+                                };
                                 if overlay_hud.should_push_hud_text(&hud_text) {
                                     match overlay_supervisor.set_text("fusion-hud", &hud_text) {
                                         Ok(_) => overlay_hud.record_hud_text_pushed(hud_text),

@@ -1259,16 +1259,25 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                 Err("bus_lock_busy")
             };
             if let Err(reason) = result {
-                let reject = serde_json::json!({
+                let mut reject_obj = serde_json::json!({
                     "type": "drop_pickup_ack",
+                    "loader": "fabric",
                     "drop_id": drop_id,
+                    "item_id": "",
+                    "count": 0,
                     "claimant": claimant,
                     "authority_epoch": epoch,
                     "accepted": false,
                     "reason": reason
-                })
-                .to_string();
-                let _ = tx.try_send(WriterCommand::Message(reject));
+                });
+                if let Some(sid) = message
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    reject_obj["session_id"] = serde_json::Value::String(sid.to_string());
+                }
+                let _ = tx.try_send(WriterCommand::Message(reject_obj.to_string()));
                 continue;
             }
             if to.is_empty() && !broadcast {
@@ -1279,8 +1288,12 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             let drop_id = message.get("drop_id").and_then(|v| v.as_str()).unwrap_or("");
             let item_id = message.get("item_id").and_then(|v| v.as_str()).unwrap_or("");
             if let Ok(mut st) = state.lock() {
-                if accepted && !drop_id.is_empty() {
-                    st.registry_compat.drop_sync.confirm_pickup_tombstone(drop_id);
+                if !drop_id.is_empty() {
+                    if accepted {
+                        st.registry_compat.drop_sync.confirm_pickup_tombstone(drop_id);
+                    } else {
+                        st.registry_compat.drop_sync.rollback_pickup_claim(drop_id);
+                    }
                 }
                 if !item_id.is_empty() {
                     let (mapped_item_id, degraded) = st.registry_compat.map_item_for_neoforge(item_id);
@@ -1679,7 +1692,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
         // 这样 revoke() 返回成功后，不可能再有旧授权消息被投递。
         // try_send 是非阻塞操作，不会等待接收队列腾出空间。
         let (authorized, target_count, delivered) = {
-            let state = match state.lock() {
+            let mut state = match state.lock() {
                 Ok(state) => state,
                 Err(_) => break,
             };
@@ -1691,6 +1704,11 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             });
 
             if !authorized {
+                if kind == "drop_pickup_intent" && role == "neoforge" {
+                    if let Some(drop_id) = message.get("drop_id").and_then(|v| v.as_str()) {
+                        state.registry_compat.drop_sync.rollback_pickup_claim(drop_id);
+                    }
+                }
                 (false, 0usize, false)
             } else {
                 let mut target_count = 0usize;
@@ -1732,6 +1750,15 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                             .sender
                             .try_send(WriterCommand::Message(payload.clone()))
                             .is_ok();
+                    }
+                }
+
+                if (target_count == 0 || !delivered)
+                    && kind == "drop_pickup_intent"
+                    && role == "neoforge"
+                {
+                    if let Some(drop_id) = message.get("drop_id").and_then(|v| v.as_str()) {
+                        state.registry_compat.drop_sync.rollback_pickup_claim(drop_id);
                     }
                 }
 
@@ -2783,8 +2810,16 @@ mod combat_drop_bus_tests {
             })
         );
 
-        // Valid pickup succeeds once
+        // Valid pickup succeeds once (pending authority confirmation)
         assert!(compat.drop_sync.claim_pickup("drop-1", "neoforge", 1).is_ok());
+        assert_eq!(
+            compat.drop_sync.claim_pickup("drop-1", "fabric", 1),
+            Err(SyncRejectReason::DropAlreadyClaimed {
+                claimed_by: "neoforge".to_string()
+            })
+        );
+        // After Fabric confirms pickup, drop is tombstoned
+        compat.drop_sync.confirm_pickup_tombstone("drop-1");
         assert_eq!(
             compat.drop_sync.claim_pickup("drop-1", "fabric", 1),
             Err(SyncRejectReason::DropNotFound)

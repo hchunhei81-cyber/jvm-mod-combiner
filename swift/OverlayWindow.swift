@@ -96,9 +96,13 @@ final class OverlayNativeCanvasView: NSView {
         if let cached = cachedLabel, cached.text == labelText {
             return (cached.attr, cached.size)
         }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 2.0
+        paragraph.lineBreakMode = .byTruncatingTail
         let attrs: [NSAttributedString.Key: Any] = [
             .font: Self.labelFont,
             .foregroundColor: NSColor.white,
+            .paragraphStyle: paragraph,
         ]
         let attr = NSAttributedString(string: labelText, attributes: attrs)
         let size = attr.size()
@@ -121,17 +125,27 @@ final class OverlayNativeCanvasView: NSView {
         border.lineWidth = 2.0
         border.stroke()
 
-        guard !labelText.isEmpty else { return }
+        guard !labelText.isEmpty, bounds.width > 24, bounds.height > 20 else { return }
         let (label, size) = resolveCachedLabel()
+        let maxPillWidth = bounds.width - 20
+        let maxPillHeight = bounds.height - 16
+        let pillWidth = min(ceil(size.width) + 14, maxPillWidth)
+        let pillHeight = min(ceil(size.height) + 8, maxPillHeight)
         let pillRect = NSRect(
             x: 10,
-            y: max(8, bounds.height - size.height - 16),
-            width: size.width + 14,
-            height: size.height + 6
+            y: max(8, bounds.height - pillHeight - 10),
+            width: pillWidth,
+            height: pillHeight
         )
         NSColor(calibratedWhite: 0.05, alpha: 0.72).setFill()
         NSBezierPath(roundedRect: pillRect, xRadius: 5, yRadius: 5).fill()
-        label.draw(at: NSPoint(x: pillRect.minX + 7, y: pillRect.minY + 3))
+        let textRect = NSRect(
+            x: pillRect.minX + 7,
+            y: pillRect.minY + 4,
+            width: max(0, pillRect.width - 14),
+            height: max(0, pillRect.height - 8)
+        )
+        label.draw(with: textRect, options: [.usesLineFragmentOrigin, .usesFontLeading])
     }
 }
 
@@ -210,7 +224,7 @@ final class OverlayNativeWindowHost {
     }
 
     func setText(_ text: String) {
-        let clamped = String(text.prefix(160))
+        let clamped = String(text.prefix(512))
         if canvas.labelText != clamped {
             canvas.labelText = clamped
             canvas.needsDisplay = true

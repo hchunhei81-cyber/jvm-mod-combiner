@@ -14,7 +14,10 @@
 //! `attack_authority_unavailable` / `attack_result_authority_violation` gates.
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// Maximum number of removed drop tombstones retained in memory per epoch.
+pub const MAX_REMOVED_DROP_IDS: usize = 2048;
 
 /// High-risk cross-process attack execution gate (must remain `false`).
 pub const REAL_CROSS_PROCESS_ATTACK_EXEC_ENABLED: bool = false;
@@ -94,6 +97,8 @@ pub struct DropSyncState {
     pub drops: HashMap<String, DropEntity>,
     /// Tombstones for despawned or claimed drops so late packets cannot resurrect them.
     pub removed_drop_ids: HashSet<String>,
+    /// FIFO insertion order for bounded tombstone eviction.
+    removed_drop_order: VecDeque<String>,
 }
 
 impl DropSyncState {
@@ -122,6 +127,7 @@ impl DropSyncState {
             self.has_seq = false;
             self.drops.clear();
             self.removed_drop_ids.clear();
+            self.removed_drop_order.clear();
         } else if self.has_seq {
             if seq == self.last_seq {
                 return Err(SyncRejectReason::DuplicateSeq { seq });
@@ -138,8 +144,21 @@ impl DropSyncState {
         Ok(())
     }
 
+    fn insert_tombstone(&mut self, drop_id: &str) {
+        if self.removed_drop_ids.insert(drop_id.to_string()) {
+            self.removed_drop_order.push_back(drop_id.to_string());
+            while self.removed_drop_ids.len() > MAX_REMOVED_DROP_IDS {
+                if let Some(oldest) = self.removed_drop_order.pop_front() {
+                    self.removed_drop_ids.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Spawns or updates a drop entity snapshot.
-    pub fn upsert_drop(&mut self, drop: DropEntity) -> Result<(), SyncRejectReason> {
+    pub fn upsert_drop(&mut self, mut drop: DropEntity) -> Result<(), SyncRejectReason> {
         if drop.drop_id.trim().is_empty() || drop.item_id.trim().is_empty() {
             return Err(SyncRejectReason::InvalidPayload("empty drop_id or item_id"));
         }
@@ -152,9 +171,7 @@ impl DropSyncState {
         self.validate_epoch_and_seq(drop.authority_epoch, drop.seq)?;
         if let Some(existing) = self.drops.get(&drop.drop_id) {
             if let Some(owner) = &existing.claimed_by {
-                return Err(SyncRejectReason::DropAlreadyClaimed {
-                    claimed_by: owner.clone(),
-                });
+                drop.claimed_by = Some(owner.clone());
             }
         }
         self.drops.insert(drop.drop_id.clone(), drop);
@@ -235,15 +252,20 @@ impl DropSyncState {
             claimant: claimant.to_string(),
             authority_epoch: self.authority_epoch,
         };
-        self.drops.remove(drop_id);
-        self.removed_drop_ids.insert(drop_id.to_string());
         Ok(ack)
+    }
+
+    /// Rolls back a pending pickup claim when Fabric responds with `accepted: false`.
+    pub fn rollback_pickup_claim(&mut self, drop_id: &str) {
+        if let Some(drop) = self.drops.get_mut(drop_id) {
+            drop.claimed_by = None;
+        }
     }
 
     /// Ensures a drop confirmed as picked up by Fabric is removed and tombstoned.
     pub fn confirm_pickup_tombstone(&mut self, drop_id: &str) {
         self.drops.remove(drop_id);
-        self.removed_drop_ids.insert(drop_id.to_string());
+        self.insert_tombstone(drop_id);
     }
 
     /// Despawns a drop entity and marks it as removed.
@@ -255,7 +277,7 @@ impl DropSyncState {
     ) -> Result<bool, SyncRejectReason> {
         self.validate_epoch_and_seq(epoch, seq)?;
         let existed = self.drops.remove(drop_id).is_some();
-        self.removed_drop_ids.insert(drop_id.to_string());
+        self.insert_tombstone(drop_id);
         Ok(existed)
     }
 }
@@ -534,12 +556,43 @@ mod tests {
             })
         );
 
-        // First pickup in matching epoch succeeds
+        // First pickup in matching epoch succeeds (pending authority confirmation)
         let ack = drops.claim_pickup("d1", "player-fabric", 1).unwrap();
         assert_eq!(ack.count, 3);
         assert_eq!(ack.claimant, "player-fabric");
+        assert!(drops.drops.contains_key("d1"));
+        assert!(!drops.removed_drop_ids.contains("d1"));
 
-        // Second pickup from NeoForge fails (anti-dupe)
+        // Second pickup from NeoForge fails while claim is pending (anti-dupe)
+        assert_eq!(
+            drops.claim_pickup("d1", "player-neoforge", 1),
+            Err(SyncRejectReason::DropAlreadyClaimed {
+                claimed_by: "player-fabric".to_string()
+            })
+        );
+
+        // Authoritative drop_update while claim is pending succeeds and preserves claimed_by
+        let mut updated_pos = make_drop("d1", 1, 2);
+        updated_pos.pos.y = 63.5;
+        assert!(drops.upsert_drop(updated_pos).is_ok());
+        assert_eq!(drops.drops.get("d1").unwrap().pos.y, 63.5);
+        assert_eq!(
+            drops.drops.get("d1").unwrap().claimed_by.as_deref(),
+            Some("player-fabric")
+        );
+
+        // If Fabric rejects (accepted == false), rollback allows subsequent drop_update/despawn
+        drops.rollback_pickup_claim("d1");
+        assert!(drops.drops.get("d1").unwrap().claimed_by.is_none());
+        assert!(drops.upsert_drop(make_drop("d1", 1, 3)).is_ok());
+
+        // Re-claim and confirm pickup tombstone
+        assert!(drops.claim_pickup("d1", "player-fabric", 1).is_ok());
+        drops.confirm_pickup_tombstone("d1");
+        assert!(!drops.drops.contains_key("d1"));
+        assert!(drops.removed_drop_ids.contains("d1"));
+
+        // Second pickup after confirmation fails (anti-dupe)
         assert_eq!(
             drops.claim_pickup("d1", "player-neoforge", 1),
             Err(SyncRejectReason::DropNotFound)
@@ -547,9 +600,20 @@ mod tests {
 
         // Late re-spawn packet cannot resurrect removed drop
         assert_eq!(
-            drops.upsert_drop(make_drop("d1", 1, 2)),
+            drops.upsert_drop(make_drop("d1", 1, 4)),
             Err(SyncRejectReason::DropNotFound)
         );
+    }
+
+    #[test]
+    fn drop_tombstones_evict_oldest_fifo_beyond_cap() {
+        let mut drops = DropSyncState::new();
+        for i in 0..=MAX_REMOVED_DROP_IDS {
+            drops.confirm_pickup_tombstone(&format!("drop-{i}"));
+        }
+        assert_eq!(drops.removed_drop_ids.len(), MAX_REMOVED_DROP_IDS);
+        assert!(!drops.removed_drop_ids.contains("drop-0"));
+        assert!(drops.removed_drop_ids.contains(&format!("drop-{MAX_REMOVED_DROP_IDS}")));
     }
 
     #[test]

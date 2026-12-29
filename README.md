@@ -88,7 +88,14 @@ A shared-memory or true zero-copy transport mechanism is a future objective, not
 
 ## Project Status
 
-<badge color="warning">Early prototype · Not yet playable as a unified environment</badge>
+<badge color="warning">P2_ENGINEERING_VERIFIED · CONDITIONAL_PRODUCTION_CERTIFIED (2026-12-29) · Live gameplay verification pending</badge>
+
+> **Latest milestone snapshot (2026-12-29):**
+> - **Certified milestones:** `P2_ENGINEERING_VERIFIED` + `CONDITIONAL_PRODUCTION_CERTIFIED` (Plan B: 30m & 2h Soak verified; 8h Soak `SKIPPED_BY_POLICY`).
+> - **Post-P2 Phases 1–3:** Product completeness, UX workflow, and integration verification verified (`reports/fusion_50_product_completion_acceptance.json`: 50/50 workflows A–F `PASS`).
+> - **Stages 10–14 & S6:** Operations, observability, protocol compatibility, release candidate, and S6 security audit/release gate verified (`reports/stage10`–`stage14`, `reports/s6_final_security_certification.json`).
+> - **Stage 15 Java Agent bridges (`docs/stage15_status.md`):** World-entry block reconciliation, paired two-block offset resolution (beds/doors), `ContainerSyncBridge`, and `CombatDropSyncBridge` are `MOCK_VERIFIED`; live dual-JVM Minecraft 1.21.4 gameplay remains `NOT_YET_REAL_GAME_VERIFIED`.
+> - **Pending & fail-closed gates:** Phase 4 (security hardening & capability enablement) has not started. Real Create JAR calibration (`API`, `bytecode`, `runtime`) is `PENDING`. All high-risk gates remain disabled (`Real AX Mutation = 0`, `Real GUI Input Injection = DISABLED`, `Real Cross-Process Mech Exec = DISABLED`, `Mod JAR Mutation = 0`, `Global Mutation Gate = DISABLED`, `DualWindowAxExecutor = DISABLED`, `transaction_ready = false`).
 
 ### Verified capabilities
 

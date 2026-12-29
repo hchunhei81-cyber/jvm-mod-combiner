@@ -94,7 +94,14 @@ Rust 负责：
 
 ## 项目进度
 
-<badge color="warning">早期原型 · 尚未达到统一可玩状态</badge>
+<badge color="warning">P2_ENGINEERING_VERIFIED · CONDITIONAL_PRODUCTION_CERTIFIED（2026-12-29）· 真实游戏联调待完成</badge>
+
+> **最新里程碑快照（2026-12-29）：**
+> - **已认证里程碑**：`P2_ENGINEERING_VERIFIED` + `CONDITIONAL_PRODUCTION_CERTIFIED`（Plan B：30m 与 2h Soak 已验证；8h Soak 为 `SKIPPED_BY_POLICY`）。
+> - **Post-P2 Phases 1–3**：产品完整性、UX 工作流与集成验证已通过（`reports/fusion_50_product_completion_acceptance.json`：A–F 共 50/50 工作流 `PASS`）。
+> - **Stages 10–14 与 S6**：运维、可观测性、协议兼容性、发布候选及 S6 安全审计/发布门禁均已验证（见 `reports/stage10`–`stage14`、`reports/s6_final_security_certification.json`）。
+> - **Stage 15 Java Agent 桥接（`docs/stage15_status.md`）**：世界进入方块对齐、床/门双格方块偏移解析、`ContainerSyncBridge`、`CombatDropSyncBridge` 已达到 `MOCK_VERIFIED`；真实双 JVM Minecraft 1.21.4 游戏会话仍为 `NOT_YET_REAL_GAME_VERIFIED`。
+> - **待完成与 fail-closed 门禁**：Phase 4（安全加固与能力启用）尚未开始；真实 Create JAR 校准（`API`、`字节码`、`运行时`）为 `PENDING`；所有高危变更门禁保持禁用（`Real AX Mutation = 0`、`Real GUI Input Injection = DISABLED`、`Real Cross-Process Mech Exec = DISABLED`、`Mod JAR Mutation = 0`、`Global Mutation Gate = DISABLED`、`DualWindowAxExecutor = DISABLED`、`transaction_ready = false`）。
 
 ### 已验证的功能
 

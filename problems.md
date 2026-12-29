@@ -1986,6 +1986,13 @@ Validate the same launch pipeline on:
 | True zero-copy DataBus | <badge color="warning">Not implemented</badge> |
 | General mod interoperability | <badge color="warning">Not implemented</badge> |
 | Cross-platform verification | <badge color="warning">Incomplete</badge> |
+| P2 & Plan B Soak (30m / 2h) | <badge color="success">Verified (8h Soak SKIPPED_BY_POLICY)</badge> |
+| Post-P2 Phases 1–3 (50 workflows A–F) | <badge color="success">PASS (`reports/fusion_50_product_completion_acceptance.json`)</badge> |
+| Stages 10–14 (Ops, Observability, Compat, RC, Security) | <badge color="success">Verified (`reports/stage10`–`stage14`)</badge> |
+| S6 Security Audit & Release Gate | <badge color="success">Verified (`real_execution_authorization_pending: true`)</badge> |
+| Stage 15 Java Agent bridges (blocks, beds/doors, container, combat/drop) | <badge color="warning">MOCK_VERIFIED (`docs/stage15_status.md`); live MC 1.21.4 E2E pending</badge> |
+| Real Create JAR calibration (API / bytecode / runtime) | <badge color="warning">PENDING</badge> |
+| Phase 4 security hardening & capability enablement | <badge color="warning">Not started; all high-risk mutation gates disabled</badge> |
 
 ---
 

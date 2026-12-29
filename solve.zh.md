@@ -21,8 +21,22 @@
   Fusion 流程已成功运行。
 - **诊断功能只负责观察。** Fusion 提供进程/窗口快照和有界日志，终端 UI 可读取
   这些数据。完整运行时集成仍需测试；在接入真实遥测前，性能指标不可用。
-- **Swift overlay 仍是脚手架，不是 overlay 功能。** 当前只有数据模型和 IPC
-  代码，尚未接入 Fusion，也不会创建或显示原生窗口。
+- **已验证里程碑基线（2026-12-29）。** 仓库已达到
+  `P2_ENGINEERING_VERIFIED` 与 `CONDITIONAL_PRODUCTION_CERTIFIED`（Plan B：
+  30m 与 2h Soak 已验证；8h Soak 为 `SKIPPED_BY_POLICY`）。Post-P2 Phases 1–3
+  （A–F 共 50/50 工作流）、Stages 10–14（运维、可观测性、兼容性、发布候选、
+  安全审计）及 S6 安全/发布门禁均已验证。Stage 15 Java Agent 桥接
+  （`WorldBlockReconcileHelper`、床/门配对偏移、`ContainerSyncBridge`、
+  `CombatDropSyncBridge`）已达到 `MOCK_VERIFIED`；真实双 JVM Minecraft
+  1.21.4 游戏会话仍为 `NOT_YET_REAL_GAME_VERIFIED`。
+- **Phase 4 与真实 Create 校准仍待完成。** 真实 Create JAR 校准（`API`、
+  `字节码`、`运行时`）为 `PENDING`，Phase 4（安全加固与能力启用）尚未开始。
+  全部高危门禁保持禁用（`Real AX Mutation = 0`、`Real GUI Input Injection =
+  DISABLED`、`Real Cross-Process Mech Exec = DISABLED`、`Mod JAR Mutation = 0`、
+  `Global Mutation Gate = DISABLED`、`DualWindowAxExecutor = DISABLED`、
+  `transaction_ready = false`）。
+- **Swift overlay 在 `swift/` 中已包含 AppKit 与 UDS IPC 组件。** 但仍处于
+  fail-closed 门禁保护下，与真实窗口修改路径隔离。
 
 ---
 

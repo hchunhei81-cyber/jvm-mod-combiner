@@ -27,9 +27,25 @@ that does not mean the corresponding user-facing feature is complete:
   and bounded logs, and the terminal UI displays them. Runtime integration
   still needs testing; performance values are unavailable until actual
   telemetry is published.
-- **The Swift overlay is a scaffold, not an overlay feature.** It contains
-  model and IPC code, but is not integrated into Fusion and does not create or
-  display a native window.
+- **Verified milestone baseline (2026-12-29).** The repository has reached
+  `P2_ENGINEERING_VERIFIED` and `CONDITIONAL_PRODUCTION_CERTIFIED` (Plan B:
+  30m & 2h Soak verified; 8h Soak `SKIPPED_BY_POLICY`). Post-P2 Phases 1–3
+  (50/50 workflows A–F), Stages 10–14 (operations, observability,
+  compatibility, release candidate, security audit), and S6 security/release
+  gates are verified. Stage 15 Java Agent bridges (`WorldBlockReconcileHelper`,
+  paired bed/door offsets, `ContainerSyncBridge`, `CombatDropSyncBridge`) are
+  `MOCK_VERIFIED`; live dual-JVM Minecraft 1.21.4 gameplay remains
+  `NOT_YET_REAL_GAME_VERIFIED`.
+- **Phase 4 and real Create calibration remain open.** Real Create JAR
+  calibration (`API`, `bytecode`, `runtime`) is `PENDING`, and Phase 4
+  (security hardening & capability enablement) has not started. All high-risk
+  gates remain disabled (`Real AX Mutation = 0`, `Real GUI Input Injection =
+  DISABLED`, `Real Cross-Process Mech Exec = DISABLED`, `Mod JAR Mutation = 0`,
+  `Global Mutation Gate = DISABLED`, `DualWindowAxExecutor = DISABLED`,
+  `transaction_ready = false`).
+- **The Swift overlay has integrated AppKit/UDS IPC components in `swift/`.**
+  It remains isolated from live window-mutation paths behind the fail-closed
+  gates above.
 
 ---
 

@@ -332,7 +332,13 @@ Fabric 是玩家状态的唯一权威发布方。NeoForge 作为仅接收端客�
 Rust/JNI 启动、Loader 启动实验、Java Agent 初始化、早期 TCP 路由原型和
 Fabric 到 NeoForge 的初始玩家镜像仍是已建立的里程碑。
 
-<badge color="warning">当前源码快照 · 2026-12-15 · 工作区改动尚未提交</badge>
+<badge color="success">已验证里程碑 · 2026-12-29</badge>
+
+项目已达到 `P2_ENGINEERING_VERIFIED` 与 `CONDITIONAL_PRODUCTION_CERTIFIED`（Plan B：30m 与 2h Soak 已验证；8h Soak 为 `SKIPPED_BY_POLICY`）。Post-P2 Phases 1–3 已验证（`reports/fusion_50_product_completion_acceptance.json`：A–F 共 50/50 工作流 `PASS`）。Stages 10–14（运维、可观测性、兼容性、发布候选、安全审计）以及 S6 安全审计/发布门禁均已验证（见 `reports/stage10`–`stage14`、`reports/s6_final_security_certification.json`）。
+
+Stage 15 Java Agent 桥接（`docs/stage15_status.md`）——世界进入方块对齐（`WorldBlockReconcileHelper`）、床/门双格方块偏移解析、`ContainerSyncBridge` 与 `CombatDropSyncBridge`——均已通过确定性自测达到 `MOCK_VERIFIED`；真实双 JVM Minecraft 1.21.4 游戏会话验证仍为 `NOT_YET_REAL_GAME_VERIFIED`。
+
+<badge color="warning">早期 Fusion UDS 快照 · 2026-12-15</badge>
 
 Fusion 当前源码将 TCP 总线替换为 macOS 私有 UDS。父进程授权和内核对端凭证
 将 role 绑定到预期进程实例。Agent HELLO v2 上报协议/build/JAR 身份、session
@@ -351,9 +357,10 @@ Minecraft 中验证。DataBus 已有基于进程凭证的授权源码，真实 F
 
 <badge color="warning">下一个里程碑</badge>
 
-从 `java_agent/` 重建并核对 `target/combiner-agent.jar`，通过真实 Fusion 运行验证
-发送方授权、拒绝/不转发、玩家同步和实体 ACK/重试；随后用权威 despawn 语义替换
-当前初步的怪物移除触发条件。
+1. 使用真实双 JVM Minecraft 1.21.4 会话验证 Stage 15 桥接（`WorldBlockReconcileHelper`、床/门配对同步、`ContainerSyncBridge`、`CombatDropSyncBridge`）。
+2. 完成真实 Create JAR 校准（`REAL_CREATE_API_COMPATIBILITY`、`REAL_CREATE_BYTECODE_CALIBRATION`、`REAL_CREATE_RUNTIME_COMPATIBILITY`，当前均为 `PENDING`）。
+3. 在完成真实执行授权审查前，继续保持 Phase 4（安全加固与能力启用）及全部高危变更门禁关闭（`Real AX Mutation = 0`、`Real GUI Input Injection = DISABLED`、`Real Cross-Process Mech Exec = DISABLED`、`Mod JAR Mutation = 0`、`Global Mutation Gate = DISABLED`、`DualWindowAxExecutor = DISABLED`、`transaction_ready = false`）。
+4. 从 `java_agent/` 重建并核对 `target/combiner-agent.jar`，通过真实 Fusion 运行验证发送方授权、拒绝/不转发、玩家同步和实体 ACK/重试。
 
 玩家镜像 UUID 稳定性、维度/世界生命周期、过期状态拒绝，以及实时身份授权/撤销仍待完成。
 窗口控制仍为带 deadline 的只读 Control/AX 路径；真实 AX 行为尚未验证，身份、授权和恢复

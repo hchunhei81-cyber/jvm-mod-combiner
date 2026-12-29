@@ -1896,6 +1896,13 @@ Fabric 依赖解析器会读取 Minecraft 版本元数据并应用平台规则�
 | 真正的零拷贝 DataBus | <badge color="warning">尚未实现</badge> |
 | 通用模组互操作 | <badge color="warning">尚未实现</badge> |
 | 跨平台验证 | <badge color="warning">未完成</badge> |
+| P2 与 Plan B Soak（30m / 2h） | <badge color="success">已验证（8h Soak 为 SKIPPED_BY_POLICY）</badge> |
+| Post-P2 Phases 1–3（A–F 共 50 个工作流） | <badge color="success">PASS（`reports/fusion_50_product_completion_acceptance.json`）</badge> |
+| Stages 10–14（运维、可观测性、兼容性、RC、安全审计） | <badge color="success">已验证（`reports/stage10`–`stage14`）</badge> |
+| S6 安全审计与发布门禁 | <badge color="success">已验证（`real_execution_authorization_pending: true`）</badge> |
+| Stage 15 Java Agent 桥接（方块、床/门配对、容器、战斗与掉落物） | <badge color="warning">MOCK_VERIFIED（`docs/stage15_status.md`）；真实 MC 1.21.4 E2E 待完成</badge> |
+| 真实 Create JAR 校准（API / 字节码 / 运行时） | <badge color="warning">PENDING</badge> |
+| Phase 4 安全加固与能力启用 | <badge color="warning">尚未开始；全部高危变更门禁保持禁用</badge> |
 
 ---
 

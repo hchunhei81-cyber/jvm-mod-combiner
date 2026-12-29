@@ -336,7 +336,13 @@ Rust/JNI launch, loader startup experiments, Java Agent initialization, the
 original TCP routing prototype, and the initial Fabric-to-NeoForge player
 mirror remain established milestones.
 
-<badge color="warning">Current source snapshot · 2026-12-15 · worktree changes uncommitted</badge>
+<badge color="success">Verified milestones · 2026-12-29</badge>
+
+`P2_ENGINEERING_VERIFIED` and `CONDITIONAL_PRODUCTION_CERTIFIED` (Plan B: 30m & 2h Soak verified; 8h Soak `SKIPPED_BY_POLICY`). Post-P2 Phases 1–3 are verified (`reports/fusion_50_product_completion_acceptance.json`: 50/50 workflows A–F `PASS`). Stages 10–14 (operations, observability, compatibility, release candidate, security audit) and S6 security audit/release gate are verified (`reports/stage10`–`stage14`, `reports/s6_final_security_certification.json`).
+
+Stage 15 Java Agent bridges (`docs/stage15_status.md`) — world-entry block reconciliation (`WorldBlockReconcileHelper`), paired two-block offset resolution (beds/doors), `ContainerSyncBridge`, and `CombatDropSyncBridge` — are `MOCK_VERIFIED` via deterministic self-tests. Live dual-JVM Minecraft 1.21.4 gameplay verification for Stage 15 remains `NOT_YET_REAL_GAME_VERIFIED`.
+
+<badge color="warning">Previous Fusion UDS snapshot · 2026-12-15</badge>
 
 Fusion's current source replaces the TCP bus with a private macOS UDS. Parent
 process authorization and kernel peer credentials bind each role to the
@@ -353,12 +359,10 @@ Latest source work adds placement-manifest v2, SHA-256 integrity metadata, valid
 
 <badge color="warning">Next milestones</badge>
 
-Rebuild `target/combiner-agent.jar` from `java_agent/`, verify the JAR matches the
-source, and exercise sender authorization, reconnect, player delivery, and
-entity ACK/retry through live Fusion processes. Replace sample-set-based mob
-removal with a reliable despawn signal. Validate the diagnostics UI and
-generation refresh against Fusion; keep window mutation disabled until
-recovery is proven safe.
+1. Run live dual-JVM Minecraft 1.21.4 E2E verification for Stage 15 bridges (`WorldBlockReconcileHelper`, paired bed/door sync, `ContainerSyncBridge`, `CombatDropSyncBridge`).
+2. Complete Real Create JAR calibration (`REAL_CREATE_API_COMPATIBILITY`, `REAL_CREATE_BYTECODE_CALIBRATION`, `REAL_CREATE_RUNTIME_COMPATIBILITY` — currently `PENDING`).
+3. Keep Phase 4 (security hardening & capability enablement) gated until real execution authorization is reviewed; all high-risk mutation gates remain disabled (`Real AX Mutation = 0`, `Real GUI Input Injection = DISABLED`, `Real Cross-Process Mech Exec = DISABLED`, `Mod JAR Mutation = 0`, `Global Mutation Gate = DISABLED`, `DualWindowAxExecutor = DISABLED`, `transaction_ready = false`).
+4. Rebuild `target/combiner-agent.jar` from `java_agent/` as needed, verify the JAR matches the source, and exercise sender authorization, reconnect, player delivery, and entity ACK/retry through live Fusion processes.
 
 Player mirror UUID stability, dimension/world lifecycle, stale-state rejection,
 and live identity/revocation behavior remain open. Window control still has a

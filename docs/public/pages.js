@@ -48,16 +48,16 @@
         pageTitle: "Progress & latest update",
         pageIntro:
           "A source-based snapshot of verified work, current implementation, and the next validation steps.",
-        latestStatus: "LATEST UPDATE · 2026-12-15",
-        latestTitle: "Journaled placement recovery and bounded window control",
+        latestStatus: "LATEST UPDATE · 2026-12-29",
+        latestTitle: "Stages 10–14 & S6 certified; Stage 15 bridges MOCK_VERIFIED",
         latestText:
-          "Fusion directly owns the NeoForge Java child and authenticates the local Window Manager bridge peer. Placement manifest v2 now has SHA-256 source metadata, descriptor-relative apply/rollback, and a persistent Apply Journal with tested interrupted-apply recovery. Window control remains read-only and the public mutation gate stays closed.",
+          "P2_ENGINEERING_VERIFIED and CONDITIONAL_PRODUCTION_CERTIFIED (Plan B: 30m & 2h soak verified; 8h soak SKIPPED_BY_POLICY). Post-P2 Phases 1–3 pass (50/50 workflows A–F). Stages 10–14 (operations, observability, compatibility, release candidate, security audit) and S6 security/release gates are verified. Stage 15 Java Agent bridges (block reconciliation, paired bed/door offsets, container sync, combat/drop sync) are MOCK_VERIFIED; live dual-JVM MC 1.21.4 gameplay and real Create JAR calibration remain pending. All high-risk mutation gates stay closed.",
         branchLabel: "Implementation snapshot:",
         branchText:
-          "Current source includes a private macOS UDS DataBus with parent-authorized roles, kernel peer credentials, and process-instance checks; Agent HELLO v2 reports session/authority and JAR identity, with NeoForge generation-manifest verification. Targeted DataBus (10), generation/Agent consistency (5), and packaged-Agent HELLO integration (1) tests pass, and current Java sources compile. The packaged Agent has not been rebuilt from current sources and live Fusion/Minecraft behavior remains unverified. Window control stays read-only and the mutation gate remains closed.",
+          "Fusion, window orchestration, mod_engine, Swift overlay, terminal UI, and Stage 15 Java Agent bridges are in place. All high-risk mutation gates stay disabled (Real AX Mutation = 0, Real GUI Input Injection = DISABLED, Real Cross-Process Mech Exec = DISABLED, Mod JAR Mutation = 0, Global Mutation Gate = DISABLED, DualWindowAxExecutor = DISABLED, transaction_ready = false). Real execution authorization and Phase 4 have not started.",
         verifyLabel: "Verification status:",
         verifyText:
-          "Targeted verification: 10 DataBus tests, 5 generation/Agent consistency tests, and 1 packaged-Agent HELLO integration test passed; java_agent sources compile with javac --release 21. These checks do not replace a live Fusion/Minecraft run. Real dual-loader delivery, authorization revocation, reconnect behavior, current Agent packaging, window discovery, AX permissions, and window mutation remain unverified; the mutation gate stays closed.",
+          "Verified: P2/Plan B (30m & 2h soak), Post-P2 Phases 1–3 (50/50 workflows PASS), Stages 10–14, S6 security/release gates, and Stage 15 deterministic self-tests (MOCK_VERIFIED). Pending: live dual-JVM MC 1.21.4 gameplay for Stage 15 bridges, real Create JAR calibration (API/bytecode/runtime), and Phase 4 capability enablement.",
         doneStatus: "Verified foundation",
         doneTitle: "Capabilities already established",
         doneIntro:
@@ -84,8 +84,8 @@
           "Current Fusion source uses parent-authorized UDS roles, kernel peer credentials, and process-instance checks; targeted tests pass, but live behavior remains unverified.",
         nextStatus: "Next steps",
         nextTitle: "Build, test, then complete lifecycle",
-        next1: "Rebuild target/combiner-agent.jar from java_agent/ and verify it against the current source identity.",
-        next2: "Runtime-test normal player and mob delivery, unauthorized rejection, no forwarding, and connection continuity.",
+        next1: "Run live dual-JVM Minecraft 1.21.4 E2E verification for Stage 15 bridges (block reconciliation, paired beds/doors, container sync, combat/drop sync).",
+        next2: "Complete real Create JAR calibration (API, bytecode, and runtime compatibility currently PENDING).",
         next3: "Test monster ACK/retry behavior, world changes, disconnects, and reconnect recovery.",
         next4: "Replace the preliminary monster_remove signal with authoritative despawn semantics; sampling-range/cap absence is not proof of despawn.",
         next5: "Live-test parent-authorized UDS role binding/revocation, rejection without forwarding, normal delivery, and connection continuity.",
@@ -113,16 +113,16 @@
         eyebrow: "项目状态",
         pageTitle: "项目进度与最新更新",
         pageIntro: "基于源码整理已验证成果、当前实现和下一步验证工作。",
-        latestStatus: "最新更新 · 2026-12-15",
-        latestTitle: "部署事务日志恢复与有界窗口控制",
+        latestStatus: "最新更新 · 2026-12-29",
+        latestTitle: "Stages 10–14 与 S6 已认证；Stage 15 桥接达到 MOCK_VERIFIED",
         latestText:
-          "Fusion 直接持有 NeoForge Java 子进程，并验证本地 Window Manager Bridge 对端。Placement Manifest v2 现包含 SHA-256 来源元数据、基于文件描述符的应用/回滚，以及带测试覆盖的持久化 Apply Journal 中断恢复实现。窗口控制仍严格只读，公开修改 Gate 保持关闭。",
+          "项目已达到 P2_ENGINEERING_VERIFIED 与 CONDITIONAL_PRODUCTION_CERTIFIED（Plan B：30m 与 2h Soak 已验证；8h Soak 为 SKIPPED_BY_POLICY）。Post-P2 Phases 1–3 通过（A–F 共 50/50 工作流）。Stages 10–14（运维、可观测性、兼容性、发布候选、安全审计）以及 S6 安全/发布门禁均已验证。Stage 15 Java Agent 桥接（方块对齐、床/门配对偏移、容器同步、战斗与掉落物同步）已达到 MOCK_VERIFIED；真实双 JVM MC 1.21.4 游戏会话与真实 Create JAR 校准仍待完成。所有高危变更门禁保持关闭。",
         branchLabel: "实现状态：",
         branchText:
-          "当前源码包含私有 macOS UDS DataBus、父进程授权角色、内核对端凭证和进程实例检查；Agent HELLO v2 上报 session/authority 与 JAR 身份，NeoForge 代次清单也会校验。定向 DataBus（10 项）、代次/Agent 一致性（5 项）和已打包 Agent HELLO 集成（1 项）测试通过，当前 Java 源码可编译。正式 Agent 尚未由当前源码重建，真实 Fusion/Minecraft 行为尚未验证。窗口控制仍为只读，Mutation Gate 保持关闭。",
+          "Fusion、窗口编排、mod_engine、Swift Overlay、终端 UI 与 Stage 15 Java Agent 桥接均已就绪。所有高危变更门禁保持禁用（Real AX Mutation = 0、Real GUI Input Injection = DISABLED、Real Cross-Process Mech Exec = DISABLED、Mod JAR Mutation = 0、Global Mutation Gate = DISABLED、DualWindowAxExecutor = DISABLED、transaction_ready = false）。真实执行授权与 Phase 4 尚未开始。",
         verifyLabel: "验证状态：",
         verifyText:
-          "定向验证：10 项 DataBus 测试、5 项代次/Agent 一致性测试、1 项已打包 Agent HELLO 集成测试通过；java_agent 源码通过 javac --release 21 编译。这些检查不能代替真实 Fusion/Minecraft 联调。双 Loader 消息传递、授权撤销、重连、当前 Agent 打包、窗口发现、AX 权限及窗口修改仍未验证；Mutation Gate 保持关闭。",
+          "已验证：P2/Plan B（30m 与 2h Soak）、Post-P2 Phases 1–3（50/50 工作流 PASS）、Stages 10–14、S6 安全/发布门禁，以及 Stage 15 确定性自测（MOCK_VERIFIED）。待完成：Stage 15 桥接真实双 JVM MC 1.21.4 联调、真实 Create JAR 校准（API/字节码/运行时），以及 Phase 4 能力启用。",
         doneStatus: "已验证基础",
         doneTitle: "已建立的能力",
         doneIntro: "区分已通过测试程序验证的里程碑与仍待真实 Minecraft 验证的功能。",
@@ -144,8 +144,8 @@
           "当前 Fusion 源码使用父进程授权 UDS 角色、内核对端凭证和进程实例检查；定向测试通过，真实运行行为仍待验证。",
         nextStatus: "下一步",
         nextTitle: "先打包和测试，再补齐生命周期",
-        next1: "从 java_agent/ 重建 target/combiner-agent.jar，并核对 JAR 与当前源码身份一致。",
-        next2: "运行时测试正常的玩家/怪物消息传递、未授权拒绝、不转发以及连接保持。",
+        next1: "使用真实双 JVM Minecraft 1.21.4 会话验证 Stage 15 桥接（方块对齐、床/门配对、容器同步、战斗与掉落物同步）。",
+        next2: "完成真实 Create JAR 校准（API、字节码与运行时兼容性当前均为 PENDING）。",
         next3: "测试怪物 ACK/重试、世界切换、断开和重连恢复。",
         next4: "用权威 despawn 语义替换初步 monster_remove 信号；超出采样距离/数量上限不代表已 despawn。",
         next5: "在真实运行中验证父进程授权 UDS 角色绑定/撤销、拒绝且不转发、正常传输及连接连续性。",
@@ -345,7 +345,7 @@
           "Completed work and the next implementation steps, summarized from the project roadmap.",
         statusLabel: "Current status:",
         statusText:
-          "Fusion directly owns the NeoForge Java child, and a read-only Control UDS dry-run carries its server deadline through AX inspection. Live Minecraft window validation is pending; the mutation gate remains closed. Next: package the Java Agent and runtime-test sender authorization and reconnect behavior.",
+          "P2_ENGINEERING_VERIFIED and CONDITIONAL_PRODUCTION_CERTIFIED (2026-12-29). Post-P2 Phases 1–3 (50/50 workflows A–F), Stages 10–14, and S6 security/release gates are verified. Stage 15 Java Agent bridges (block reconciliation, paired bed/door offsets, container sync, combat/drop sync) are MOCK_VERIFIED; live dual-JVM MC 1.21.4 gameplay, real Create JAR calibration, and Phase 4 remain pending. All high-risk mutation gates stay closed.",
         doneStatus: "Completed / verified",
         doneTitle: "Prototype foundation",
         doneIntro: "Verified achievements recorded in the project roadmap.",
@@ -431,7 +431,7 @@
         pageIntro: "根据项目路线图整理的已完成工作和后续实现步骤。",
         statusLabel: "当前状态：",
         statusText:
-          "Fusion 直接持有 NeoForge Java 子进程，只读 Control UDS dry-run 会将服务端 deadline 传递到 AX inspection。真实 Minecraft 窗口验证仍待完成；Mutation Gate 保持关闭。下一步是打包 Java Agent，并运行时验证发送方授权和重连行为。",
+          "项目已达到 P2_ENGINEERING_VERIFIED 与 CONDITIONAL_PRODUCTION_CERTIFIED（2026-12-29）。Post-P2 Phases 1–3（A–F 共 50/50 工作流）、Stages 10–14 与 S6 安全/发布门禁已验证。Stage 15 Java Agent 桥接（方块对齐、床/门配对偏移、容器同步、战斗与掉落物同步）已达到 MOCK_VERIFIED；真实双 JVM MC 1.21.4 游戏会话、真实 Create JAR 校准及 Phase 4 仍待完成。所有高危变更门禁保持关闭。",
         doneStatus: "已完成 / 已验证",
         doneTitle: "原型基础",
         doneIntro: "项目路线图中记录的已验证成果。",

@@ -94,7 +94,8 @@ final class OverlayIPC {
                     error: nil,
                     window: snapshot,
                     sessionID: self.sessionID,
-                    windowCount: manager.windowCount
+                    windowCount: manager.windowCount,
+                    craftIntent: request.command == "craft_intent" ? request.craftIntent : nil
                 )
             )
 
@@ -207,6 +208,41 @@ final class OverlayIPC {
 
             return .setText(id: id, text: text)
 
+        case "craft_drawer_visibility", "screen_open":
+            guard
+                let id = request.id,
+                let visible = request.craftDrawerVisible ?? request.visible
+            else {
+                throw OverlayIPCError.invalidArguments
+            }
+
+            return .setCraftDrawerVisibility(
+                id: id,
+                visible: visible,
+                screenOpen: request.command == "screen_open" ? visible : nil
+            )
+
+        case "set_craft_drawer_items":
+            guard let id = request.id else {
+                throw OverlayIPCError.invalidArguments
+            }
+
+            return .setCraftDrawerItems(
+                id: id,
+                items: request.craftItems ?? [],
+                bridgeEnabled: request.craftBridgeEnabled ?? false
+            )
+
+        case "craft_intent":
+            guard
+                let id = request.id,
+                let intent = request.craftIntent
+            else {
+                throw OverlayIPCError.invalidArguments
+            }
+
+            return .craftIntent(id: id, intent: intent)
+
         case "get_state":
             guard let id = request.id else {
                 throw OverlayIPCError.invalidArguments
@@ -265,6 +301,8 @@ final class OverlayIPC {
             return "invalid_dimensions"
         case OverlayCommandError.invalidCoordinates:
             return "invalid_coordinates"
+        case OverlayCommandError.invalidArguments:
+            return "invalid_arguments"
         case OverlayManagerError.duplicateID:
             return "duplicate_id"
         case OverlayManagerError.windowNotFound:

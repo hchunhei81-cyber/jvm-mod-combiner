@@ -10,6 +10,8 @@ final class OverlayWindowManager {
     private var windows: [String: OverlayWindow] = [:]
     private var nativeHosts: [String: OverlayNativeWindowHost] = [:]
     private let nativeWindowEnabled: Bool
+    private(set) var lastCraftIntent: CraftIntentPayload?
+    var onCraftIntent: ((CraftIntentPayload) -> Void)?
 
     init(nativeWindowEnabled: Bool = false) {
         self.nativeWindowEnabled = nativeWindowEnabled
@@ -108,6 +110,36 @@ final class OverlayWindowManager {
             if let host = nativeHosts[id] {
                 host.setText(text)
             }
+            return window.snapshot
+
+        case let .setCraftDrawerVisibility(id, visible, _):
+            guard let window = windows[id] else {
+                throw OverlayManagerError.windowNotFound
+            }
+            if let host = nativeHosts[id] {
+                host.setCraftDrawerVisible(visible)
+            }
+            return window.snapshot
+
+        case let .setCraftDrawerItems(id, items, bridgeEnabled):
+            guard let window = windows[id] else {
+                throw OverlayManagerError.windowNotFound
+            }
+            if let host = nativeHosts[id] {
+                host.setCraftDrawerItems(items, bridgeEnabled: bridgeEnabled)
+                host.setCraftIntentHandler { [weak self] intent in
+                    self?.lastCraftIntent = intent
+                    self?.onCraftIntent?(intent)
+                }
+            }
+            return window.snapshot
+
+        case let .craftIntent(id, intent):
+            guard let window = windows[id] else {
+                throw OverlayManagerError.windowNotFound
+            }
+            lastCraftIntent = intent
+            onCraftIntent?(intent)
             return window.snapshot
 
         case let .setVisible(id, visible):

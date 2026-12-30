@@ -561,6 +561,40 @@ impl OverlaySupervisor {
     }
 
     #[cfg(target_os = "macos")]
+    pub(crate) fn set_craft_drawer_visibility(
+        &mut self,
+        id: &str,
+        visible: bool,
+        bridge_enabled: bool,
+    ) -> io::Result<()> {
+        let _ = self.send_command(
+            "craft_drawer_visibility",
+            serde_json::json!({
+                "id": id,
+                "craftDrawerVisible": visible,
+                "craftBridgeEnabled": bridge_enabled
+            }),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_craft_drawer_items(
+        &mut self,
+        id: &str,
+        items: &[serde_json::Value],
+    ) -> io::Result<()> {
+        let _ = self.send_command(
+            "set_craft_drawer_items",
+            serde_json::json!({
+                "id": id,
+                "craftItems": items
+            }),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn get_state(&mut self, id: &str) -> io::Result<OverlayWindowSnapshot> {
         self.send_command("get_state", serde_json::json!({ "id": id }))?

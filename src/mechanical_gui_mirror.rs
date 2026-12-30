@@ -292,6 +292,15 @@ impl MechanicalGuiMirrorState {
                 self.last_seq,
                 "create_runtime_present=false",
             ));
+        } else if self.latest_snapshot.as_ref().is_some_and(|s| {
+            !s.create_runtime_present
+                || matches!(
+                    s.source,
+                    MechanicalMirrorSource::Mock | MechanicalMirrorSource::Degraded
+                )
+        }) {
+            // Clear stale Mock/Degraded snapshot when a positive Create runtime probe arrives.
+            self.latest_snapshot = None;
         }
     }
 
@@ -352,6 +361,18 @@ impl MechanicalGuiMirrorState {
     /// Converts the current mirror state into a NeoForge GUI/Overlay render view-model.
     pub fn to_render_state(&self) -> MechanicalRenderState {
         let Some(snap) = &self.latest_snapshot else {
+            if self.create_runtime_present == Some(true) {
+                return MechanicalRenderState {
+                    status: MechanicalRenderStatus::Normal,
+                    source: MechanicalMirrorSource::Live,
+                    title: "Create: ON (Idle)".to_string(),
+                    detail_line: "Ready — place a Create kinetic block nearby".to_string(),
+                    progress_pct: 0.0,
+                    overstressed: false,
+                    read_only_badge: "READ-ONLY",
+                    read_only_to_fabric_world: true,
+                };
+            }
             return MechanicalRenderState {
                 status: MechanicalRenderStatus::Offline,
                 source: MechanicalMirrorSource::Offline,
@@ -416,15 +437,18 @@ impl MechanicalGuiMirrorState {
             MechanicalRenderStatus::Offline => "Create: ...".to_string(),
             MechanicalRenderStatus::Degraded => "Create: OFF (Mock)".to_string(),
             MechanicalRenderStatus::Normal => {
-                let snap = self.latest_snapshot.as_ref().unwrap();
-                format!(
-                    "Create: {} {:.0}RPM {:.0}/{:.0}SU {:.0}%",
-                    snap.structure_id,
-                    snap.rpm,
-                    snap.stress_su,
-                    snap.capacity_su,
-                    snap.recipe_progress_pct
-                )
+                if let Some(snap) = &self.latest_snapshot {
+                    format!(
+                        "Create: {} {:.0}RPM {:.0}/{:.0}SU {:.0}%",
+                        snap.structure_id,
+                        snap.rpm,
+                        snap.stress_su,
+                        snap.capacity_su,
+                        snap.recipe_progress_pct
+                    )
+                } else {
+                    "Create: ON (idle)".to_string()
+                }
             }
             MechanicalRenderStatus::Overstressed => {
                 let snap = self.latest_snapshot.as_ref().unwrap();
@@ -512,6 +536,13 @@ mod tests {
         assert!(rs.read_only_to_fabric_world);
         assert_eq!(rs.read_only_badge, "READ-ONLY");
         assert_eq!(mirror.to_hud_summary(), "Create: OFF (Mock)");
+
+        // Positive probe from NeoForge clears the previous Mock snapshot into Normal/Idle.
+        mirror.apply_probe(true, 2);
+        let rs_on = mirror.to_render_state();
+        assert_eq!(rs_on.status, MechanicalRenderStatus::Normal);
+        assert_eq!(rs_on.source, MechanicalMirrorSource::Live);
+        assert_eq!(mirror.to_hud_summary(), "Create: ON (idle)");
     }
 
     #[test]

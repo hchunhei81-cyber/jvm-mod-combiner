@@ -16,6 +16,7 @@ enum OverlayCommandError: Error, Equatable {
     case invalidID
     case invalidDimensions
     case invalidCoordinates
+    case invalidArguments
 }
 
 enum OverlayCommand: Sendable {
@@ -37,6 +38,9 @@ enum OverlayCommand: Sendable {
     case setLevel(id: String, level: OverlayWindowLevel)
     case setVisible(id: String, visible: Bool)
     case setText(id: String, text: String)
+    case setCraftDrawerVisibility(id: String, visible: Bool, screenOpen: Bool?)
+    case setCraftDrawerItems(id: String, items: [CraftDrawerItem], bridgeEnabled: Bool)
+    case craftIntent(id: String, intent: CraftIntentPayload)
     case getState(id: String)
     case heartbeat
     case cleanupAll
@@ -95,6 +99,18 @@ enum OverlayCommand: Sendable {
 
         case let .setText(id, _):
             try validateID(id)
+
+        case let .setCraftDrawerVisibility(id, _, _):
+            try validateID(id)
+
+        case let .setCraftDrawerItems(id, _, _):
+            try validateID(id)
+
+        case let .craftIntent(id, intent):
+            try validateID(id)
+            guard !intent.itemID.isEmpty, intent.count > 0 else {
+                throw OverlayCommandError.invalidArguments
+            }
 
         case let .getState(id):
             try validateID(id)

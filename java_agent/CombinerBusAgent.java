@@ -50,6 +50,7 @@ public final class CombinerBusAgent {
     private static volatile boolean latestPlayerAlive = true;
     private static volatile long latestPlayerSeq = 0L;
     private static volatile boolean neoforgeInWorld = false;
+    private static volatile boolean neoforgeInitialPoseSynced = false;
     private static volatile boolean registrySynced = false;
     private static volatile String lastItemSyncKey = "";
     private static volatile String lastBlockSyncKey = "";
@@ -74,6 +75,7 @@ public final class CombinerBusAgent {
     private static volatile long latestMirrorDayTime = -1L;
     private static volatile String latestMirrorHotbar = "";
     private static volatile boolean createProbeReported = false;
+    private static volatile Boolean createProbeLast = null;
     private static final java.util.concurrent.atomic.AtomicLong mechanicalSeq =
         new java.util.concurrent.atomic.AtomicLong(0L);
     private static final java.util.concurrent.atomic.AtomicBoolean fabricEntitySampling =
@@ -82,6 +84,10 @@ public final class CombinerBusAgent {
         new java.util.concurrent.atomic.AtomicBoolean(false);
     private static volatile long neoforgeRecvPlayerCount = 0L;
     private static volatile ClassLoader gameClassLoader = null;
+
+    static ClassLoader getGameClassLoader() {
+        return gameClassLoader;
+    }
     private static final java.util.Set<ClassLoader> CANDIDATE_CLASSLOADERS = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
     private static final java.io.PrintStream RAW_ERR = new java.io.PrintStream(
         new java.io.FileOutputStream(java.io.FileDescriptor.err),
@@ -304,7 +310,11 @@ public final class CombinerBusAgent {
 
     static String escapeJson(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+        return s.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t");
     }
 
     private static void runFusionHelloLoop() {
@@ -438,6 +448,13 @@ public final class CombinerBusAgent {
                         }
                         if ("neoforge".equals(activeLoader) && neoforgeInWorld) {
                             flushPendingNeoForgeBlockSyncs();
+                            if (tickCount % 4 == 0) {
+                                ModBlockProxyHelper.sampleNeoForgeModBlocks(ch, activeSessionId, activeEpoch);
+                            }
+                            if (tickCount % 20 == 0) {
+                                sampleAndSendFabricCreateMechanical(ch);
+                                CraftRegistryBridge.sampleNeoForgeRegistrySync(ch, activeSessionId, activeEpoch);
+                            }
                             if (latestMirrorItemSeq > appliedMirrorItemSeq || (tickCount % 20 == 0 && latestMirrorItemSeq > 0)) {
                                 appliedMirrorItemSeq = latestMirrorItemSeq;
                                 applyNeoForgeMirrorItems(
@@ -459,6 +476,7 @@ public final class CombinerBusAgent {
                                 BlockEventSyncBridge.sampleHotspotBlock(
                                     ch, activeSessionId, activeEpoch, fabricBlockStateCache, fabricBlockCache, itemBlockSeq::incrementAndGet
                                 );
+                                CraftRegistryBridge.sampleFabricScreenState(ch, activeSessionId, activeEpoch);
                                 if (tickCount % 4 == 0) {
                                     boolean forceRefresh = (tickCount % 60 == 0);
                                     sampleAndSendFabricEntities(ch, fabricTrackedEntities, forceRefresh);
@@ -486,6 +504,8 @@ public final class CombinerBusAgent {
                                     lastBlockSyncKey = "";
                                     ContainerSyncBridge.reset();
                                     CombatDropSyncBridge.reset();
+                                    CraftRegistryBridge.reset();
+                                    ModBlockProxyHelper.reset();
                                     WorldBlockReconcileHelper.reset("fabric_player_leave");
                                     long leaveSeq = fabricPlayerSeq.incrementAndGet();
                                     String leaveMsg = String.format(
@@ -510,8 +530,10 @@ public final class CombinerBusAgent {
                             fabricInWorldFlag = false;
                             registrySynced = false;
                             createProbeReported = false;
+                            createProbeLast = null;
                             if ("neoforge".equals(activeLoader)) {
                                 neoforgeInWorld = false;
+                                neoforgeInitialPoseSynced = false;
                                 latestPlayerSeq = 0L;
                                 appliedMirrorItemSeq = 0L;
                                 latestMirrorItemSeq = 0L;
@@ -536,6 +558,8 @@ public final class CombinerBusAgent {
                             lastBlockSyncKey = "";
                             ContainerSyncBridge.reset();
                             CombatDropSyncBridge.reset();
+                            CraftRegistryBridge.reset();
+                            ModBlockProxyHelper.reset();
                         }
                     }
             } catch (IOException e) {
@@ -639,6 +663,7 @@ public final class CombinerBusAgent {
         boolean isInteractAck = inbound.contains("\"type\":\"interact_ack\"") && "neoforge".equals(activeLoader);
         boolean isDropPickupIntent = inbound.contains("\"type\":\"drop_pickup_intent\"") && "fabric".equals(activeLoader);
         boolean isDropPickupAck = inbound.contains("\"type\":\"drop_pickup_ack\"") && "neoforge".equals(activeLoader);
+        boolean isModBlockProxy = inbound.contains("\"type\":\"mod_block_proxy\"") && "fabric".equals(activeLoader);
         if (isDropPickupAck) {
             long ackEpoch = extractJsonLong(inbound, "authority_epoch", -1L);
             String ackSess = extractJsonString(inbound, "session_id");
@@ -664,7 +689,7 @@ public final class CombinerBusAgent {
             );
             return lastPlayerSeq;
         }
-        if (!isInteractIntent && !isDropPickupIntent && !inbound.contains("\"loader\":\"fabric\"")) return lastPlayerSeq;
+        if (!isInteractIntent && !isDropPickupIntent && !isModBlockProxy && !inbound.contains("\"loader\":\"fabric\"")) return lastPlayerSeq;
         long epoch = extractJsonLong(inbound, "authority_epoch", -1L);
         String sess = extractJsonString(inbound, "session_id");
         if (!activeSessionId.equals(sess)) return lastPlayerSeq;
@@ -683,6 +708,8 @@ public final class CombinerBusAgent {
             latestMirrorMechSummary = "";
             ContainerSyncBridge.reset();
             CombatDropSyncBridge.reset();
+            ModBlockProxyHelper.reset();
+            neoforgeInitialPoseSynced = false;
             synchronized (pendingNeoForgeBlockSyncs) {
                 pendingNeoForgeBlockSyncs.clear();
             }
@@ -723,6 +750,8 @@ public final class CombinerBusAgent {
             latestMirrorMechSummary = "";
             ContainerSyncBridge.reset();
             CombatDropSyncBridge.reset();
+            ModBlockProxyHelper.reset();
+            neoforgeInitialPoseSynced = false;
             synchronized (pendingNeoForgeBlockSyncs) {
                 pendingNeoForgeBlockSyncs.clear();
             }
@@ -804,27 +833,65 @@ public final class CombinerBusAgent {
             writeLine(ch, ack);
         } else if (inbound.contains("\"type\":\"block_sync\"") && "neoforge".equals(activeLoader)) {
             long seq = extractJsonLong(inbound, "seq", 0);
+            String msgSession = extractJsonString(inbound, "session_id");
+            long msgWorldEpoch = extractJsonLong(inbound, "world_epoch", extractJsonLong(inbound, "authority_epoch", activeEpoch));
+            String msgDimension = extractJsonString(inbound, "dimension_id");
+            String localDimension = latestPlayerWorldId != null ? latestPlayerWorldId : "";
+            boolean sessionMismatch = !msgSession.isEmpty() && !activeSessionId.isEmpty() && !msgSession.equals(activeSessionId);
+            boolean epochMismatch = msgWorldEpoch != activeEpoch;
+            boolean dimensionMismatch = !msgDimension.isEmpty() && !localDimension.isEmpty() && !localDimension.startsWith(msgDimension);
+            if (sessionMismatch || epochMismatch || dimensionMismatch) {
+                agentLog("[CombinerBusAgent][NeoForgeMirror] Rejected block_sync seq=" + seq + " reason=identity_mismatch session=" + msgSession + " epoch=" + msgWorldEpoch + " dim=" + msgDimension + " localDim=" + localDimension);
+                String ack = String.format(
+                    "{\"type\":\"block_sync_ack\",\"broadcast\":true,\"loader\":\"neoforge\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"world_epoch\":%d,\"seq\":%d,\"applied\":false,\"status\":\"rejected_dimension_or_epoch\",\"retry\":false}\n",
+                    escapeJson(activeSessionId), activeEpoch, activeEpoch, seq
+                );
+                writeLine(ch, ack);
+                return activeEpoch;
+            }
             String blockId = extractJsonString(inbound, "mapped_block_id");
             if (blockId.isEmpty()) blockId = extractJsonString(inbound, "block_id");
             long bx = extractJsonLong(inbound, "bx", 0);
             long by = extractJsonLong(inbound, "by", 0);
             long bz = extractJsonLong(inbound, "bz", 0);
             boolean degraded = inbound.contains("\"degraded\":true");
+            boolean proxyBroken = inbound.contains("\"proxy_broken\":true");
             String props = extractJsonString(inbound, "props");
             String effectiveProps = degraded ? "" : props;
-            boolean applied = false;
-            if (neoforgeInWorld) {
-                applyNeoForgeMirrorBlock((int) bx, (int) by, (int) bz, blockId, effectiveProps);
-                applied = true;
+            if (ModBlockProxyHelper.shouldProtectNeoForgeModBlock((int) bx, (int) by, (int) bz, blockId, proxyBroken)) {
+                String ack = String.format(
+                    "{\"type\":\"block_sync_ack\",\"broadcast\":true,\"loader\":\"neoforge\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"world_epoch\":%d,\"seq\":%d,\"applied\":false,\"status\":\"protected\",\"retry\":false}\n",
+                    escapeJson(activeSessionId), activeEpoch, activeEpoch, seq
+                );
+                writeLine(ch, ack);
+                agentLog("[CombinerBusAgent][NeoForgeMirror] Protected mod block seq=" + seq + " pos=(" + bx + "," + by + "," + bz + ") block=" + blockId + " status=protected");
+            } else if (neoforgeInWorld) {
+                final String ackSessionId = activeSessionId;
+                final long ackEpoch = activeEpoch;
+                final long ackSeq = seq;
+                final String ackBlockId = blockId;
+                final String ackProps = props;
+                final boolean ackDegraded = degraded;
+                applyNeoForgeMirrorBlock((int) bx, (int) by, (int) bz, blockId, effectiveProps, appliedOk -> {
+                    agentLog("[CombinerBusAgent][NeoForgeMirror] Applied block_sync seq=" + ackSeq + " pos=(" + bx + "," + by + "," + bz + ") block=" + ackBlockId + (ackProps.isEmpty() || ackDegraded ? "" : "[" + ackProps + "]") + " degraded=" + ackDegraded + " applied=" + appliedOk);
+                    String ack = String.format(
+                        "{\"type\":\"block_sync_ack\",\"broadcast\":true,\"loader\":\"neoforge\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"seq\":%d,\"applied\":%s}\n",
+                        escapeJson(ackSessionId), ackEpoch, ackSeq, appliedOk
+                    );
+                    try {
+                        writeLine(ch, ack);
+                    } catch (Throwable ignored) {
+                    }
+                });
             } else {
-                queuePendingNeoForgeBlockSync((int) bx, (int) by, (int) bz, blockId, effectiveProps);
+                queuePendingNeoForgeBlockSync((int) bx, (int) by, (int) bz, blockId, effectiveProps, msgSession, msgWorldEpoch, msgDimension);
+                agentLog("[CombinerBusAgent][NeoForgeMirror] Deferred block_sync seq=" + seq + " pos=(" + bx + "," + by + "," + bz + ") block=" + blockId + " status=deferred retry=true");
+                String ack = String.format(
+                    "{\"type\":\"block_sync_ack\",\"broadcast\":true,\"loader\":\"neoforge\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"world_epoch\":%d,\"seq\":%d,\"applied\":false,\"status\":\"deferred\",\"retry\":true}\n",
+                    escapeJson(activeSessionId), activeEpoch, activeEpoch, seq
+                );
+                writeLine(ch, ack);
             }
-            agentLog("[CombinerBusAgent][NeoForgeMirror] Applied block_sync seq=" + seq + " pos=(" + bx + "," + by + "," + bz + ") block=" + blockId + (props.isEmpty() || degraded ? "" : "[" + props + "]") + " degraded=" + degraded + " applied=" + applied);
-            String ack = String.format(
-                "{\"type\":\"block_sync_ack\",\"broadcast\":true,\"loader\":\"neoforge\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"seq\":%d,\"applied\":%s}\n",
-                escapeJson(activeSessionId), activeEpoch, seq, applied
-            );
-            writeLine(ch, ack);
         } else if (inbound.contains("\"type\":\"mechanical_probe\"") && "neoforge".equals(activeLoader)) {
             latestMirrorCreatePresent = inbound.contains("\"create_runtime_present\":true");
             if (!latestMirrorCreatePresent) {
@@ -860,8 +927,20 @@ public final class CombinerBusAgent {
                     || inbound.contains("\"type\":\"drop_pickup_ack\""))) {
             CombatDropSyncBridge.handleNeoForgeInbound(ch, inbound, activeSessionId, activeEpoch);
             return lastPlayerSeq;
+        } else if ("fabric".equals(activeLoader) && inbound.contains("\"type\":\"mod_block_proxy\"")) {
+            ModBlockProxyHelper.handleFabricInbound(inbound, fabricBlockCache, fabricBlockStateCache);
+            return lastPlayerSeq;
+        } else if ("neoforge".equals(activeLoader) && inbound.contains("\"type\":\"craft_grant\"")) {
+            CraftRegistryBridge.handleNeoForgeInbound(ch, inbound, activeSessionId, activeEpoch);
+            return lastPlayerSeq;
         } else if ("fabric".equals(activeLoader) && inbound.contains("\"type\":\"drop_pickup_intent\"")) {
             CombatDropSyncBridge.handleFabricInbound(ch, inbound, activeSessionId, activeEpoch);
+            return lastPlayerSeq;
+        } else if ("fabric".equals(activeLoader)
+                && (inbound.contains("\"type\":\"craft_reserve\"")
+                    || inbound.contains("\"type\":\"craft_commit\"")
+                    || inbound.contains("\"type\":\"craft_rollback\""))) {
+            CraftRegistryBridge.handleFabricInbound(ch, inbound, activeSessionId, activeEpoch);
             return lastPlayerSeq;
         } else if (inbound.contains("\"type\":\"interact_intent\"") && "fabric".equals(activeLoader)) {
             String reqId = extractJsonString(inbound, "request_id");
@@ -1165,6 +1244,7 @@ public final class CombinerBusAgent {
                     Object level = getFieldValue(mc, "level", "field_1687");
                     if (player == null || level == null) {
                         neoforgeInWorld = false;
+                        neoforgeInitialPoseSynced = false;
                         return;
                     }
                     neoforgeInWorld = true;
@@ -1173,6 +1253,14 @@ public final class CombinerBusAgent {
                     String remoteDim = wid.contains("@") ? wid.substring(0, wid.indexOf('@')) : wid;
                     String localDim = localWorld.contains("@") ? localWorld.substring(0, localWorld.indexOf('@')) : localWorld;
                     if (talive && (remoteDim.isEmpty() || remoteDim.equals(localDim))) {
+                        double nx = tx;
+                        double ny = ty;
+                        double nz = tz;
+                        if (ModBlockProxyHelper.isNeoForgeUserControlling(mc, neoforgeInitialPoseSynced)) {
+                            // Pause camera/position lock while user actively builds Create machines in NeoForge!
+                            invokeMethod(player, "setNoGravity", new Class<?>[]{boolean.class}, new Object[]{false});
+                            applied = true;
+                        } else {
                         // 1. Update client LocalPlayer + old interpolation fields (xo, yo, zo, yRotO, xRotO)
                         double cx = toDouble(invokeNoArg(player, "getX", "method_23317"));
                         double cy = toDouble(invokeNoArg(player, "getY", "method_23318"));
@@ -1185,9 +1273,9 @@ public final class CombinerBusAgent {
                             syncNeoForgeIntegratedServerPlayer(mc, tx, ty, tz, tyaw, tpitch);
                         }
 
-                        double nx = distSq > 16.0 ? tx : cx + (tx - cx) * 0.75;
-                        double ny = distSq > 16.0 ? ty : cy + (ty - cy) * 0.75;
-                        double nz = distSq > 16.0 ? tz : cz + (tz - cz) * 0.75;
+                        nx = distSq > 16.0 ? tx : cx + (tx - cx) * 0.75;
+                        ny = distSq > 16.0 ? ty : cy + (ty - cy) * 0.75;
+                        nz = distSq > 16.0 ? tz : cz + (tz - cz) * 0.75;
 
                         Object abilities = invokeNoArg(player, "getAbilities", "method_31549");
                         if (abilities != null) {
@@ -1238,17 +1326,60 @@ public final class CombinerBusAgent {
                             }
                         } catch (Throwable ignored) {
                         }
-                        if (latestMirrorDayTime >= 0L && mirrorDiagCount % 20 == 0) {
+                        if (latestMirrorDayTime >= 0L && mirrorDiagCount % 40 == 0) {
                             final long targetDt = latestMirrorDayTime;
                             try {
                                 Object levelData = invokeNoArg(level, "getLevelData", "method_8401");
-                                if (levelData != null) {
-                                    invokeMethod(levelData, "setDayTime", new Class<?>[]{long.class}, new Object[]{targetDt});
+                                long curDt = -1L;
+                                Object dtObj = invokeNoArg(level, "getDayTime", "method_8532");
+                                if (dtObj instanceof Number n) {
+                                    curDt = n.longValue();
+                                } else if (levelData != null) {
+                                    Object ldDt = invokeNoArg(levelData, "getDayTime", "method_217");
+                                    if (ldDt instanceof Number n2) {
+                                        curDt = n2.longValue();
+                                    }
+                                }
+                                if (curDt < 0L || Math.abs(curDt - targetDt) > 40L) {
+                                    if (levelData != null) {
+                                        invokeMethod(levelData, "setDayTime", new Class<?>[]{long.class}, new Object[]{targetDt});
+                                    }
+                                    // Also update NeoForge's integrated ServerLevel so its periodic
+                                    // ClientboundSetTimePacket doesn't overwrite client dayTime and flicker the sky.
+                                    Object server = invokeNoArg(mc, "getSingleplayerServer", "method_1576");
+                                    if (server != null) {
+                                        Runnable timeTask = () -> {
+                                            try {
+                                                Object allLevels = invokeNoArg(server, "getAllLevels", "method_3738");
+                                                if (allLevels instanceof Iterable<?> lvls) {
+                                                    for (Object sl : lvls) {
+                                                        if (sl != null) {
+                                                            invokeMethod(sl, "setDayTime", new Class<?>[]{long.class}, new Object[]{targetDt});
+                                                        }
+                                                    }
+                                                } else {
+                                                    Object playerList = invokeNoArg(server, "getPlayerList", "method_3760");
+                                                    Object playersObj = playerList != null ? invokeNoArg(playerList, "getPlayers", "method_14571") : null;
+                                                    if (playersObj instanceof java.util.List<?> list && !list.isEmpty()) {
+                                                        Object sp = list.get(0);
+                                                        Object sl = sp != null ? invokeNoArg(sp, "serverLevel", "method_51469") : null;
+                                                        if (sl != null) {
+                                                            invokeMethod(sl, "setDayTime", new Class<?>[]{long.class}, new Object[]{targetDt});
+                                                        }
+                                                    }
+                                                }
+                                            } catch (Throwable ignored) {
+                                            }
+                                        };
+                                        invokeOneArg(server, timeTask, "execute", "method_18854");
+                                    }
                                 }
                             } catch (Throwable ignored) {
                             }
                         }
                         setFloatField(player, "xRotLast", "field_3925", tpitch);
+                        neoforgeInitialPoseSynced = true;
+                        }
                         applied = true;
                         long diag = ++mirrorDiagCount;
                         if (diag == 1 || diag % 40 == 0) {
@@ -1572,8 +1703,13 @@ public final class CombinerBusAgent {
         if (idx < 0) return fallback;
         int start = idx + pat.length();
         int end = start;
-        while (end < json.length() && (Character.isDigit(json.charAt(end)) || json.charAt(end) == '-' || json.charAt(end) == '.')) {
-            end++;
+        while (end < json.length()) {
+            char ch = json.charAt(end);
+            if (Character.isDigit(ch) || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E') {
+                end++;
+            } else {
+                break;
+            }
         }
         if (end == start) return fallback;
         try {
@@ -1840,9 +1976,31 @@ public final class CombinerBusAgent {
     }
 
     private static void queuePendingNeoForgeBlockSync(int bx, int by, int bz, String blockId, String props) {
+        queuePendingNeoForgeBlockSync(bx, by, bz, blockId, props, activeSessionId, activeEpoch, latestPlayerWorldId);
+    }
+
+    private static void queuePendingNeoForgeBlockSync(
+        int bx,
+        int by,
+        int bz,
+        String blockId,
+        String props,
+        String sessionId,
+        long worldEpoch,
+        String dimensionId
+    ) {
         String key = bx + "," + by + "," + bz;
         synchronized (pendingNeoForgeBlockSyncs) {
-            pendingNeoForgeBlockSyncs.put(key, new String[]{blockId, props != null ? props : ""});
+            pendingNeoForgeBlockSyncs.put(
+                key,
+                new String[]{
+                    blockId,
+                    props != null ? props : "",
+                    sessionId != null ? sessionId : "",
+                    Long.toString(worldEpoch),
+                    dimensionId != null ? dimensionId : ""
+                }
+            );
             while (pendingNeoForgeBlockSyncs.size() > PENDING_BLOCK_SYNC_MAX) {
                 java.util.Iterator<String> it = pendingNeoForgeBlockSyncs.keySet().iterator();
                 if (!it.hasNext()) break;
@@ -1860,6 +2018,8 @@ public final class CombinerBusAgent {
             pendingNeoForgeBlockSyncs.clear();
         }
         int replayed = 0;
+        int dropped = 0;
+        String localDim = latestPlayerWorldId != null ? latestPlayerWorldId : "";
         for (java.util.Map.Entry<String, String[]> entry : batch) {
             String[] parts = entry.getKey().split(",");
             if (parts.length != 3) continue;
@@ -1868,13 +2028,24 @@ public final class CombinerBusAgent {
                 int by = Integer.parseInt(parts[1]);
                 int bz = Integer.parseInt(parts[2]);
                 String[] val = entry.getValue();
+                String sess = val.length > 2 ? val[2] : "";
+                long ep = val.length > 3 ? Long.parseLong(val[3]) : activeEpoch;
+                String dim = val.length > 4 ? val[4] : "";
+                boolean sessMismatch = sess.isEmpty() || activeSessionId.isEmpty() || !sess.equals(activeSessionId);
+                boolean epMismatch = ep != activeEpoch;
+                boolean dimMismatch = dim.isEmpty() || localDim.isEmpty() || !localDim.startsWith(dim);
+                if (sessMismatch || epMismatch || dimMismatch) {
+                    dropped++;
+                    continue;
+                }
                 applyNeoForgeMirrorBlock(bx, by, bz, val[0], val[1]);
                 replayed++;
             } catch (Throwable ignored) {
+                dropped++;
             }
         }
-        if (replayed > 0) {
-            agentLog("[CombinerBusAgent][NeoForgeMirror] Replayed " + replayed + " buffered block_sync entries on world entry");
+        if (replayed > 0 || dropped > 0) {
+            agentLog("[CombinerBusAgent][NeoForgeMirror] Flushed pending block_sync replayed=" + replayed + " dropped_stale=" + dropped);
         }
     }
 
@@ -1920,7 +2091,7 @@ public final class CombinerBusAgent {
     private static volatile CachedMethod cachedClientSetBlock;
     private static volatile CachedMethod cachedServerSetBlock;
 
-    private static Class<?> getCachedRegClass() {
+    static Class<?> getCachedRegClass() {
         Class<?> cls = cachedRegClass;
         if (cls == null) {
             cls = findLoadedClass("net.minecraft.core.registries.BuiltInRegistries", "net.minecraft.class_7923");
@@ -1938,7 +2109,7 @@ public final class CombinerBusAgent {
         return reg;
     }
 
-    private static Object getCachedBlockReg(Class<?> regClass) {
+    static Object getCachedBlockReg(Class<?> regClass) {
         Object reg = cachedBlockReg;
         if (reg == null && regClass != null) {
             reg = getStaticField(regClass, "BLOCK", "field_41175");
@@ -1947,7 +2118,7 @@ public final class CombinerBusAgent {
         return reg;
     }
 
-    private static java.lang.reflect.Method getCachedRlTryParse() {
+    static java.lang.reflect.Method getCachedRlTryParse() {
         java.lang.reflect.Method m = cachedRlTryParse;
         if (m != null) return m;
         Class<?> rlClass = cachedRlClass;
@@ -1970,7 +2141,7 @@ public final class CombinerBusAgent {
         return null;
     }
 
-    private static java.lang.reflect.Constructor<?> getCachedBlockPosCtor(Object samplePos) {
+    static java.lang.reflect.Constructor<?> getCachedBlockPosCtor(Object samplePos) {
         if (samplePos == null) return null;
         Class<?> cls = samplePos.getClass();
         CachedCtor entry = cachedBlockPosCtor;
@@ -2040,7 +2211,7 @@ public final class CombinerBusAgent {
         return null;
     }
 
-    private static Object getBlockStateFast(Object level, Object pos) {
+    static Object getBlockStateFast(Object level, Object pos) {
         if (level == null || pos == null) return null;
         Class<?> cls = level.getClass();
         CachedMethod entry = cachedLevelGetBlockState;
@@ -2060,7 +2231,7 @@ public final class CombinerBusAgent {
         return invokeOneArg(level, pos, "getBlockState", "method_8320");
     }
 
-    private static Object getBlockFast(Object blockState) {
+    static Object getBlockFast(Object blockState) {
         if (blockState == null) return null;
         Class<?> cls = blockState.getClass();
         CachedMethod entry = cachedStateGetBlock;
@@ -2080,7 +2251,7 @@ public final class CombinerBusAgent {
         return invokeNoArg(blockState, "getBlock", "method_26204");
     }
 
-    private static String resolveRegistryKeyFast(Object registry, Object entry, String fallback) {
+    static String resolveRegistryKeyFast(Object registry, Object entry, String fallback) {
         if (registry == null || entry == null) return fallback;
         Class<?> cls = registry.getClass();
         CachedMethod cached = cachedRegGetKey;
@@ -2101,8 +2272,8 @@ public final class CombinerBusAgent {
         return resolveRegistryKey(registry, entry, fallback);
     }
 
-    private static void setBlockFast(Object level, Object pos, Object state, Integer flags, boolean isServerLevel) {
-        if (level == null || pos == null || state == null) return;
+    static boolean setBlockFast(Object level, Object pos, Object state, Integer flags, boolean isServerLevel) {
+        if (level == null || pos == null || state == null) return false;
         Class<?> cls = level.getClass();
         CachedMethod entry = isServerLevel ? cachedServerSetBlock : cachedClientSetBlock;
         java.lang.reflect.Method m = (entry != null && entry.targetClass() == cls) ? entry.method() : null;
@@ -2119,12 +2290,24 @@ public final class CombinerBusAgent {
         }
         if (m != null) {
             try {
-                m.invoke(level, pos, state, flags);
-                return;
+                Object res = m.invoke(level, pos, state, flags);
+                if (res instanceof Boolean b) {
+                    return b;
+                }
+                return true;
             } catch (Throwable ignored) {
+                return false;
             }
         }
-        invokeThreeArgs(level, pos, state, flags, "setBlock", "method_8652");
+        try {
+            Object res = invokeThreeArgs(level, pos, state, flags, "setBlock", "method_8652");
+            if (res instanceof Boolean b) {
+                return b;
+            }
+            return res != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static void sampleAndSendFabricItemAndBlockOnMainThread(Object mc, SocketChannel ch) {
@@ -2237,7 +2420,8 @@ public final class CombinerBusAgent {
                                 if (prev != null && !prev.equals(cfull) && !prev.startsWith("minecraft:void_air")) {
                                     emitted++;
                                     long seq = itemBlockSeq.incrementAndGet();
-                                    appendBlockSyncJson(batch, activeSessionId, activeEpoch, cx, cy, cz, cid, cprops, seq);
+                                    boolean proxyBroken = ModBlockProxyHelper.consumeFabricProxyBroken(ckey, cid);
+                                    appendBlockSyncJson(batch, activeSessionId, activeEpoch, cx, cy, cz, cid, cprops, seq, proxyBroken);
 
                                     // Atomic paired sync for beds/doors: immediately include the partner half
                                     // in the same tick using either the new state or the previous cached state.
@@ -2262,7 +2446,8 @@ public final class CombinerBusAgent {
                                                 String nprev = fabricBlockCache.put(nkey, nfull);
                                                 if (nprev == null || !nprev.equals(nfull)) {
                                                     long nseq = itemBlockSeq.incrementAndGet();
-                                                    appendBlockSyncJson(batch, activeSessionId, activeEpoch, nx, ny, nz, nid, nprops, nseq);
+                                                    boolean nProxyBroken = ModBlockProxyHelper.consumeFabricProxyBroken(nkey, nid);
+                                                    appendBlockSyncJson(batch, activeSessionId, activeEpoch, nx, ny, nz, nid, nprops, nseq, nProxyBroken);
                                                 }
                                             }
                                         }
@@ -2282,6 +2467,18 @@ public final class CombinerBusAgent {
     }
 
     private static void applyNeoForgeMirrorBlock(int bx, int by, int bz, String blockId, String props) {
+        applyNeoForgeMirrorBlock(bx, by, bz, blockId, props, null);
+    }
+
+    private static void applyNeoForgeMirrorBlock(
+        int bx,
+        int by,
+        int bz,
+        String blockId,
+        String props,
+        java.util.function.Consumer<Boolean> ackCallback
+    ) {
+        boolean scheduled = false;
         try {
             Class<?> mcClass = findLoadedClass("net.minecraft.client.Minecraft", "net.minecraft.class_310");
             if (mcClass == null) return;
@@ -2289,6 +2486,7 @@ public final class CombinerBusAgent {
             if (mc == null) return;
 
             Runnable task = () -> {
+                boolean appliedOk = false;
                 try {
                     Object level = getFieldValue(mc, "level", "field_1687");
                     Object player = getFieldValue(mc, "player", "field_1724");
@@ -2351,6 +2549,7 @@ public final class CombinerBusAgent {
                         if (blockId.equals(currentId)) {
                             curProps = serializeBlockStateProps(currentState);
                             if ((props == null || props.isEmpty()) || props.equals(curProps)) {
+                                appliedOk = true;
                                 return;
                             }
                         }
@@ -2372,9 +2571,10 @@ public final class CombinerBusAgent {
                     // mirrored blocks (doors, beds, tall plants) don't self-break via updateShape
                     // when their partner half hasn't been applied yet on NeoForge.
                     final Integer setBlockFlags = Integer.valueOf(18);
-                    setBlockFast(level, targetPos, blockState, setBlockFlags, false);
+                    appliedOk = setBlockFast(level, targetPos, blockState, setBlockFlags, false);
                     if (pairedClearPos != null) {
-                        setBlockFast(level, pairedClearPos, blockState, setBlockFlags, false);
+                        boolean pairOk = setBlockFast(level, pairedClearPos, blockState, setBlockFlags, false);
+                        appliedOk = appliedOk && pairOk;
                     }
 
                     // Update integrated server level on the Server thread (not client thread)
@@ -2408,10 +2608,19 @@ public final class CombinerBusAgent {
                     if (blockMirrorErrorCount.incrementAndGet() <= 10) {
                         agentLog("[CombinerBusAgent][NeoForgeMirror] Client setBlock failed for " + blockId + " at (" + bx + "," + by + "," + bz + "): " + t);
                     }
+                } finally {
+                    if (ackCallback != null) {
+                        ackCallback.accept(appliedOk);
+                    }
                 }
             };
             invokeOneArg(mc, task, "execute", "method_40000");
+            scheduled = true;
         } catch (Throwable ignored) {
+        } finally {
+            if (!scheduled && ackCallback != null) {
+                ackCallback.accept(false);
+            }
         }
     }
 
@@ -2424,17 +2633,27 @@ public final class CombinerBusAgent {
         int z,
         String blockId,
         String props,
-        long seq
+        long seq,
+        boolean proxyBroken
     ) {
+        String dimId = "minecraft:overworld";
+        String lw = latestPlayerWorldId;
+        if (lw != null && !lw.isEmpty()) {
+            int at = lw.indexOf('@');
+            dimId = at > 0 ? lw.substring(0, at) : lw;
+        }
         out.append("{\"type\":\"block_sync\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"")
             .append(escapeJson(sessionId))
             .append("\",\"authority_epoch\":").append(epoch)
-            .append(",\"bx\":").append(x)
+            .append(",\"world_epoch\":").append(epoch)
+            .append(",\"dimension_id\":\"").append(escapeJson(dimId))
+            .append("\",\"bx\":").append(x)
             .append(",\"by\":").append(y)
             .append(",\"bz\":").append(z)
             .append(",\"block_id\":\"").append(escapeJson(blockId))
             .append("\",\"props\":\"").append(escapeJson(props))
-            .append("\",\"seq\":").append(seq)
+            .append("\",\"proxy_broken\":").append(proxyBroken)
+            .append(",\"seq\":").append(seq)
             .append("}\n");
     }
 
@@ -2618,6 +2837,10 @@ public final class CombinerBusAgent {
             int safeSlot = Math.max(0, Math.min(8, slot));
             Runnable task = () -> {
                 try {
+                    if (ModBlockProxyHelper.isNeoForgeUserControlling(mc, neoforgeInitialPoseSynced)) {
+                        // Do not overwrite NeoForge's hotbar or selected slot while user is building in NeoForge!
+                        return;
+                    }
                     Object player = getFieldValue(mc, "player", "field_1724");
                     if (player == null) return;
                     Class<?> regClass = findLoadedClass("net.minecraft.core.registries.BuiltInRegistries", "net.minecraft.class_7923");
@@ -2634,7 +2857,9 @@ public final class CombinerBusAgent {
                     Object clientInv = invokeNoArg(player, "getInventory", "method_31548");
                     setIntField(clientInv, safeSlot, "selected", "field_7545");
 
-                    Object mainStack = buildItemStack(itemReg, rlClass, stackClass, mainItemId, mainCount);
+                    boolean fabricMainEmpty = mainCount <= 0 || "minecraft:air".equals(mainItemId) || mainItemId == null || mainItemId.isEmpty();
+                    boolean keepNeoForgeModMain = fabricMainEmpty && clientInv != null && holdsNonVanillaModStack(itemReg, clientInv, safeSlot);
+                    Object mainStack = keepNeoForgeModMain ? null : buildItemStack(itemReg, rlClass, stackClass, mainItemId, mainCount);
                     Object offStack = buildItemStack(itemReg, rlClass, stackClass, offItemId, offCount);
 
                     if (mainStack != null) {
@@ -2652,6 +2877,10 @@ public final class CombinerBusAgent {
                             String hid = parts[i].substring(0, hash);
                             int hc = 0;
                             try { hc = Integer.parseInt(parts[i].substring(hash + 1)); } catch (NumberFormatException ignored) {}
+                            if ((hc <= 0 || "minecraft:air".equals(hid)) && holdsNonVanillaModStack(itemReg, clientInv, i)) {
+                                // Preserve Create / NeoForge-only mod items placed in empty Fabric hotbar slots!
+                                continue;
+                            }
                             Object hStack = buildItemStack(itemReg, rlClass, stackClass, hid, hc);
                             if (hStack != null) {
                                 invokeMethod(clientInv, "setItem", new Class<?>[]{int.class, stackClass}, new Object[]{i, hStack});
@@ -2671,7 +2900,8 @@ public final class CombinerBusAgent {
                                     if (sp != null) {
                                         Object spInv = invokeNoArg(sp, "getInventory", "method_31548");
                                         setIntField(spInv, safeSlot, "selected", "field_7545");
-                                        Object spMain = buildItemStack(itemReg, rlClass, stackClass, mainItemId, mainCount);
+                                        boolean keepSpModMain = fabricMainEmpty && spInv != null && holdsNonVanillaModStack(itemReg, spInv, safeSlot);
+                                        Object spMain = keepSpModMain ? null : buildItemStack(itemReg, rlClass, stackClass, mainItemId, mainCount);
                                         Object spOff = buildItemStack(itemReg, rlClass, stackClass, offItemId, offCount);
                                         if (spMain != null) invokeTwoArgs(sp, mainHand, spMain, "setItemInHand", "method_6122");
                                         if (spOff != null) invokeTwoArgs(sp, offHand, spOff, "setItemInHand", "method_6122");
@@ -2683,6 +2913,9 @@ public final class CombinerBusAgent {
                                                 String hid = parts[i].substring(0, hash);
                                                 int hc = 0;
                                                 try { hc = Integer.parseInt(parts[i].substring(hash + 1)); } catch (NumberFormatException ignored) {}
+                                                if ((hc <= 0 || "minecraft:air".equals(hid)) && holdsNonVanillaModStack(itemReg, spInv, i)) {
+                                                    continue;
+                                                }
                                                 Object hStack = buildItemStack(itemReg, rlClass, stackClass, hid, hc);
                                                 if (hStack != null) {
                                                     invokeMethod(spInv, "setItem", new Class<?>[]{int.class, stackClass}, new Object[]{i, hStack});
@@ -2702,6 +2935,17 @@ public final class CombinerBusAgent {
             invokeOneArg(mc, task, "execute", "method_40000");
         } catch (Throwable ignored) {
         }
+    }
+
+    private static boolean holdsNonVanillaModStack(Object itemReg, Object inv, int slot) {
+        if (itemReg == null || inv == null) return false;
+        Object st = invokeMethod(inv, "getItem", new Class<?>[]{int.class}, new Object[]{slot});
+        if (st == null) st = invokeMethod(inv, "method_5438", new Class<?>[]{int.class}, new Object[]{slot});
+        if (st == null) return false;
+        int cnt = resolveStackCount(st);
+        if (cnt <= 0) return false;
+        String id = resolveStackItemId(itemReg, st);
+        return ModBlockProxyHelper.isNonVanillaId(id);
     }
 
     private static void setIntField(Object target, int value, String... names) {
@@ -2790,24 +3034,19 @@ public final class CombinerBusAgent {
                 "com.simibubi.create.content.kinetics.base.KineticBlockEntity",
                 "com.simibubi.create.content.kinetics.base.KineticBlockEntity"
             );
-            if (kbeClass == null) {
-                if (!createProbeReported) {
-                    createProbeReported = true;
-                    String probe = String.format(
-                        "{\"type\":\"mechanical_probe\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"create_runtime_present\":false}\n",
-                        escapeJson(activeSessionId), activeEpoch
-                    );
-                    writeLine(ch, probe);
-                }
-                return;
-            }
-            if (!createProbeReported) {
+            boolean createPresentNow = kbeClass != null;
+            if (createProbeLast == null || createProbeLast.booleanValue() != createPresentNow) {
+                createProbeLast = Boolean.valueOf(createPresentNow);
                 createProbeReported = true;
                 String probe = String.format(
-                    "{\"type\":\"mechanical_probe\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"create_runtime_present\":true}\n",
-                    escapeJson(activeSessionId), activeEpoch
+                    "{\"type\":\"mechanical_probe\",\"broadcast\":true,\"loader\":\"%s\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"create_runtime_present\":%s}\n",
+                    escapeJson(activeLoader), escapeJson(activeSessionId), activeEpoch, createPresentNow
                 );
                 writeLine(ch, probe);
+                agentLog("[CombinerBusAgent][" + activeLoader + "] Create probe create_runtime_present=" + createPresentNow);
+            }
+            if (kbeClass == null) {
+                return;
             }
 
             if (!fabricMechSampling.compareAndSet(false, true)) {
@@ -2834,8 +3073,10 @@ public final class CombinerBusAgent {
                     int px = toInt(invokeNoArg(origin, "getX", "method_10263"));
                     int py = toInt(invokeNoArg(origin, "getY", "method_10264"));
                     int pz = toInt(invokeNoArg(origin, "getZ", "method_10260"));
-                    Class<?> bpClass = origin.getClass();
-                    java.lang.reflect.Constructor<?> bpCtor = bpClass.getConstructor(int.class, int.class, int.class);
+                    java.lang.reflect.Constructor<?> bpCtor = getCachedBlockPosCtor(origin);
+                    if (bpCtor == null) return;
+                    Class<?> regClass = findLoadedClass("net.minecraft.core.registries.BuiltInRegistries", "net.minecraft.class_7923");
+                    Object blockReg = getCachedBlockReg(regClass);
 
                     int found = 0;
                     for (int dx = -6; dx <= 6 && found < 8; dx++) {
@@ -2845,6 +3086,14 @@ public final class CombinerBusAgent {
                                 Object be = invokeOneArg(level, pos, "getBlockEntity", "method_8321");
                                 if (be != null && kbeClass.isInstance(be)) {
                                     found++;
+                                    String kBlockId = "create:kinetic";
+                                    if (blockReg != null) {
+                                        Object bstate = invokeNoArg(be, "getBlockState", "method_11010");
+                                        Object bobj = bstate != null ? getBlockFast(bstate) : null;
+                                        if (bobj != null) {
+                                            kBlockId = resolveRegistryKeyFast(blockReg, bobj, "create:kinetic");
+                                        }
+                                    }
                                     float rpm = toFloat(invokeNoArg(be, "getSpeed", "getSpeed"));
                                     float stress = toFloat(invokeNoArg(be, "calculateStressApplied", "calculateStressApplied"));
                                     float capacity = toFloat(invokeNoArg(be, "calculateAddedStressCapacity", "calculateAddedStressCapacity"));
@@ -2852,8 +3101,8 @@ public final class CombinerBusAgent {
                                     String sid = "create@" + (px + dx) + "," + (py + dy) + "," + (pz + dz);
                                     long seq = mechanicalSeq.incrementAndGet();
                                     String msg = String.format(java.util.Locale.ROOT,
-                                        "{\"type\":\"mechanical_state\",\"broadcast\":true,\"loader\":\"fabric\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"structure_id\":\"%s\",\"rpm\":%.2f,\"stress_su\":%.2f,\"capacity_su\":%.2f,\"overstressed\":%s,\"seq\":%d}\n",
-                                        escapeJson(activeSessionId), activeEpoch, escapeJson(sid), rpm, stress, capacity, overstressed, seq
+                                        "{\"type\":\"mechanical_state\",\"broadcast\":true,\"loader\":\"%s\",\"session_id\":\"%s\",\"authority_epoch\":%d,\"structure_id\":\"%s\",\"block_id\":\"%s\",\"rpm\":%.2f,\"stress_su\":%.2f,\"capacity_su\":%.2f,\"overstressed\":%s,\"seq\":%d}\n",
+                                        escapeJson(activeLoader), escapeJson(activeSessionId), activeEpoch, escapeJson(sid), escapeJson(kBlockId), rpm, stress, capacity, overstressed, seq
                                     );
                                     writeLine(ch, msg);
                                 }

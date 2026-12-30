@@ -159,6 +159,7 @@ final class NonActivatingOverlayPanel: NSPanel {
 final class OverlayNativeWindowHost {
     let window: NSWindow
     private let canvas: OverlayNativeCanvasView
+    private let craftDrawer: CraftDrawerView
 
     init(initial: OverlayWindow) {
         let frame = Self.toAppKitFrame(
@@ -187,6 +188,18 @@ final class OverlayNativeWindowHost {
             labelText: "Overlay: \(initial.id) (\(initial.kind.rawValue))"
         )
         view.autoresizingMask = [.width, .height]
+        let drawerWidth = min(280, max(200, frame.size.width - 16))
+        let drawer = CraftDrawerView(
+            frame: NSRect(
+                x: max(8, frame.size.width - drawerWidth - 8),
+                y: 8,
+                width: drawerWidth,
+                height: max(120, frame.size.height - 16)
+            )
+        )
+        drawer.autoresizingMask = [.minXMargin, .height]
+        view.addSubview(drawer)
+
         win.contentView = view
         win.setFrame(frame, display: true)
 
@@ -198,6 +211,7 @@ final class OverlayNativeWindowHost {
 
         self.window = win
         self.canvas = view
+        self.craftDrawer = drawer
     }
 
     func setFrame(x: Double, y: Double, width: Double, height: Double) {
@@ -229,6 +243,19 @@ final class OverlayNativeWindowHost {
             canvas.labelText = clamped
             canvas.needsDisplay = true
         }
+    }
+
+    func setCraftDrawerVisible(_ visible: Bool) {
+        craftDrawer.isDrawerVisible = visible
+    }
+
+    func setCraftDrawerItems(_ items: [CraftDrawerItem], bridgeEnabled: Bool) {
+        craftDrawer.craftBridgeEnabled = bridgeEnabled
+        craftDrawer.items = items
+    }
+
+    func setCraftIntentHandler(_ handler: @escaping (CraftIntentPayload) -> Void) {
+        craftDrawer.onCraftIntent = handler
     }
 
     func syncInto(_ model: inout OverlayWindow) {

@@ -46,6 +46,75 @@ public final class ContainerSyncBridge {
 
     private ContainerSyncBridge() {}
 
+    /**
+     * Full identity for cross-process container mirroring.
+     * {@code menuId} is strictly auxiliary and never sufficient on its own.
+     */
+    public static final class ContainerIdentity {
+        public final String sessionId;
+        public final long worldEpoch;
+        public final String dimensionId;
+        public final String containerType;
+        public final boolean hasPos;
+        public final int x;
+        public final int y;
+        public final int z;
+        public final long generation;
+        public final int menuId; // auxiliary only
+
+        public ContainerIdentity(
+            String sessionId,
+            long worldEpoch,
+            String dimensionId,
+            String containerType,
+            boolean hasPos,
+            int x,
+            int y,
+            int z,
+            long generation,
+            int menuId
+        ) {
+            this.sessionId = sessionId == null ? "" : sessionId;
+            this.worldEpoch = worldEpoch;
+            this.dimensionId = dimensionId == null ? "" : dimensionId;
+            this.containerType = containerType == null ? "" : containerType;
+            this.hasPos = hasPos;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.generation = generation;
+            this.menuId = menuId;
+        }
+
+        public boolean matchesTarget(ContainerIdentity other) {
+            if (other == null) return false;
+            if (this.sessionId.isEmpty() || !this.sessionId.equals(other.sessionId)) return false;
+            if (this.worldEpoch != other.worldEpoch) return false;
+            if (this.dimensionId.isEmpty() || !this.dimensionId.equals(other.dimensionId)) return false;
+            if (this.containerType.isEmpty() || !this.containerType.equals(other.containerType)) return false;
+            if (this.hasPos != other.hasPos) return false;
+            if (this.hasPos && (this.x != other.x || this.y != other.y || this.z != other.z)) return false;
+            return this.generation == other.generation;
+        }
+    }
+
+    /**
+     * Fail-closed identity guard before applying any mirror snapshot/delta.
+     * Rejects mismatched identity even when {@code incomingSeq > currentSeq}.
+     */
+    public static boolean validateMirrorIdentity(
+        ContainerIdentity activeMirror,
+        ContainerIdentity incoming,
+        boolean fabricClosed,
+        long incomingSeq,
+        long currentSeq
+    ) {
+        if (fabricClosed) return false;
+        if (activeMirror == null || incoming == null) return false;
+        if (!activeMirror.matchesTarget(incoming)) return false;
+        return incomingSeq >= currentSeq;
+    }
+
     public static final class SlotItem {
         public final int slot;
         public final String itemId;
@@ -362,6 +431,22 @@ public final class ContainerSyncBridge {
         }
     }
 
+    private static volatile ContainerIdentity mirrorOpenIdentity = null;
+
+    private static ContainerIdentity parseIdentityFromJson(String json) {
+        String sessionId = extractJsonString(json, "session_id");
+        long worldEpoch = extractJsonLong(json, "world_epoch", extractJsonLong(json, "authority_epoch", 0L));
+        String dimId = extractJsonString(json, "dimension_id");
+        String containerType = extractJsonString(json, "container_type");
+        boolean hasPos = json.contains("\"bx\":") && json.contains("\"by\":") && json.contains("\"bz\":");
+        int x = hasPos ? (int) extractJsonLong(json, "bx", 0L) : 0;
+        int y = hasPos ? (int) extractJsonLong(json, "by", 0L) : 0;
+        int z = hasPos ? (int) extractJsonLong(json, "bz", 0L) : 0;
+        long gen = extractJsonLong(json, "generation", 0L);
+        int menuId = (int) extractJsonLong(json, "menu_id", -1L);
+        return new ContainerIdentity(sessionId, worldEpoch, dimId, containerType, hasPos, x, y, z, gen, menuId);
+    }
+
     /**
      * Mirror-side (NeoForge) inbound handler for container_snapshot / container_delta / container_close.
      */
@@ -371,8 +456,16 @@ public final class ContainerSyncBridge {
             String cid = extractJsonString(inbound, "container_id");
             int maxSlots = (int) extractJsonLong(inbound, "max_slots", 27L);
             long seq = extractJsonLong(inbound, "seq", 0L);
+            ContainerIdentity incoming = parseIdentityFromJson(inbound);
+            if (mirrorOpenIdentity != null && !incoming.sessionId.isEmpty() && !mirrorOpenIdentity.matchesTarget(incoming)) {
+                CombinerBusAgent.agentLog("[ContainerSyncBridge][NeoForgeMirror] Rejected container_snapshot: identity mismatch cid=" + cid + " seq=" + seq);
+                return true;
+            }
             List<SlotItem> slots = parseSlotArray(inbound, "slots");
             if (applyMirrorSnapshot(cid, maxSlots, seq, slots)) {
+                if (!incoming.sessionId.isEmpty()) {
+                    mirrorOpenIdentity = incoming;
+                }
                 scheduleNeoForgeMenuMirror(mirrorMaxSlots, new TreeMap<>(mirrorSlots));
             }
             return true;
@@ -380,6 +473,12 @@ public final class ContainerSyncBridge {
         if (inbound.contains("\"type\":\"container_delta\"")) {
             String cid = extractJsonString(inbound, "container_id");
             long seq = extractJsonLong(inbound, "seq", 0L);
+            ContainerIdentity incoming = parseIdentityFromJson(inbound);
+            if (mirrorOpenIdentity != null && !incoming.sessionId.isEmpty()
+                && !validateMirrorIdentity(mirrorOpenIdentity, incoming, false, seq, mirrorLastSeq)) {
+                CombinerBusAgent.agentLog("[ContainerSyncBridge][NeoForgeMirror] Rejected container_delta: identity mismatch cid=" + cid + " seq=" + seq);
+                return true;
+            }
             List<SlotItem> changes = parseSlotArray(inbound, "changes");
             if (applyMirrorDelta(cid, seq, changes)) {
                 scheduleNeoForgeMenuMirror(mirrorMaxSlots, new TreeMap<>(mirrorSlots));
@@ -389,9 +488,18 @@ public final class ContainerSyncBridge {
         if (inbound.contains("\"type\":\"container_close\"")) {
             String cid = extractJsonString(inbound, "container_id");
             long seq = extractJsonLong(inbound, "seq", 0L);
+            ContainerIdentity incoming = parseIdentityFromJson(inbound);
+            if (mirrorOpenIdentity != null && !incoming.sessionId.isEmpty()
+                && !mirrorOpenIdentity.matchesTarget(incoming)) {
+                CombinerBusAgent.agentLog("[ContainerSyncBridge][NeoForgeMirror] Rejected container_close: identity mismatch cid=" + cid + " seq=" + seq);
+                return true;
+            }
             int prevMax = mirrorMaxSlots;
-            if (applyMirrorClose(cid, seq) && prevMax > 0) {
-                scheduleNeoForgeMenuMirror(prevMax, new TreeMap<>());
+            if (applyMirrorClose(cid, seq)) {
+                mirrorOpenIdentity = null;
+                if (prevMax > 0) {
+                    scheduleNeoForgeMenuMirror(prevMax, new TreeMap<>());
+                }
             }
             return true;
         }
@@ -551,7 +659,11 @@ public final class ContainerSyncBridge {
 
     private static String escapeJson(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\").replace("\"", "\\\"");
+        return s.replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t");
     }
 
     private static String extractJsonString(String json, String key) {

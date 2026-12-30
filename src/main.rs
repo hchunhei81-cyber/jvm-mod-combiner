@@ -2,11 +2,14 @@
 
 mod combat_drop_sync;
 mod container_sync;
+mod craft_bridge;
 mod diagnostics;
 mod display_geometry;
 mod display_topology;
 mod fusion_resilience;
 mod log_hub;
+mod mc_version_profile;
+mod primary_window;
 mod mechanical_gui_mirror;
 mod mechanical_panel;
 mod mod_detect;
@@ -463,9 +466,38 @@ fn set_property(env: &mut jni::Env, key: &str, value: &str) {
     .unwrap();
 }
 
+fn resolve_fabric_game_jar(
+    sandbox_dir: &Path,
+    mc_root: &Path,
+    prism_libs: &Path,
+    mc_version: &str,
+) -> PathBuf {
+    if mc_version == "1.21.4" {
+        let sandbox_jar = sandbox_dir.join("minecraft-client.jar");
+        if sandbox_jar.is_file() {
+            return sandbox_jar;
+        }
+    }
+    let mc_ver_jar = mc_root
+        .join("versions")
+        .join(mc_version)
+        .join(format!("{mc_version}.jar"));
+    if mc_ver_jar.is_file() {
+        return mc_ver_jar;
+    }
+    let prism_client_jar = prism_libs.join(format!(
+        "com/mojang/minecraft/{mc_version}/minecraft-{mc_version}-client.jar"
+    ));
+    if prism_client_jar.is_file() {
+        return prism_client_jar;
+    }
+    sandbox_dir.join("minecraft-client.jar")
+}
+
 fn build_classpath(is_forge: bool, sandbox_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mc_root =
-        PathBuf::from(env::var("HOME").unwrap()).join("Library/Application Support/minecraft");
+    let home = PathBuf::from(env::var("HOME").unwrap());
+    let mc_root = home.join("Library/Application Support/minecraft");
+    let prism_libs = home.join("Library/Application Support/PrismLauncher/libraries");
     let mut legacy_cp: Vec<PathBuf> = Vec::new();
     let mut bootstrap_cp: Vec<PathBuf> = Vec::new();
     let mut legacy_cp_seen: HashSet<PathBuf> = HashSet::new();
@@ -521,11 +553,25 @@ fn build_classpath(is_forge: bool, sandbox_dir: &Path) -> (Vec<PathBuf>, Vec<Pat
     } else {
         // Fabric: resolve vanilla + Fabric dependencies from the merged
         // Mojang-style profile. Do not inject obsolete flat ASM/Mixin JARs.
-        let v_json = sandbox_dir.join("1.21.4.json");
+        let mc_version = std::env::var("MC_VERSION")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "1.21.4".to_string());
+        let sandbox_json = sandbox_dir.join(format!("{mc_version}.json"));
+        let using_merged_sandbox_json = sandbox_json.is_file();
+        let v_json = if using_merged_sandbox_json {
+            sandbox_json
+        } else {
+            mc_root
+                .join("versions")
+                .join(&mc_version)
+                .join(format!("{mc_version}.json"))
+        };
         let dirs = vec![
             sandbox_dir.to_path_buf(),
             sandbox_dir.join("mc_libraries"),
             mc_root.join("libraries"),
+            prism_libs.clone(),
         ];
 
         for p in resolve_classpath(&v_json, &dirs) {
@@ -533,7 +579,47 @@ fn build_classpath(is_forge: bool, sandbox_dir: &Path) -> (Vec<PathBuf>, Vec<Pat
             push_unique_ordered(&mut bootstrap_cp, &mut bootstrap_cp_seen, p);
         }
 
-        let mc_jar = sandbox_dir.join("minecraft-client.jar");
+        // When using a vanilla version JSON (no pre-merged sandbox/<version>.json),
+        // inject the Fabric Loader runtime + version-matched Intermediary mappings.
+        if !using_merged_sandbox_json {
+            let intermediary_rel =
+                format!("net/fabricmc/intermediary/{mc_version}/intermediary-{mc_version}.jar");
+            let fabric_core_rels = [
+                "org/ow2/asm/asm/9.10.1/asm-9.10.1.jar",
+                "org/ow2/asm/asm-analysis/9.10.1/asm-analysis-9.10.1.jar",
+                "org/ow2/asm/asm-commons/9.10.1/asm-commons-9.10.1.jar",
+                "org/ow2/asm/asm-tree/9.10.1/asm-tree-9.10.1.jar",
+                "org/ow2/asm/asm-util/9.10.1/asm-util-9.10.1.jar",
+                "net/fabricmc/sponge-mixin/0.17.4+mixin.0.8.7/sponge-mixin-0.17.4+mixin.0.8.7.jar",
+                intermediary_rel.as_str(),
+            ];
+            for rel in fabric_core_rels {
+                if let Some(found) = find_local(rel, &dirs) {
+                    push_unique_ordered(&mut legacy_cp, &mut legacy_cp_seen, found.clone());
+                    push_unique_ordered(&mut bootstrap_cp, &mut bootstrap_cp_seen, found);
+                } else {
+                    eprintln!("[fabric] WARNING: Fabric runtime JAR missing: {rel}");
+                }
+            }
+            let loader_found = find_local(
+                "net/fabricmc/fabric-loader/0.19.5/fabric-loader-0.19.5.jar",
+                &dirs,
+            )
+            .or_else(|| {
+                find_local(
+                    "net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar",
+                    &dirs,
+                )
+            });
+            if let Some(found) = loader_found {
+                push_unique_ordered(&mut legacy_cp, &mut legacy_cp_seen, found.clone());
+                push_unique_ordered(&mut bootstrap_cp, &mut bootstrap_cp_seen, found);
+            } else {
+                eprintln!("[fabric] WARNING: fabric-loader JAR missing");
+            }
+        }
+
+        let mc_jar = resolve_fabric_game_jar(sandbox_dir, &mc_root, &prism_libs, &mc_version);
 
         push_unique_ordered(&mut legacy_cp, &mut legacy_cp_seen, mc_jar.clone());
         push_unique_ordered(&mut bootstrap_cp, &mut bootstrap_cp_seen, mc_jar);
@@ -1449,8 +1535,16 @@ fn build_neoforge_command(
 ) -> Result<std::process::Command, String> {
     use std::process::Command;
 
-    const PROFILE_ID: &str = "neoforge-21.4.161";
-    const MC_VERSION: &str = "1.21.4";
+    let mc_version_env = std::env::var("MC_VERSION")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "1.21.4".to_string());
+    let explicit_profile_env = std::env::var("NEOFORGE_PROFILE")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    #[allow(non_snake_case)]
+    let MC_VERSION: &str = mc_version_env.as_str();
 
     fn append_profile_args(value: &Value, output: &mut Vec<String>, allow_features: bool) {
         match value {
@@ -1503,6 +1597,79 @@ fn build_neoforge_command(
 
     let mc_root = home.join("Library/Application Support/minecraft");
     let libraries_dir = mc_root.join("libraries");
+    let prism_root = home.join("Library/Application Support/PrismLauncher");
+    let prism_libraries_dir = prism_root.join("libraries");
+
+    let profile_id_env = match explicit_profile_env {
+        Some(p) => {
+            if p.starts_with("neoforge-") {
+                p
+            } else {
+                format!("neoforge-{p}")
+            }
+        }
+        None => {
+            if MC_VERSION == "1.21.4" {
+                "neoforge-21.4.161".to_string()
+            } else {
+                // Auto-pick the newest matching NeoForge 21.<patch>.* across PrismLauncher and minecraft/versions.
+                let expected_nf_prefix = MC_VERSION
+                    .strip_prefix("1.")
+                    .map(|rest| format!("{rest}."))
+                    .unwrap_or_default();
+                let mut best_ver: Option<(Vec<u32>, String)> = None;
+                let mut consider_ver = |ver_str: &str| {
+                    if !expected_nf_prefix.is_empty() && !ver_str.starts_with(&expected_nf_prefix) {
+                        return;
+                    }
+                    let parsed: Option<Vec<u32>> = ver_str
+                        .split('.')
+                        .map(|seg| seg.parse::<u32>().ok())
+                        .collect();
+                    if let Some(nums) = parsed {
+                        let replace = match &best_ver {
+                            None => true,
+                            Some((cur_nums, _)) => nums > *cur_nums,
+                        };
+                        if replace {
+                            best_ver = Some((nums, format!("neoforge-{ver_str}")));
+                        }
+                    }
+                };
+                if let Ok(entries) =
+                    fs::read_dir(prism_libraries_dir.join("net/neoforged/neoforge"))
+                {
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            if entry
+                                .path()
+                                .join(format!("neoforge-{name}-installer.jar"))
+                                .is_file()
+                            {
+                                consider_ver(name);
+                            }
+                        }
+                    }
+                }
+                if let Ok(entries) = fs::read_dir(mc_root.join("versions")) {
+                    for entry in entries.flatten() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            if let Some(rest) = name.strip_prefix("neoforge-") {
+                                if entry.path().join(format!("{name}.json")).is_file() {
+                                    consider_ver(rest);
+                                }
+                            }
+                        }
+                    }
+                }
+                best_ver
+                    .map(|(_, id)| id)
+                    .unwrap_or_else(|| "neoforge-21.4.161".to_string())
+            }
+        }
+    };
+    #[allow(non_snake_case)]
+    let PROFILE_ID: &str = profile_id_env.as_str();
 
     let profile_path = mc_root
         .join("versions")
@@ -1514,13 +1681,6 @@ fn build_neoforge_command(
         .join(MC_VERSION)
         .join(format!("{}.json", MC_VERSION));
 
-    if !profile_path.is_file() {
-        return Err(format!(
-            "NeoForge profile 不存在: {}",
-            profile_path.display()
-        ));
-    }
-
     if !vanilla_path.is_file() {
         return Err(format!(
             "Minecraft profile 不存在: {}",
@@ -1528,13 +1688,39 @@ fn build_neoforge_command(
         ));
     }
 
-    let profile: Value = match fs::read_to_string(&profile_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-    {
-        Some(v) => v,
-        None => return Err("NeoForge JSON 解析失败".to_string()),
-    };
+    let (profile, active_libraries_dir, fallback_libraries_dir): (Value, &Path, &Path) =
+        if profile_path.is_file() {
+            let v: Value = fs::read_to_string(&profile_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .ok_or_else(|| "NeoForge JSON 解析失败".to_string())?;
+            (v, &libraries_dir, &prism_libraries_dir)
+        } else {
+            let nf_ver = PROFILE_ID.strip_prefix("neoforge-").unwrap_or(PROFILE_ID);
+            let installer_jar = prism_libraries_dir.join(format!(
+                "net/neoforged/neoforge/{nf_ver}/neoforge-{nf_ver}-installer.jar"
+            ));
+            if !installer_jar.is_file() {
+                return Err(format!(
+                    "NeoForge profile 不存在: {} (也未在 PrismLauncher 找到 {})",
+                    profile_path.display(),
+                    installer_jar.display()
+                ));
+            }
+            let file = fs::File::open(&installer_jar)
+                .map_err(|e| format!("无法打开 NeoForge installer JAR: {e}"))?;
+            let mut archive = zip::ZipArchive::new(file)
+                .map_err(|e| format!("无法解析 NeoForge installer JAR: {e}"))?;
+            let mut entry = archive
+                .by_name("version.json")
+                .map_err(|e| format!("NeoForge installer JAR 缺少 version.json: {e}"))?;
+            let mut json_text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut json_text)
+                .map_err(|e| format!("读取 NeoForge version.json 失败: {e}"))?;
+            let v: Value = serde_json::from_str(&json_text)
+                .map_err(|e| format!("解析 NeoForge installer version.json 失败: {e}"))?;
+            (v, &prism_libraries_dir, &libraries_dir)
+        };
 
     let vanilla: Value = match fs::read_to_string(&vanilla_path)
         .ok()
@@ -1571,7 +1757,17 @@ fn build_neoforge_command(
         None => return Err("原版 profile 缺少 assetIndex.id".to_string()),
     };
 
-    let assets_root = mc_root.join("assets");
+    let assets_root = {
+        let mc_assets = mc_root.join("assets");
+        let mc_index = mc_assets.join("indexes").join(format!("{asset_index}.json"));
+        let prism_assets = prism_root.join("assets");
+        let prism_index = prism_assets.join("indexes").join(format!("{asset_index}.json"));
+        if !mc_index.is_file() && prism_index.is_file() {
+            prism_assets
+        } else {
+            mc_assets
+        }
+    };
     let natives_dir = sandbox_dir.join("natives");
 
     if let Err(e) = fs::create_dir_all(&natives_dir) {
@@ -1608,6 +1804,17 @@ fn build_neoforge_command(
         all_libraries.push(lib);
     }
 
+    let expected_asm_suffix = profile
+        .get("libraries")
+        .and_then(Value::as_array)
+        .and_then(|libs| {
+            libs.iter().find_map(|lib| {
+                let n = lib.get("name").and_then(Value::as_str)?;
+                n.strip_prefix("org.ow2.asm:asm:").map(|ver| format!(":{ver}"))
+            })
+        })
+        .unwrap_or_else(|| ":9.8".to_string());
+
     for lib in all_libraries {
         if !rules_allow(lib) {
             continue;
@@ -1615,9 +1822,9 @@ fn build_neoforge_command(
 
         let name = lib.get("name").and_then(Value::as_str).unwrap_or("");
 
-        // NeoForge 21.4.161 requires ASM 9.8.
-        // Exclude older ASM artifacts inherited from Minecraft 1.21.4.
-        if name.starts_with("org.ow2.asm:") && !name.ends_with(":9.8") {
+        // Keep only the ASM version declared by this NeoForge profile and skip
+        // older ASM artifacts inherited from vanilla Minecraft.
+        if name.starts_with("org.ow2.asm:") && !name.ends_with(&expected_asm_suffix) {
             eprintln!("[neoforge] Skip incompatible ASM dependency: {}", name);
             continue;
         }
@@ -1630,34 +1837,82 @@ fn build_neoforge_command(
 
         if is_native {
             if let Some(relative) = artifact_path {
-                let path = libraries_dir.join(relative);
-                if path.is_file() && native_jars_seen.insert(path.clone()) {
-                    native_jars.push(path);
-                } else if !path.is_file() {
-                    eprintln!("[neoforge] WARNING: native JAR 不存在: {}", path.display());
+                let primary = active_libraries_dir.join(relative);
+                let fallback = fallback_libraries_dir.join(relative);
+                let sandbox_fb = sandbox_dir.join("mc_libraries").join(relative);
+                let resolved = if primary.is_file() {
+                    Some(primary)
+                } else if fallback.is_file() {
+                    Some(fallback)
+                } else if sandbox_fb.is_file() {
+                    Some(sandbox_fb)
+                } else {
+                    None
+                };
+                if let Some(path) = resolved {
+                    if native_jars_seen.insert(path.clone()) {
+                        native_jars.push(path);
+                    }
+                } else {
+                    eprintln!(
+                        "[neoforge] WARNING: native JAR 不存在: {}",
+                        active_libraries_dir.join(relative).display()
+                    );
                 }
             }
             continue;
         }
 
         if let Some(relative) = artifact_path {
-            let path = libraries_dir.join(relative);
+            let primary = active_libraries_dir.join(relative);
+            let fallback = fallback_libraries_dir.join(relative);
+            let sandbox_fb = sandbox_dir.join("mc_libraries").join(relative);
+            let resolved = if primary.is_file() {
+                Some(primary)
+            } else if fallback.is_file() {
+                Some(fallback)
+            } else if sandbox_fb.is_file() {
+                Some(sandbox_fb)
+            } else {
+                None
+            };
 
-            if path.is_file() {
+            if let Some(path) = resolved {
                 let value = path.to_string_lossy().to_string();
                 push_unique_ordered(&mut classpath, &mut classpath_seen, value);
             } else {
-                eprintln!("[neoforge] WARNING: dependency 缺失: {}", path.display());
+                eprintln!(
+                    "[neoforge] WARNING: dependency 缺失: {}",
+                    active_libraries_dir.join(relative).display()
+                );
             }
         }
     }
 
-    // NeoForge 21.4.161 requires the SRG-mapped Minecraft client.
-    // The vanilla official client JAR is not a substitute.
-    let minecraft_client = libraries_dir
-        .join("net/minecraft/client/1.21.4-20241203.161809/client-1.21.4-20241203.161809-srg.jar");
+    // NeoForge requires the version-matched SRG-mapped Minecraft client JAR.
+    let neoform_version = profile
+        .pointer("/arguments/game")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.windows(2).find_map(|pair| {
+                if pair[0].as_str() == Some("--fml.neoFormVersion") {
+                    pair[1].as_str()
+                } else {
+                    None
+                }
+            })
+        });
+    let srg_rel = match neoform_version {
+        Some(nf_ver) => format!(
+            "net/minecraft/client/{MC_VERSION}-{nf_ver}/client-{MC_VERSION}-{nf_ver}-srg.jar"
+        ),
+        None => "net/minecraft/client/1.21.4-20241203.161809/client-1.21.4-20241203.161809-srg.jar"
+            .to_string(),
+    };
+    let minecraft_client = libraries_dir.join(&srg_rel);
+    let prism_minecraft_client = prism_libraries_dir.join(&srg_rel);
 
-    if !minecraft_client.is_file() {
+    if !minecraft_client.is_file() && !prism_minecraft_client.is_file() {
         return Err(format!(
             "NeoForge Minecraft SRG client JAR 不存在: {}",
             minecraft_client.display()
@@ -1703,7 +1958,10 @@ fn build_neoforge_command(
     let classpath_string = classpath.join(":");
 
     let vars = [
-        ("${library_directory}", libraries_dir.to_str().unwrap_or("")),
+        (
+            "${library_directory}",
+            active_libraries_dir.to_str().unwrap_or(""),
+        ),
         ("${classpath_separator}", ":"),
         ("${classpath}", classpath_string.as_str()),
         ("${natives_directory}", natives_dir.to_str().unwrap_or("")),
@@ -1727,14 +1985,38 @@ fn build_neoforge_command(
         eprintln!("[neoforge] WARNING: JVM 参数中没有 -XstartOnFirstThread");
     }
 
-    // 检查模块路径中的文件是否存在。
+    // 检查模块路径中的文件是否存在（支持跨库目录自动回退）。
     if let Some(index) = jvm_args.iter().position(|a| a == "-p") {
-        if let Some(module_path) = jvm_args.get(index + 1) {
+        if let Some(module_path) = jvm_args.get(index + 1).cloned() {
+            let mut resolved_entries: Vec<String> = Vec::new();
             for entry in module_path.split(':') {
-                if !entry.is_empty() && !Path::new(entry).is_file() {
+                if entry.is_empty() {
+                    continue;
+                }
+                let p = Path::new(entry);
+                if p.is_file() {
+                    resolved_entries.push(entry.to_string());
+                    continue;
+                }
+                let rel_opt = p.strip_prefix(active_libraries_dir).ok();
+                let alt = rel_opt.and_then(|rel| {
+                    let fb1 = fallback_libraries_dir.join(rel);
+                    let fb2 = sandbox_dir.join("mc_libraries").join(rel);
+                    if fb1.is_file() {
+                        Some(fb1)
+                    } else if fb2.is_file() {
+                        Some(fb2)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(found) = alt {
+                    resolved_entries.push(found.to_string_lossy().to_string());
+                } else {
                     return Err(format!("模块路径 JAR 不存在: {entry}"));
                 }
             }
+            jvm_args[index + 1] = resolved_entries.join(":");
         } else {
             return Err("-p 后缺少模块路径".to_string());
         }
@@ -1824,6 +2106,7 @@ fn build_neoforge_command(
 
     let mut cmd = Command::new(&java);
     cmd.current_dir(&mc_root);
+    cmd.arg(format!("-Dcombiner.mc.version={MC_VERSION}"));
     cmd.arg(window_runtime.java_property_arg());
     cmd.arg(
         window_runtime
@@ -5455,6 +5738,17 @@ fn main() {
 
     if is_fusion {
         println!("=== 启动双沙盒 Fusion 模式 ===");
+        let primary_window = match primary_window::from_env() {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[Fusion] {err}; refusing to start (fail-closed)");
+                std::process::exit(2);
+            }
+        };
+        eprintln!(
+            "[Fusion][PrimaryWindow] primary={} (Overlay HUD anchor only; processes/authority/gates unchanged)",
+            primary_window.loader()
+        );
         start_data_bus().expect("[DataBus] Fusion 父进程无法启动 UDS DataBus");
         let current_dir = env::current_dir().unwrap();
         let sandbox_dir = current_dir.join("sandbox");
@@ -6254,6 +6548,9 @@ fn main() {
                             }
                         }
 
+                        // Branch-B seam: Overlay HUD anchors to the PRIMARY_WINDOW loader's window
+                        // (default fabric == previous behaviour). Fabric binding bookkeeping stays
+                        // independent of which window is primary.
                         if let Some(fabric_win) = registered_windows
                             .iter()
                             .find(|r| r.loader.as_deref() == Some("fabric"))
@@ -6262,22 +6559,30 @@ fn main() {
                                 "fabric",
                                 fabric_win.window.title.as_deref(),
                             );
-                            let b = fabric_win.window.bounds.clone();
-                            let is_fullscreen = window_discovery::is_window_fullscreen(&b);
-                            let rebuilt = resilience.update_window_binding(
+                            let fb = fabric_win.window.bounds.clone();
+                            let fabric_fullscreen = window_discovery::is_window_fullscreen(&fb);
+                            let fabric_rebuilt = resilience.update_window_binding(
                                 "fabric",
                                 fabric_win.window.pid,
                                 fabric_win.window.window_id,
-                                is_fullscreen,
+                                fabric_fullscreen,
                                 true,
                             );
-                            if rebuilt {
+                            if fabric_rebuilt {
                                 eprintln!(
                                     "[Fusion][Window] Fabric window rebuilt pid={} id={}",
                                     fabric_win.window.pid, fabric_win.window.window_id
                                 );
                                 resilience.write_session_snapshot(&session_snapshot_path);
                             }
+                        }
+
+                        if let Some(hud_win) = registered_windows
+                            .iter()
+                            .find(|r| r.loader.as_deref() == Some(primary_window.loader()))
+                        {
+                            let b = hud_win.window.bounds.clone();
+                            let is_fullscreen = window_discovery::is_window_fullscreen(&b);
 
                             if !overlay_hud.registered {
                                 match overlay_supervisor.register_window(
@@ -6340,9 +6645,10 @@ fn main() {
                                     mechanical_panel::MechanicalPanelState::default_expanded();
                                 let mech_vm =
                                     if let Some(rs) = data_bus::mechanical_mirror_render_state() {
+                                        let snap = data_bus::mechanical_mirror_snapshot();
                                         mechanical_panel::build_panel_from_render_state(
                                             &rs,
-                                            None,
+                                            snap.as_ref(),
                                             &panel_state,
                                         )
                                     } else {
@@ -6366,6 +6672,56 @@ fn main() {
                                         Err(err) => {
                                             eprintln!("[Fusion][Overlay] set_text failed: {err}");
                                         }
+                                    }
+                                }
+                                let drawer_enabled =
+                                    std::env::var("CRAFT_DRAWER_ENABLED").as_deref() == Ok("1");
+                                let (drawer_open, drawer_ver, drawer_items) =
+                                    data_bus::craft_drawer_snapshot();
+                                let drawer_open = drawer_enabled && drawer_open;
+                                let bridge_enabled =
+                                    craft_bridge::is_craft_bridge_enabled_from_env();
+                                use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+                                static LAST_DRAWER_OPEN: AtomicBool = AtomicBool::new(false);
+                                static LAST_DRAWER_VER: AtomicU64 = AtomicU64::new(0);
+                                if drawer_enabled
+                                    && LAST_DRAWER_VER.load(Ordering::Relaxed) != drawer_ver
+                                    && !drawer_items.is_empty()
+                                {
+                                    match overlay_supervisor
+                                        .set_craft_drawer_items("fusion-hud", &drawer_items)
+                                    {
+                                        Ok(_) => {
+                                            LAST_DRAWER_VER.store(drawer_ver, Ordering::Relaxed);
+                                            eprintln!(
+                                                "[Fusion][Overlay] CraftDrawer items pushed count={} ver={}",
+                                                drawer_items.len(),
+                                                drawer_ver
+                                            );
+                                        }
+                                        Err(err) => {
+                                            eprintln!(
+                                                "[Fusion][Overlay] set_craft_drawer_items failed: {err}"
+                                            );
+                                        }
+                                    }
+                                }
+                                if LAST_DRAWER_OPEN.load(Ordering::Relaxed) != drawer_open {
+                                    if overlay_supervisor
+                                        .set_craft_drawer_visibility(
+                                            "fusion-hud",
+                                            drawer_open,
+                                            bridge_enabled,
+                                        )
+                                        .is_ok()
+                                    {
+                                        LAST_DRAWER_OPEN.store(drawer_open, Ordering::Relaxed);
+                                        eprintln!(
+                                            "[Fusion][Overlay] CraftDrawer visible={} items={} bridge_enabled={}",
+                                            drawer_open,
+                                            drawer_items.len(),
+                                            bridge_enabled
+                                        );
                                     }
                                 }
                             }
@@ -6653,9 +7009,24 @@ fn main() {
     println!("[Rust] Bootstrap CP entries: {}", bootstrap_cp.len());
     println!("[Rust] Legacy CP entries: {}", legacy_cp.len());
 
+    let fabric_mc_version = std::env::var("MC_VERSION")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "1.21.4".to_string());
+    let home_dir = PathBuf::from(env::var("HOME").unwrap());
+    let fabric_mc_root = home_dir.join("Library/Application Support/minecraft");
+    let fabric_prism_libs = home_dir.join("Library/Application Support/PrismLauncher/libraries");
+    let resolved_fabric_game_jar = resolve_fabric_game_jar(
+        &sandbox_dir,
+        &fabric_mc_root,
+        &fabric_prism_libs,
+        &fabric_mc_version,
+    );
+
     let mut jvm_args: Vec<String> = Vec::new();
     jvm_args.push("-Dlog4j.skipJansi=false".to_string());
     jvm_args.push("-Dlog4j2.formatMsgNoLookups=true".to_string());
+    jvm_args.push(format!("-Dcombiner.mc.version={}", fabric_mc_version));
     jvm_args.push(format!("-Djava.class.path={}", bootstrap_cp_str));
     if is_forge {
         let lib_dir = sandbox_dir.join("forge_env/libraries");
@@ -6723,7 +7094,7 @@ fn main() {
         .expect("Failed to start JVM");
 
     jvm.attach_current_thread(|env| {
-        let mc_jar_path = format!("{}/minecraft-client.jar", sandbox_dir.display());
+        let mc_jar_path = resolved_fabric_game_jar.to_string_lossy().to_string();
         let main_class_jni = if is_forge {
             jni_str!("net/minecraftforge/bootstrap/ForgeBootstrap")
         } else {
@@ -6759,7 +7130,7 @@ fn main() {
         } else {
             set_property(env, "fabric.gameJarPath", &mc_jar_path);
             set_property(env, "fabric.debug.disableClassPathIsolation", "true");
-            set_property(env, "fabric.gameVersion", "1.21.4");
+            set_property(env, "fabric.gameVersion", &fabric_mc_version);
         }
 
         println!("[Rust] Calling {}.main(...) ...", main_class_name);

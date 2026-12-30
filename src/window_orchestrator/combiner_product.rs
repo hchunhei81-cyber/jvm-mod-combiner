@@ -149,6 +149,28 @@ impl CombinerModDiscoveryPlan {
             }
         }
 
+        let mut real_create_jar_calibrated = false;
+        if create_scan.real_create_jar_present {
+            for entry in &assignments {
+                let lower = entry.file_name.to_ascii_lowercase();
+                if lower.starts_with("create-") && lower.ends_with(".jar") {
+                    let jar_path = mods_dir.join(&entry.file_name);
+                    if let Ok(inspected) =
+                        crate::window_orchestrator::create_calibration::inspect_create_jar_archive_read_only(
+                            &jar_path, true,
+                        )
+                    {
+                        if inspected.mod_metadata_found
+                            && inspected.detected_create_version.is_some()
+                        {
+                            real_create_jar_calibrated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         Self {
             mods_dir: mods_dir.display().to_string(),
             total_jars: assignments.len(),
@@ -157,7 +179,7 @@ impl CombinerModDiscoveryPlan {
             forge_count,
             unknown_count,
             real_create_jar_present: create_scan.real_create_jar_present,
-            real_create_jar_calibrated: false,
+            real_create_jar_calibrated,
             assignments,
         }
     }

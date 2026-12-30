@@ -1093,7 +1093,7 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let broadcast = message
+        let mut broadcast = message
             .get("broadcast")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
@@ -1122,9 +1122,14 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                 | "drop_despawn"
                 | "drop_pickup_ack"
                 | "interact_ack"
+                | "craft_reserve_ack"
+                | "craft_ack"
         );
 
-        if authoritative && role != "fabric" {
+        // Create runs only inside the NeoForge JVM in the 1.21.1 setup, so read-only
+        // mechanical telemetry (display-only, never world-mutating) is accepted from NeoForge too.
+        let read_only_mech_telemetry = kind == "mechanical_state" && role == "neoforge";
+        if authoritative && role != "fabric" && !read_only_mech_telemetry {
             send_error(&tx, "state_authority_violation");
             continue;
         }
@@ -1575,7 +1580,141 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                 "[DataBus][Interact] ack req={} target={} accepted={} reason={}",
                 req_id, target_id, accepted, reason
             );
-        } else if kind == "mechanical_probe" && role == "fabric" {
+        } else if kind == "craft_registry_sync" && (role == "fabric" || role == "neoforge") {
+            let items_arr = message
+                .get("items")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let recipes_arr = message
+                .get("recipes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let items = items_arr.len();
+            let recipes = recipes_arr.len();
+            if let Ok(mut live) = craft_drawer_live_state().lock() {
+                if !items_arr.is_empty() {
+                    let mut drawer_items = Vec::with_capacity(items_arr.len().min(512));
+                    for item in items_arr.iter().take(512) {
+                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                            let name = item
+                                .get("display_name")
+                                .or_else(|| item.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(id);
+                            let ns = item
+                                .get("namespace")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_else(|| id.split(':').next().unwrap_or("mod"));
+                            let icon = item.get("icon_path").and_then(|v| v.as_str());
+                            let mut ingredients = Vec::new();
+                            for r in &recipes_arr {
+                                if r.get("result_id").and_then(|v| v.as_str()) == Some(id) {
+                                    if let Some(ings) =
+                                        r.get("ingredients").and_then(|v| v.as_array())
+                                    {
+                                        for ing in ings.iter().take(16) {
+                                            if let Some(ing_id) =
+                                                ing.get("id").and_then(|v| v.as_str())
+                                            {
+                                                let count = ing
+                                                    .get("count")
+                                                    .and_then(|v| v.as_u64())
+                                                    .unwrap_or(1);
+                                                ingredients.push(serde_json::json!({
+                                                    "id": ing_id,
+                                                    "count": count
+                                                }));
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                            let mut obj = serde_json::json!({
+                                "id": id,
+                                "displayName": name,
+                                "namespace": ns,
+                                "ingredients": ingredients
+                            });
+                            if let Some(icon_path) = icon {
+                                obj["iconPath"] = serde_json::Value::String(icon_path.to_string());
+                            }
+                            drawer_items.push(obj);
+                        }
+                    }
+                    live.items = drawer_items;
+                    live.version = live.version.wrapping_add(1);
+                }
+            }
+            eprintln!(
+                "[DataBus][CraftBridge] craft_registry_sync role={} items={} recipes={}",
+                role, items, recipes
+            );
+        } else if kind == "screen_open" && (role == "fabric" || role == "neoforge") {
+            let screen = message.get("screen").and_then(|v| v.as_str()).unwrap_or("");
+            let open = message
+                .get("open")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(!screen.is_empty());
+            if role == "fabric" {
+                if let Ok(mut live) = craft_drawer_live_state().lock() {
+                    live.screen_open = open;
+                }
+            }
+            eprintln!(
+                "[DataBus][CraftBridge] screen_open role={} open={} screen={}",
+                role, open, screen
+            );
+        } else if kind == "craft_intent" && (role == "fabric" || role == "neoforge") {
+            let tx_id = message.get("tx_id").and_then(|v| v.as_str()).unwrap_or("");
+            if !crate::craft_bridge::is_craft_bridge_enabled_from_env() {
+                let reject = serde_json::json!({
+                    "type": "craft_ack",
+                    "tx_id": tx_id,
+                    "accepted": false,
+                    "reason": "craft_bridge_disabled"
+                })
+                .to_string();
+                let _ = tx.try_send(WriterCommand::Message(reject));
+                continue;
+            }
+            if to.is_empty() && !broadcast {
+                to = "fabric".to_string();
+            }
+            eprintln!(
+                "[DataBus][CraftBridge] craft_intent routed role={} tx_id={}",
+                role, tx_id
+            );
+        } else if kind == "craft_reserve_ack" && role == "fabric" {
+            let tx_id = message.get("tx_id").and_then(|v| v.as_str()).unwrap_or("");
+            let accepted = message.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
+            if to.is_empty() && !broadcast {
+                to = "neoforge".to_string();
+            }
+            eprintln!(
+                "[DataBus][CraftBridge] craft_reserve_ack tx_id={} accepted={}",
+                tx_id, accepted
+            );
+        } else if kind == "craft_grant_ack" && role == "neoforge" {
+            let tx_id = message.get("tx_id").and_then(|v| v.as_str()).unwrap_or("");
+            let accepted = message.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
+            if to.is_empty() && !broadcast {
+                to = "fabric".to_string();
+            }
+            eprintln!(
+                "[DataBus][CraftBridge] craft_grant_ack tx_id={} accepted={}",
+                tx_id, accepted
+            );
+        } else if kind == "craft_ack" && (role == "fabric" || role == "neoforge") {
+            let tx_id = message.get("tx_id").and_then(|v| v.as_str()).unwrap_or("");
+            let accepted = message.get("accepted").and_then(|v| v.as_bool()).unwrap_or(false);
+            eprintln!(
+                "[DataBus][CraftBridge] craft_ack role={} tx_id={} accepted={}",
+                role, tx_id, accepted
+            );
+        } else if kind == "mechanical_probe" && (role == "fabric" || role == "neoforge") {
             let present = message
                 .get("create_runtime_present")
                 .and_then(|v| v.as_bool())
@@ -1585,16 +1724,20 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
             if let Ok(mut st) = state.lock() {
-                st.registry_compat.create_runtime_present = Some(present);
-                st.registry_compat
-                    .mechanical_mirror
-                    .apply_probe(present, epoch);
+                // Do not let a loader without Create overwrite a positive probe from the other loader.
+                let already_present = st.registry_compat.create_runtime_present == Some(true);
+                if present || !already_present {
+                    st.registry_compat.create_runtime_present = Some(present);
+                    st.registry_compat
+                        .mechanical_mirror
+                        .apply_probe(present, epoch);
+                }
             }
             eprintln!(
-                "[DataBus][MechanicalProbe] role=fabric create_runtime_present={} epoch={}",
-                present, epoch
+                "[DataBus][MechanicalProbe] role={} create_runtime_present={} epoch={}",
+                role, present, epoch
             );
-        } else if kind == "mechanical_state" && role == "fabric" {
+        } else if kind == "mechanical_state" && (role == "fabric" || role == "neoforge") {
             let snapshot = match MechanicalGuiSnapshot::from_databus_mechanical_state(&message) {
                 Ok(snap) => snap,
                 Err(reason) => {
@@ -1630,7 +1773,9 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
             if let Some(obj) = message.as_object_mut() {
                 if let Some(norm_obj) = normalized.as_object() {
                     for (k, v) in norm_obj {
-                        obj.insert(k.clone(), v.clone());
+                        if k != "loader" {
+                            obj.insert(k.clone(), v.clone());
+                        }
                     }
                 }
             }
@@ -1643,6 +1788,47 @@ fn handle_client(mut stream: UnixStream, state: Arc<Mutex<State>>) {
                 snapshot.overstressed,
                 snapshot.authority_epoch,
                 snapshot.seq
+            );
+        } else if kind == "mod_block_proxy" && role == "neoforge" {
+            let mod_block_id = message
+                .get("mod_block_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let proxy_action = message
+                .get("proxy_action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let is_non_vanilla = mod_block_id.contains(':') && !mod_block_id.starts_with("minecraft:");
+            let valid_action = proxy_action == "place" || proxy_action == "remove";
+            if !is_non_vanilla || !valid_action {
+                send_error(&tx, "invalid_mod_block_proxy");
+                continue;
+            }
+            let proxy_block = if proxy_action == "remove" {
+                "minecraft:air"
+            } else {
+                choose_vanilla_collision_proxy(&mod_block_id)
+            };
+            if let Some(obj) = message.as_object_mut() {
+                obj.insert(
+                    "proxy_block_id".to_string(),
+                    serde_json::Value::String(proxy_block.to_string()),
+                );
+                obj.insert(
+                    "to".to_string(),
+                    serde_json::Value::String("fabric".to_string()),
+                );
+                obj.insert("broadcast".to_string(), serde_json::Value::Bool(false));
+            }
+            to = "fabric".to_string();
+            broadcast = false;
+            eprintln!(
+                "[DataBus][ModBlockProxy] action={} mod={} -> proxy={}",
+                proxy_action, mod_block_id, proxy_block
             );
         } else if matches!(kind.as_str(), "mechanical_control" | "cmd_mech_mutate") {
             let action = message.get("action").and_then(|v| v.as_str()).unwrap_or("");
@@ -1834,10 +2020,84 @@ impl Drop for Server {
     }
 }
 
+pub fn choose_vanilla_collision_proxy(mod_block_id: &str) -> &'static str {
+    let lower = mod_block_id.to_ascii_lowercase();
+    let path = lower.split_once(':').map(|(_, p)| p).unwrap_or(lower.as_str());
+    if path.contains("glass") {
+        "minecraft:tinted_glass"
+    } else if path.contains("copper")
+        || path.contains("fluid")
+        || path.contains("pipe")
+        || path.contains("tank")
+        || path.contains("pump")
+        || path.contains("hose")
+        || path.contains("spout")
+        || path.contains("drain")
+    {
+        "minecraft:copper_block"
+    } else if path.contains("water_wheel")
+        || path.contains("windmill")
+        || path.contains("wood")
+        || path.contains("depot")
+        || path.contains("chute")
+    {
+        "minecraft:stripped_spruce_wood"
+    } else if path.contains("brass")
+        || path.contains("motor")
+        || path.contains("arm")
+        || path.contains("funnel")
+        || path.contains("tunnel")
+        || path.contains("smart")
+        || path.contains("controller")
+    {
+        "minecraft:gold_block"
+    } else if path.contains("iron")
+        || path.contains("press")
+        || path.contains("mixer")
+        || path.contains("saw")
+        || path.contains("drill")
+        || path.contains("crushing")
+        || path.contains("roller")
+        || path.contains("harvester")
+        || path.contains("plough")
+        || path.contains("bearing")
+        || path.contains("piston")
+    {
+        "minecraft:iron_block"
+    } else {
+        "minecraft:polished_andesite"
+    }
+}
+
 pub fn mechanical_mirror_render_state() -> Option<MechanicalRenderState> {
     let server = SERVER.get()?;
     let st = server.state.lock().ok()?;
     Some(st.registry_compat.mechanical_mirror.to_render_state())
+}
+
+#[derive(Default)]
+struct CraftDrawerLiveState {
+    screen_open: bool,
+    version: u64,
+    items: Vec<serde_json::Value>,
+}
+
+fn craft_drawer_live_state() -> &'static Mutex<CraftDrawerLiveState> {
+    static STATE: OnceLock<Mutex<CraftDrawerLiveState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(CraftDrawerLiveState::default()))
+}
+
+pub fn craft_drawer_snapshot() -> (bool, u64, Vec<serde_json::Value>) {
+    let Ok(live) = craft_drawer_live_state().lock() else {
+        return (false, 0, Vec::new());
+    };
+    (live.screen_open, live.version, live.items.clone())
+}
+
+pub fn mechanical_mirror_snapshot() -> Option<crate::mechanical_gui_mirror::MechanicalGuiSnapshot> {
+    let server = SERVER.get()?;
+    let st = server.state.lock().ok()?;
+    st.registry_compat.mechanical_mirror.latest_snapshot.clone()
 }
 
 pub fn live_hud_summary() -> String {
@@ -2829,5 +3089,29 @@ mod combat_drop_bus_tests {
         assert_eq!(compat.drop_sync.authority_epoch, 0);
         assert!(compat.drop_sync.drops.is_empty());
         assert!(compat.combat_sync.entities.is_empty());
+    }
+
+    #[test]
+    fn choose_vanilla_collision_proxy_maps_create_categories_deterministically() {
+        assert_eq!(
+            choose_vanilla_collision_proxy("create:water_wheel"),
+            "minecraft:stripped_spruce_wood"
+        );
+        assert_eq!(
+            choose_vanilla_collision_proxy("create:fluid_tank"),
+            "minecraft:copper_block"
+        );
+        assert_eq!(
+            choose_vanilla_collision_proxy("create:creative_motor"),
+            "minecraft:gold_block"
+        );
+        assert_eq!(
+            choose_vanilla_collision_proxy("create:mechanical_press"),
+            "minecraft:iron_block"
+        );
+        assert_eq!(
+            choose_vanilla_collision_proxy("create:gearbox"),
+            "minecraft:polished_andesite"
+        );
     }
 }

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const SWIFT_SOURCES: &[&str] = &[
+    "swift/CraftDrawerView.swift",
     "swift/JVMCombinerOverlay.swift",
     "swift/OverlayCommand.swift",
     "swift/OverlayIPC.swift",
